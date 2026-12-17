@@ -14,7 +14,9 @@ use std::{
     str::FromStr as _,
     sync::atomic::{AtomicU64, Ordering},
 };
-use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
+use toml_edit::{
+    Array, ArrayOfTables, Decor, DocumentMut, InlineTable, Item, KeyMut, RawString, Table, Value,
+};
 
 /// An editable TOML document which retains comments, whitespace, key order,
 /// table order, and the spelling of every unchanged value.
@@ -56,7 +58,13 @@ impl TomlDocument {
         let after = after
             .as_table()
             .context("new TOML document value is not a table")?;
-        patch_table(self.document.as_table_mut(), before, after)
+        let root = self.document.as_table_mut();
+        let mut removed_headers = Vec::new();
+        let block = patch_table(root, before, after, root.position(), &mut removed_headers)?;
+        // The root has no header: its body starts after its decor prefix.
+        append_to_root_prefix(root, &block);
+        place_removed_headers(root, removed_headers);
+        Ok(())
     }
 
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
@@ -81,29 +89,237 @@ impl std::fmt::Display for TomlDocument {
     }
 }
 
-fn patch_table(concrete: &mut Table, before: &toml::Table, after: &toml::Table) -> Result<()> {
+/// Returns the comment blocks of removed keys that had no key-value above them
+/// in this body: they belong after the line rendered before the body.
+fn patch_table(
+    concrete: &mut Table,
+    before: &toml::Table,
+    after: &toml::Table,
+    parent_position: Option<usize>,
+    removed_headers: &mut Vec<(usize, String)>,
+) -> Result<String> {
+    // A block reaches `first` only when no key-value is left above it, so the
+    // blocks already there were above it.
+    let mut first = String::new();
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
-        concrete.remove(key);
+        let Some(index) = concrete.iter().position(|(name, _)| name == key) else {
+            continue;
+        };
+        let (key, item) = concrete.remove_entry(key).expect("the key was found above");
+        let block = match &item {
+            Item::Value(value) => removed_lines(key.leaf_decor(), value.decor()),
+            Item::Table(table) if table.is_dotted() => {
+                if let Some(header) = first_visible_header(table) {
+                    push_removed_header(removed_headers, header);
+                }
+                table
+                    .get_values()
+                    .iter()
+                    .filter_map(|(path, value)| {
+                        path.last()
+                            .map(|key| removed_lines(key.leaf_decor(), value.decor()))
+                    })
+                    .collect()
+            }
+            Item::Table(table) => {
+                if let Some(header) = first_visible_header(table) {
+                    push_removed_header(removed_headers, header);
+                }
+                continue;
+            }
+            Item::ArrayOfTables(tables) => {
+                if let Some(first) = tables.get(0) {
+                    push_removed_header(removed_headers, first);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(block) = append_to_previous_key(concrete, index, block) {
+            first.push_str(&block);
+        }
     }
+    let table_position = concrete.position().or(parent_position);
     for (key, new_value) in after {
         let old_value = before.get(key);
         if old_value == Some(new_value) {
             continue;
         }
-        match (concrete.get_mut(key), old_value) {
-            (Some(item), Some(old_value)) => patch_item(item, old_value, new_value)?,
+        match (concrete.get_key_value_mut(key), old_value, new_value) {
+            (
+                Some((_, Item::Table(table))),
+                Some(toml::Value::Table(old_value)),
+                toml::Value::Table(new_value),
+            ) if table.is_dotted() => {
+                let block =
+                    patch_table(table, old_value, new_value, table_position, removed_headers)?;
+                let index = concrete.iter().position(|(name, _)| name == key);
+                let index = index.expect("the patched key is in the table");
+                if let Some(block) = append_to_previous_key(concrete, index, block) {
+                    first.push_str(&block);
+                }
+            }
+            (Some((mut key_mut, item)), Some(old_value), _) => patch_item(
+                &mut key_mut,
+                item,
+                old_value,
+                new_value,
+                table_position,
+                removed_headers,
+            )?,
             _ => {
-                concrete.insert(key, item_from_toml(new_value)?);
+                concrete.insert(key, item_from_toml(new_value, table_position)?);
             }
         }
     }
-    Ok(())
+    Ok(first)
 }
 
-fn patch_item(concrete: &mut Item, before: &toml::Value, after: &toml::Value) -> Result<()> {
+/// The whole lines above `prefix` and any lines `append_lines` parked in `suffix`.
+fn removed_lines(prefix: &Decor, suffix: &Decor) -> String {
+    let prefix = prefix.prefix().and_then(RawString::as_str).unwrap_or("");
+    let above = &prefix[..prefix.rfind('\n').map_or(0, |end| end + 1)];
+    let suffix = suffix.suffix().and_then(RawString::as_str);
+    match suffix.unwrap_or("").split_once('\n') {
+        Some((_, below)) => format!("{above}{below}\n"),
+        None => above.to_owned(),
+    }
+}
+
+fn append_to_root_prefix(root: &mut Table, block: &str) {
+    if block.is_empty() {
+        return;
+    }
+    let prefix = root.decor().prefix().and_then(RawString::as_str);
+    let prefix = format!("{}{block}", prefix.unwrap_or(""));
+    root.decor_mut().set_prefix(prefix);
+}
+
+/// Returns the first rendered header table within `table` (itself if visible,
+/// else its lowest-position visible descendant).
+fn first_visible_header(table: &Table) -> Option<&Table> {
+    if !table.is_dotted() && (!table.is_implicit() || !table.get_values().is_empty()) {
+        return Some(table);
+    }
+    table
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Table(child) => first_visible_header(child),
+            Item::ArrayOfTables(children) => children.get(0),
+            _ => None,
+        })
+        .min_by_key(|header| header.position().unwrap_or(usize::MAX))
+}
+
+fn push_removed_header(removed_headers: &mut Vec<(usize, String)>, table: &Table) {
+    let block = removed_lines(table.decor(), table.decor());
+    if !block.is_empty() {
+        removed_headers.push((table.position().unwrap_or(0), block));
+    }
+}
+
+/// Visits every rendered table in document tree order, passing its effective
+/// position (inheriting the last explicit position, matching `toml_edit`).
+fn visit_tables_mut(
+    table: &mut Table,
+    is_root: bool,
+    is_array: bool,
+    last_position: &mut usize,
+    visit: &mut impl FnMut(&mut Table, bool, usize),
+) {
+    if !table.is_dotted() {
+        if let Some(pos) = table.position() {
+            *last_position = pos;
+        }
+        if is_root || is_array || !table.is_implicit() || !table.get_values().is_empty() {
+            visit(table, is_root, *last_position);
+        }
+    }
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(child) => visit_tables_mut(child, false, false, last_position, visit),
+            Item::ArrayOfTables(children) => {
+                for child in children.iter_mut() {
+                    visit_tables_mut(child, false, true, last_position, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Places comment blocks from removed headers after the visible table rendered
+/// immediately before each header, in ascending position order.
+fn place_removed_headers(root: &mut Table, mut removed_headers: Vec<(usize, String)>) {
+    removed_headers.sort_by_key(|(position, _)| *position);
+    for (target, block) in removed_headers {
+        let mut best = (0, 0);
+        let mut count = 0;
+        visit_tables_mut(root, true, false, &mut 0, &mut |_, _, pos| {
+            if pos < target && pos >= best.0 {
+                best = (pos, count);
+            }
+            count += 1;
+        });
+        let mut count = 0;
+        let mut pending = Some(block);
+        visit_tables_mut(root, true, false, &mut 0, &mut |table, is_root, _| {
+            if count == best.1
+                && let Some(text) = pending.take()
+                && let Some(rest) = append_to_previous_key(table, usize::MAX, text)
+            {
+                if is_root {
+                    append_to_root_prefix(table, &rest);
+                } else {
+                    append_lines(table.decor_mut(), &rest);
+                }
+            }
+            count += 1;
+        });
+    }
+}
+
+/// Appends `block` after the last key-value rendered before item `index`,
+/// descending into dotted-key tables; gives it back when there is none.
+fn append_to_previous_key(table: &mut Table, index: usize, mut block: String) -> Option<String> {
+    let items: Vec<_> = table.iter_mut().take(index).collect();
+    for (_, item) in items.into_iter().rev() {
+        match item {
+            Item::Value(value) => {
+                append_lines(value.decor_mut(), &block);
+                return None;
+            }
+            Item::Table(table) if table.is_dotted() => {
+                block = append_to_previous_key(table, usize::MAX, block)?
+            }
+            _ => {}
+        }
+    }
+    Some(block)
+}
+
+/// Puts the whole lines of `block` after the line that `decor` ends.
+fn append_lines(decor: &mut Decor, block: &str) {
+    let Some(lines) = block.strip_suffix('\n') else {
+        return;
+    };
+    let suffix = decor.suffix().and_then(RawString::as_str).unwrap_or("");
+    let suffix = format!("{suffix}\n{lines}");
+    decor.set_suffix(suffix);
+}
+
+fn patch_item(
+    key: &mut KeyMut<'_>,
+    concrete: &mut Item,
+    before: &toml::Value,
+    after: &toml::Value,
+    parent_position: Option<usize>,
+    removed_headers: &mut Vec<(usize, String)>,
+) -> Result<()> {
     match (concrete, before, after) {
         (Item::Table(table), toml::Value::Table(before), toml::Value::Table(after)) => {
-            patch_table(table, before, after)?
+            let block = patch_table(table, before, after, parent_position, removed_headers)?;
+            append_lines(table.decor_mut(), &block);
         }
         (
             Item::Value(Value::InlineTable(table)),
@@ -119,9 +335,11 @@ fn patch_item(concrete: &mut Item, before: &toml::Value, after: &toml::Value) ->
             if before.iter().all(toml::Value::is_table)
                 && after.iter().all(toml::Value::is_table) =>
         {
-            patch_array_of_tables(tables, before, after)?
+            patch_array_of_tables(tables, before, after, removed_headers)?
         }
-        (slot, _, after) => replace_item_preserving_decor(slot, item_from_toml(after)?),
+        (slot, _, after) => {
+            replace_item_preserving_decor(key, slot, item_from_toml(after, parent_position)?)
+        }
     }
     Ok(())
 }
@@ -149,7 +367,36 @@ fn patch_inline_table(
     Ok(())
 }
 
+/// If `after` is a strict ordered subsequence of `before`, returns the indices
+/// removed from `before` in ascending order.
+fn removed_subsequence_indices(
+    before: &[toml::Value],
+    after: &[toml::Value],
+) -> Option<Vec<usize>> {
+    if after.len() >= before.len() {
+        return None;
+    }
+    let mut kept = after.iter().peekable();
+    let mut removed = Vec::with_capacity(before.len() - after.len());
+    for (index, item) in before.iter().enumerate() {
+        if kept.peek() == Some(&item) {
+            kept.next();
+        } else {
+            removed.push(index);
+        }
+    }
+    kept.peek().is_none().then_some(removed)
+}
+
 fn patch_array(concrete: &mut Array, before: &[toml::Value], after: &[toml::Value]) -> Result<()> {
+    if concrete.len() == before.len()
+        && let Some(removed) = removed_subsequence_indices(before, after)
+    {
+        for index in removed.into_iter().rev() {
+            concrete.remove(index);
+        }
+        return Ok(());
+    }
     let shared = before.len().min(after.len()).min(concrete.len());
     for index in 0..shared {
         if before[index] != after[index] {
@@ -190,29 +437,51 @@ fn patch_array_of_tables(
     concrete: &mut ArrayOfTables,
     before: &[toml::Value],
     after: &[toml::Value],
+    removed_headers: &mut Vec<(usize, String)>,
 ) -> Result<()> {
-    let shared = before.len().min(after.len()).min(concrete.len());
-    for index in 0..shared {
-        if before[index] != after[index] {
-            patch_table(
-                concrete.get_mut(index).expect("shared table index exists"),
-                before[index].as_table().expect("guarded above"),
-                after[index].as_table().expect("guarded above"),
-            )?;
-        }
-    }
-    while concrete.len() > after.len() {
-        concrete.remove(concrete.len() - 1);
-    }
-    let mut next_position = concrete
+    // Capture the array's last position before removals so appended elements
+    // stay inside the array under `toml_edit`'s stable position sort.
+    let position = concrete
         .iter()
         .filter_map(max_table_position)
         .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+        .unwrap_or(0);
+    if concrete.len() == before.len()
+        && let Some(removed) = removed_subsequence_indices(before, after)
+    {
+        for index in removed.into_iter().rev() {
+            if let Some(table) = concrete.get(index) {
+                push_removed_header(removed_headers, table);
+            }
+            concrete.remove(index);
+        }
+        return Ok(());
+    }
+    let shared = before.len().min(after.len()).min(concrete.len());
+    for index in 0..shared {
+        if before[index] != after[index] {
+            let table = concrete.get_mut(index).expect("shared table index exists");
+            let block = patch_table(
+                table,
+                before[index].as_table().expect("guarded above"),
+                after[index].as_table().expect("guarded above"),
+                table.position(),
+                removed_headers,
+            )?;
+            append_lines(table.decor_mut(), &block);
+        }
+    }
+    while concrete.len() > after.len() {
+        let last = concrete.len() - 1;
+        if let Some(table) = concrete.get(last) {
+            push_removed_header(removed_headers, table);
+        }
+        concrete.remove(last);
+    }
     for value in after.iter().skip(concrete.len()) {
-        let mut table = table_from_toml(value.as_table().expect("guarded above"))?;
-        assign_table_positions(&mut table, &mut next_position);
+        let table = item_from_toml(value, Some(position))?
+            .into_table()
+            .map_err(|_| anyhow::anyhow!("TOML value is not a table"))?;
         concrete.push(table);
     }
     Ok(())
@@ -234,54 +503,61 @@ fn max_table_position(table: &Table) -> Option<usize> {
     maximum
 }
 
-fn assign_table_positions(table: &mut Table, next: &mut usize) {
-    table.set_position(*next);
-    *next = next.saturating_add(1);
-    for (_, item) in table.iter_mut() {
-        match item {
-            Item::Table(child) => assign_table_positions(child, next),
-            Item::ArrayOfTables(children) => {
-                for child in children.iter_mut() {
-                    assign_table_positions(child, next);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn replace_item_preserving_decor(slot: &mut Item, mut replacement: Item) {
+fn replace_item_preserving_decor(key: &mut KeyMut<'_>, slot: &mut Item, mut replacement: Item) {
     match (&*slot, &mut replacement) {
         (Item::Value(old), Item::Value(new)) => *new.decor_mut() = old.decor().clone(),
         (Item::Table(old), Item::Table(new)) => *new.decor_mut() = old.decor().clone(),
+        (Item::Value(old), item) => {
+            let first = match item {
+                Item::Table(table) => Some(table),
+                Item::ArrayOfTables(tables) => tables.get_mut(0),
+                _ => None,
+            };
+            if let Some(header) = first {
+                header
+                    .decor_mut()
+                    .set_prefix(removed_lines(key.leaf_decor(), old.decor()));
+                key.leaf_decor_mut().clear();
+            }
+        }
         _ => {}
     }
     *slot = replacement;
 }
 
-fn item_from_toml(value: &toml::Value) -> Result<Item> {
+fn item_from_toml(value: &toml::Value, position: Option<usize>) -> Result<Item> {
+    use toml_edit::visit_mut::{self, VisitMut};
+
+    // Positions from the standalone wrapper would attach nested headers to
+    // the wrong element of an array of tables. Keep the whole subtree together.
+    struct Position(usize);
+    impl VisitMut for Position {
+        fn visit_table_mut(&mut self, table: &mut Table) {
+            table.set_position(self.0);
+            visit_mut::visit_table_mut(self, table);
+        }
+    }
+
     const WRAPPER: &str = "__panoptikon_edit_value";
     let mut wrapper = toml::Table::new();
     wrapper.insert(WRAPPER.to_owned(), value.clone());
     let source = toml::to_string(&wrapper).context("failed to render TOML patch value")?;
     let mut document =
         DocumentMut::from_str(&source).context("failed to parse TOML patch value")?;
-    document
+    let mut item = document
         .as_table_mut()
         .remove(WRAPPER)
-        .context("serialized TOML patch value disappeared")
+        .context("serialized TOML patch value disappeared")?;
+    if let Some(position) = position {
+        Position(position).visit_item_mut(&mut item);
+    }
+    Ok(item)
 }
 
 fn value_from_toml(value: &toml::Value) -> Result<Value> {
-    item_from_toml(value)?
+    item_from_toml(value, None)?
         .into_value()
         .map_err(|_| anyhow::anyhow!("TOML table cannot be embedded as a value"))
-}
-
-fn table_from_toml(value: &toml::Table) -> Result<Table> {
-    item_from_toml(&toml::Value::Table(value.clone()))?
-        .into_table()
-        .map_err(|_| anyhow::anyhow!("TOML value is not a table"))
 }
 
 /// A whole-value environment reference such as `${PORT:-6342}`.
@@ -785,6 +1061,231 @@ mod tests {
             source.replace("port = 6342", "port = 7777")
         );
         assert!(!document.to_string().contains("absent_default"));
+    }
+
+    /// Resetting a key to its default removes only its line: the comment block
+    /// above it stays where it was, before the comments of whatever follows.
+    #[test]
+    fn removing_a_key_keeps_the_comment_block_above_it() {
+        let dotted = "[vram]\ntop = 1\n# a note\ngpu.CPU.a = 1\n# b note\ngpu.CPU.b = 2\n# k\n# k2\nkeep = 1\n# n\n[next]\n";
+        let cases: [(&str, &[&str]); 22] = [
+            // Next key in the same table.
+            (
+                "[vram]\n# margin note\nmargin = 0.10\n# cap note\ncap_fraction = 0.90\n",
+                &["margin = 0.10\n"],
+            ),
+            // Last key of its table, before the next table header (the
+            // implicit `vram.gpu` renders nothing).
+            (
+                "[vram]\nkeep = 1\n\n# margin note\n\nmargin = 0.10 # inline\n# cap_fraction = 0.90\n\n\
+                 # overrides\n[vram.gpu.CPU]\nmargin = 0.25\n",
+                &["margin = 0.10 # inline\n"],
+            ),
+            // Last key of the document.
+            (
+                "[vram]\n# margin note\nmargin = 0.10\n# cap_fraction = 0.90\n",
+                &["margin = 0.10\n"],
+            ),
+            // A root key.
+            (
+                "# top\n\n# margin note\nmargin = 0.10\n\n[vram]\nkeep = 1\n",
+                &["margin = 0.10\n"],
+            ),
+            // Two adjacent keys, the second one last in its table; a key with no comment removed with the next one.
+            (
+                "[vram]\n  # m\n  margin = 0.10\n  # c\n  cap_fraction = 0.90\n  # k\n[next]\n  n = 1\n  # x\n  keep = 1\n[after]\n",
+                &[
+                    "  margin = 0.10\n",
+                    "  cap_fraction = 0.90\n",
+                    "  n = 1\n",
+                    "  keep = 1\n",
+                ],
+            ),
+            // Keys of a dotted-key table, which renders in its parent's body.
+            (dotted, &["gpu.CPU.a = 1\n"]),
+            (dotted, &["gpu.CPU.b = 2\n"]),
+            (dotted, &["gpu.CPU.b = 2\n", "keep = 1\n"]),
+            // The whole dotted-key table.
+            (dotted, &["gpu.CPU.a = 1\n", "gpu.CPU.b = 2\n"]),
+            // A header table inside a dotted-key table.
+            (
+                "[f]\napple.color = 1\n# m\nm = 1\n[f.apple.texture]\ns = 1\n",
+                &["m = 1\n"],
+            ),
+            // Last key of an array-of-tables element.
+            ("[[p]]\nn = 1 # n\n# x\nx = 1\n[[p]]\nn = 2\n", &["x = 1\n"]),
+            // Its first two keys.
+            ("[[p]]\n# a\na = 1\n# b\nb = 1\n", &["a = 1\n", "b = 1\n"]),
+            // A whole [table]: its keys' comments go with it.
+            (
+                "[a]\nx = 1\n[t]\n# n note\nn = 1\n[z]\nq = 1\n",
+                &["[t]\n# n note\nn = 1\n"],
+            ),
+            // The next line is a dotted key.
+            (
+                "[vram]\n# a note\na = 1\n# g note\ngpu.x = 1\ngpu.y = 2\n",
+                &["a = 1\n", "gpu.x = 1\n"],
+            ),
+            // A removed header table keeps the lines above it under the preceding sibling.
+            (
+                "[a]\nx = 1\n[a.s]\nk = 1\n# s examples\n[a.t]\nq = 1\n",
+                &["[a.t]\nq = 1\n"],
+            ),
+            // An out-of-order removed header table keeps its lines under the preceding table.
+            (
+                "[a]\nx = 1\n[b]\ny = 1\n# b examples\n[a.t]\nq = 1\n",
+                &["[a.t]\nq = 1\n"],
+            ),
+            // A removed array-of-tables element keeps the lines above its header.
+            (
+                "[[p]]\nn = 1\n# el2\n[[p]]\n# a\na = 1\n[z]\nq = 1\n",
+                &["[[p]]\n# a\na = 1\n"],
+            ),
+            // Removing a middle array-of-tables element matches by value and keeps surrounding comments.
+            (
+                "[[p]]\nn = 1\n# el2\n[[p]]\nn = 2\n# el3\n[[p]]\nn = 3\n",
+                &["[[p]]\nn = 2\n"],
+            ),
+            // Removing a whole array of tables keeps the lines above its first header.
+            (
+                "[a]\nx = 1\n# a examples\n[[p]]\nn = 1\n",
+                &["[[p]]\nn = 1\n"],
+            ),
+            // Multiple removed headers preserve their comment order.
+            (
+                "[a]\nx = 1\n# b\n[b]\ny = 1\n# c\n[c]\nz = 1\n",
+                &["[b]\ny = 1\n", "[c]\nz = 1\n"],
+            ),
+            // Removing an implicit parent table keeps the lines above its first visible header.
+            (
+                "[vram]\nkeep = 1\n# gpu examples\n[vram.gpu.CPU]\nmargin = 0.25\n",
+                &["[vram.gpu.CPU]\nmargin = 0.25\n"],
+            ),
+            // Removing a middle array element matches by value and keeps the next element's comment.
+            (
+                "items = [\n  # one\n  \"a\",\n  # two\n  \"b\",\n  # three\n  \"c\",\n]\n",
+                &["  # two\n  \"b\",\n"],
+            ),
+        ];
+        for (source, removed) in cases {
+            let expected = removed
+                .iter()
+                .fold(source.to_owned(), |text, line| text.replace(line, ""));
+            let mut document = TomlDocument::parse(source).unwrap();
+            document
+                .patch_values(
+                    &toml::from_str(source).unwrap(),
+                    &toml::from_str(&expected).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(document.to_string(), expected, "source:\n{source}");
+        }
+        // A table added in the same save renders after the kept block.
+        let mut document = TomlDocument::parse("[a]\nx = 1\n# m\nm = 1\n").unwrap();
+        let before = toml::from_str("[a]\nx = 1\nm = 1\n").unwrap();
+        let after = toml::from_str("[a]\nx = 1\n[a.new]\nk = 1\n").unwrap();
+        document.patch_values(&before, &after).unwrap();
+        assert_eq!(document.to_string(), "[a]\nx = 1\n# m\n[a.new]\nk = 1\n");
+    }
+
+    #[test]
+    fn added_children_belong_to_the_edited_policy() {
+        let source =
+            "[settings]\nx=1\n[[policies]]\nname='one'\n[[policies]]\nname='two'\n[logging]\n";
+        let before: toml::Value = toml::from_str(source).unwrap();
+        let mut after = before.clone();
+        let rule = toml::from_str("allowed=true\n[client]\nfoo=1\n").unwrap();
+        after["policies"][1]
+            .as_table_mut()
+            .unwrap()
+            .insert("rule".into(), rule);
+        let mut document = TomlDocument::parse(source).unwrap();
+        document.patch_values(&before, &after).unwrap();
+        assert_eq!(
+            toml::from_str::<toml::Value>(&document.to_string()).unwrap(),
+            after
+        );
+    }
+
+    #[test]
+    fn appended_array_of_tables_stays_before_following_table_in_desktop_toml() {
+        let source = include_str!("../../config/server/desktop.toml");
+        let before: toml::Value = toml::from_str(source).unwrap();
+        let mut after = before.clone();
+        let mut lan_policy = before["policies"][0].clone();
+        lan_policy["name"] = toml::Value::String("lan".into());
+        after["policies"].as_array_mut().unwrap().push(lan_policy);
+
+        let mut document = TomlDocument::parse(source).unwrap();
+        document.patch_values(&before, &after).unwrap();
+        let rendered = document.to_string();
+
+        let reparsed: toml::Value = toml::from_str(&rendered).unwrap();
+        assert_eq!(reparsed, after);
+
+        let (_, after_last_policy) = rendered
+            .rsplit_once("\n[policies.")
+            .expect("expected policy sub-table header");
+        let (between, after_logging) = after_last_policy
+            .split_once("\n[logging]\n")
+            .expect("expected [logging] after the last [policies.*] header");
+        assert!(
+            !between.contains("\n["),
+            "unexpected header between last [policies.*] and [logging]:\n{between}"
+        );
+        assert!(
+            after_logging.contains("# level = \"info\""),
+            "expected # level = \"info\" under [logging]:\n{after_logging}"
+        );
+
+        let uncommented = rendered.replace("# level = \"info\"", "level = \"debug\"");
+        let parsed_uncommented: toml::Value = toml::from_str(&uncommented).unwrap();
+        assert_eq!(
+            parsed_uncommented["logging"].get("level"),
+            Some(&toml::Value::String("debug".into()))
+        );
+    }
+
+    #[test]
+    fn parked_comments_survive_header_removal_and_value_to_table_replacement() {
+        // Save 1 resets `m`, parking `# m` on `[t]`; Save 2 removes `[t]`.
+        let mut document = TomlDocument::parse("[a]\nv = 0\n[t]\n# m\nm = 1\n").unwrap();
+        let step0: toml::Value = toml::from_str("[a]\nv = 0\n[t]\nm = 1\n").unwrap();
+        let step1: toml::Value = toml::from_str("[a]\nv = 0\n[t]\n").unwrap();
+        let step2: toml::Value = toml::from_str("[a]\nv = 0\n").unwrap();
+        document.patch_values(&step0, &step1).unwrap();
+        document.patch_values(&step1, &step2).unwrap();
+        assert_eq!(document.to_string(), "[a]\nv = 0\n# m\n");
+
+        // Save 1 resets `m`, parking `# m` on `x`; Save 2 turns `x` into a table.
+        let mut document = TomlDocument::parse("[a]\nx = 1\n# m\nm = 1\n").unwrap();
+        let step0: toml::Value = toml::from_str("[a]\nx = 1\nm = 1\n").unwrap();
+        let step1: toml::Value = toml::from_str("[a]\nx = 1\n").unwrap();
+        let step2: toml::Value = toml::from_str("[a]\n[a.x]\ny = 1\n").unwrap();
+        document.patch_values(&step0, &step1).unwrap();
+        document.patch_values(&step1, &step2).unwrap();
+        let rendered = document.to_string();
+        assert_eq!(rendered, "[a]\n# m\n[a.x]\ny = 1\n");
+        let reparsed: toml::Value = toml::from_str(&rendered).unwrap();
+        assert_eq!(reparsed, step2);
+
+        // Value-to-table inside a non-first table keeps the new header under its parent.
+        let mut document = TomlDocument::parse("[z]\nk = 1\n[a]\n# x\nx = 1\n").unwrap();
+        let before: toml::Value = toml::from_str("[z]\nk = 1\n[a]\nx = 1\n").unwrap();
+        let after: toml::Value = toml::from_str("[z]\nk = 1\n[a]\n[a.x]\ny = 1\n").unwrap();
+        document.patch_values(&before, &after).unwrap();
+        let rendered = document.to_string();
+        assert_eq!(rendered, "[z]\nk = 1\n[a]\n# x\n[a.x]\ny = 1\n");
+        assert_eq!(toml::from_str::<toml::Value>(&rendered).unwrap(), after);
+
+        // Value-to-array-of-tables also moves the key's comment onto the new header.
+        let mut document = TomlDocument::parse("[a]\n# x\nx = 1\n").unwrap();
+        let before: toml::Value = toml::from_str("[a]\nx = 1\n").unwrap();
+        let after: toml::Value = toml::from_str("[a]\n[[a.x]]\ny = 1\n").unwrap();
+        document.patch_values(&before, &after).unwrap();
+        let rendered = document.to_string();
+        assert_eq!(rendered, "[a]\n# x\n[[a.x]]\ny = 1\n");
+        assert_eq!(toml::from_str::<toml::Value>(&rendered).unwrap(), after);
     }
 
     /// A CRLF source (a Windows-authored or autocrlf-checked-out file) must

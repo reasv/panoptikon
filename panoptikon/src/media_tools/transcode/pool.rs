@@ -990,7 +990,10 @@ pub(crate) async fn transcode_cache() -> ApiResult<Arc<TranscodeCache>> {
                 .await
                 .map(Arc::new)
                 .map_err(|err| {
-                    tracing::error!(error = %err, "failed to open the transcode artifact cache");
+                    tracing::error!(
+                        error = format!("{err:#}"),
+                        "failed to open the transcode artifact cache"
+                    );
                     ApiError::internal("Failed to open the transcode artifact cache")
                 })?;
             // The hardware probe spawns ffmpeg twice on its first call and is
@@ -1176,7 +1179,7 @@ mod tests {
 
         fn take(&self) -> bool {
             self.0
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok()

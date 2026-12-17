@@ -334,13 +334,99 @@ Adopted from PR #25 (its best part), reworked onto the ledger:
   - some successes → normal completion (unchanged);
   - all attempted failed, all input-side → **complete with warning**
     ("N items failed on input media"), `data_log` finishes normally;
-  - all attempted failed, any non-input → hard fail with the existing
-    "check the inference server" error, log row left unfinished.
+  - all attempted failed, any non-input → hard fail, log row left unfinished.
+
+Partial jobs and jobs that fail this last check direct users to **Failed
+Files → Job Errors**. The tab reads `job_failures` with its own offset and
+count. It includes a worker's transient refusal when an input exceeds
+available memory. A transient slot holds back the whole item's results
+until a later run can process it. Recording the reason here never puts
+the file on the skip list.
 - `data_log` gains an `input_errors INTEGER NOT NULL DEFAULT 0` column
   (migration) so job history shows "errors: 12 (9 input)" — per-job audit
   without a join.
 - Every item-failure log line carries `path`, `sha256`, `stage`,
   `error_class` (PR #25's logging improvement, kept).
+
+### The other half: failures with no verdict
+
+Everything above is about failures that *are* a verdict on the media, and the
+rule that only those may be persisted is unchanged and load-bearing: a row in
+`item_extraction_errors` makes the work query skip an item, so writing one for
+a transient failure would suppress a perfectly good file.
+
+What that leaves behind was measured: a single inference worker death failed a
+whole in-flight window — **1 542 items** — the items were transient failures so
+nothing was recorded anywhere, `/api/jobs/data/failures` answered
+`{"total": 0}`, and the job reported **completed**. The
+user could not tell that a fifth of the work had not happened.
+
+Three changes, none of which touch the ledger's rule:
+
+1. **Re-queue once on a worker death.** The inference surface now names that
+   failure on the wire — `{"detail": {"kind": "worker_died", …}}` on the
+   predict 500 (`inferio/http.rs`) — and the client turns it into a typed
+   `InferenceFailure` the job matches on. The items in a died-on request were
+   never attempted, so `run_item_inference` re-submits that item's work
+   **once**; the next predict is what respawns the worker, so there is nothing
+   to wait for. Each item gets at most two whole-item attempts per job.
+   Each attempt can involve several chunks and transport retries. A model that fails to
+   *load* surfaces as a load failure, not a death, so this cannot spin.
+
+   **That one-shot budget now covers every way an item's work is left undone,
+   not only a death.** Three of them the server names on the wire —
+   `worker_died`, `request_incomplete` (a request body that
+   never arrived whole) and `body_budget_exhausted` (a body it had no room to
+   read) — and one the *client* names about its own transport, because no
+   server can report that its answer failed to arrive: `kind = "transport"`,
+   carrying the phase the request stopped in (`connect`, `send`, `headers`,
+   `body`) and `reqwest`'s class for it. Until then a `REFUSED_STREAM` that
+   survived the client's three transport retries, or any connection error,
+   came back as an untyped error and cost the item permanently — the last
+   hole in *an item that was never attempted is never recorded as a failure*.
+
+   The first three phases mean no answer had been produced when the failure
+   was observed; `connect` additionally means nothing left the process, and
+   `send`/`headers` are honest that the server may have started work now
+   discarded — a wasted GPU pass, never a verdict. The `body` phase is the
+   one case where the server did the work and this end lost the answer, and
+   it earns the same single re-queue on a different ground: a predict is a
+   pure, idempotent inference over its inputs, so asking again can only cost
+   a repeated pass. `InferenceFailure::is_unattempted()` is the first claim,
+   `warrants_resubmission()` is the union, and the job's policy asks the
+   union. Both are keyed on the typed classification and never on a status —
+   an untyped 4xx or 5xx still earns nothing — and the transport phase can
+   only be written by the client that observed the error, so a peer cannot
+   claim it.
+2. **A per-job failure audit** (`data_job_failures`, `db/job_failures.rs`).
+   One row per item a job attempted, could not finish, and has no verdict for:
+   item, setter, stage, error text, whether its re-queue was spent, and when.
+   **Nothing joins it** — it suppresses nothing, and the item is selected again
+   on the next run exactly as before. Rows are written once at the end of the
+   job (a death fails a window at a time, so a writer round trip each would put
+   the burst on the critical path of the failure the job is recovering from),
+   bounded at 10 000 per job in the *listing* while the counts stay exact, and
+   pruned with the job history that explains them.
+3. **A job outcome, recorded rather than inferred.** `data_log.outcome` is one
+   of `completed`, `partial`, `failed`, `cancelled` (`''` on every row written
+   before the column existed, which reads as "still running"), with
+   `data_log.failure_reason` beside it, and the queue's `JobOutcomeStatus`
+   gains the matching `partial`. **`completed` now means every item was done.**
+   A job that ran to the end with unexplained failures is `partial`; one that
+   stopped early is `failed`, and *its record is finalized on that path too* —
+   a real `end_time`, the counters it reached and the reason, where such a
+   record used to read `end_time == start_time` and `failed = 0`. Cancellation
+   is stamped
+   by a drop guard, which is the only code that knows when the job stopped.
+
+A **load-failure cooldown** (`{"kind": "load_cooldown"}`, HTTP 503 with
+`Retry-After`) is the one refusal that aborts the job outright rather than
+failing items: it is a statement about the model for a stated window, so every
+remaining item would get the same answer. The job's failure reason names the
+model, the retry instant and the last error.
+
+The failures endpoint serves all three: the ledger's verdicts, the per-job
+failures, and the jobs behind them — see "Audit surface" below.
 
 ### Batch isolation and the worker protocol (parity, req 1)
 
@@ -402,6 +488,16 @@ multi-unit chunk re-submits its units one at a time, once, and a unit that
 still fails alone fails the whole item transiently rather than writing partial
 data (an unclassified failure leaves the item selectable, so it is reprocessed
 in full next run).
+
+Failures eligible for whole-item re-queue skip isolation. This includes
+incomplete requests and body-budget refusals. If isolation for another
+failure encounters HTTP 413 on a single input, it records the same
+`resource` verdict as a single-input request refused outright.
+
+HTTP 504 skips isolation and re-queue. The proxy may have given up while
+the inference server was still processing the original request. Sending
+each input again could duplicate all that work. The item stays eligible
+for a later run and the job records the timeout.
 
 *Partial typed failures.* **All-`input` partials proceed**: an item where only
 some inputs came back as typed slots, *and every one of those slots is class
@@ -714,6 +810,15 @@ the arbiter principle intends.
 - **API**: `GET /api/jobs/data/failures` (extraction ledger joined with
   `items`+`files` for path/sha256/mime, filterable by setter, class, stage,
   mime prefix; paginated) and `GET /api/jobs/scan/failures` (scan ledger).
+  The extraction response carries **three** lists, each with its
+  own total and all sharing the `limit`/`offset` window: `failures` (the
+  ledger's verdicts, unchanged), `job_failures` (items a job could not finish
+  and has no verdict for, with the same representative-path join), and
+  `failed_jobs` (the `partial`/`failed`/`cancelled` job records, each with a
+  real `end_time`, the unexplained-failure count, the segment count and the
+  reason). `error_class` and `mime_prefix` describe a *verdict*, so a request
+  carrying either answers with the two job-side lists empty and their totals
+  zero rather than with an unfiltered approximation.
   Counts endpoint for badges. OpenAPI regen for the UI `.d.ts`.
 - **UI**: a "Failed files" card on the job-management page: table with path,
   setter, class, stage, error message, attempts, last seen. Not blocking
