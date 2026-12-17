@@ -1355,7 +1355,7 @@ def _forced_cpu() -> bool:
 def cgroup_limit_used_bytes(root: str | None = None) -> tuple[int | None, int]:
     """`(limit, used)` for this process's cgroup in bytes, or `(None, 0)` with
     no limit: cgroup v2 `memory.max`/`memory.current`, else v1. Same files and
-    order as `cpu.rs::cgroup_limit_mb`. `used` excludes the reclaimable file
+    order as `cpu.rs::cgroup_bounds_mb`. `used` excludes the reclaimable file
     cache (`active_file + inactive_file`), as `MemAvailable` does on the host.
     """
     base = CGROUP_ROOT if root is None else root
@@ -1458,6 +1458,22 @@ def _windows_memory_status() -> _MemoryStatusEx | None:
     return status
 
 
+def _cgroup_dirs(root: str) -> Iterable[str]:
+    """Visible v2 ancestors, then the mount itself (also the v1 fallback)."""
+    membership = os.path.join(os.path.dirname(PROC_MEMINFO), "self", "cgroup")
+    try:
+        with open(membership, encoding="utf-8") as handle:
+            path = next((s[4:].rstrip("\n") for s in handle if s.startswith("0::/")), "")
+    except (OSError, UnicodeError):
+        path = ""
+    parts = path.split("/")
+    if all(part not in ("", ".", "..") for part in parts):
+        while parts:
+            yield os.path.join(root, *parts)
+            parts.pop()
+    yield root
+
+
 def _ram_bounds_bytes(root: str | None = None) -> tuple[int | None, int | None]:
     """`(total, available)` in bytes for a CPU-priced host, or `(None, None)`:
     psutil (macOS available from `mac_available_bytes`, Windows from
@@ -1480,10 +1496,12 @@ def _ram_bounds_bytes(root: str | None = None) -> tuple[int | None, int | None]:
             available = value
             break
     available = max(available - _reclaimable_slab_bytes(), 0)
-    limit, used = cgroup_limit_used_bytes(root)
-    if limit is not None:
-        total = min(total, limit)
-        available = min(available, max(limit - used, 0))
+    # A parent can have less room even when the child has a lower limit.
+    for directory in _cgroup_dirs(CGROUP_ROOT if root is None else root):
+        limit, used = cgroup_limit_used_bytes(directory)
+        if limit is not None:
+            total = min(total, limit)
+            available = min(available, max(limit - used, 0))
     return (total, available)
 
 

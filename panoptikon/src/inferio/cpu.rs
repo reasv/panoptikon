@@ -37,9 +37,7 @@ pub(super) const DEFAULT_KNEE_MAX_BUCKET_DISPERSION: f64 = 0.35;
 pub(super) struct MemRoots {
     /// `MemTotal`, `MemAvailable` and `SReclaimable`. Linux only.
     pub meminfo: PathBuf,
-    /// The cgroup filesystem root, read as the container's own cgroup (true
-    /// under the default cgroup namespace); a limit on an outer cgroup is not
-    /// seen. Linux only.
+    /// The visible cgroup mount. Linux only.
     pub cgroup: PathBuf,
 }
 
@@ -52,27 +50,41 @@ impl Default for MemRoots {
     }
 }
 
-/// This cgroup's memory limit in MiB: v2's `memory.max`, else v1's
-/// `memory.limit_in_bytes`. `None` when absent or `max`; v1's unlimited
-/// sentinel is larger than RAM and drops out of the `min`.
-fn cgroup_limit_mb(roots: &MemRoots) -> Option<u64> {
-    bytes_file_mb(&roots.cgroup.join("memory.max"))
-        .or_else(|| bytes_file_mb(&roots.cgroup.join("memory/memory.limit_in_bytes")))
+/// A systemd scope may have the smallest limit while other processes in
+/// its parent slice leave less room there. Take the two minima separately,
+/// pairing each limit with that same group's working set. Match memory.py.
+fn cgroup_bounds_mb(roots: &MemRoots) -> Option<(u64, u64)> {
+    let root = &roots.cgroup;
+    let membership = roots.meminfo.with_file_name("self").join("cgroup");
+    let leaf = std::fs::read_to_string(membership).ok().and_then(|text| {
+        let path = text.lines().find_map(|line| line.strip_prefix("0::/"))?;
+        // A cgroup outside the reader's namespace can start with /../.
+        path.split('/')
+            .all(|part| !matches!(part, "" | "." | ".."))
+            .then(|| root.join(path))
+    });
+    let leaf = leaf.as_ref().unwrap_or(root);
+    let bounds = leaf
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| {
+            let limit = bytes_file_mb(&dir.join("memory.max"))?;
+            let used = working_set_mb(dir, "memory.current", FILE_LRU_V2);
+            Some((limit, limit.saturating_sub(used)))
+        })
+        .reduce(|(total, free), (limit, room)| (total.min(limit), free.min(room)));
+    bounds.or_else(|| {
+        let dir = root.join("memory");
+        let limit = bytes_file_mb(&dir.join("memory.limit_in_bytes"))?;
+        let used = working_set_mb(&dir, "memory.usage_in_bytes", FILE_LRU_V1);
+        Some((limit, limit.saturating_sub(used)))
+    })
 }
 
-/// This cgroup's usage in MiB minus reclaimable page cache
-/// (`active_file + inactive_file`, as `MemAvailable` counts it), so a job
-/// that reads many files does not look out of memory. `inactive_file` alone
-/// is not enough: it can be 0 while `active_file` holds hundreds of MB.
-fn cgroup_used_mb(roots: &MemRoots) -> Option<u64> {
-    let v2 = bytes_file_mb(&roots.cgroup.join("memory.current"));
-    if let Some(used) = v2 {
-        let stat = roots.cgroup.join("memory.stat");
-        return Some(used.saturating_sub(file_lru_mb(&stat, FILE_LRU_V2)));
-    }
-    let used = bytes_file_mb(&roots.cgroup.join("memory/memory.usage_in_bytes"))?;
-    let stat = roots.cgroup.join("memory/memory.stat");
-    Some(used.saturating_sub(file_lru_mb(&stat, FILE_LRU_V1)))
+/// Exclude reclaimable file pages, as MemAvailable does on the host.
+fn working_set_mb(dir: &std::path::Path, usage: &str, keys: [&str; 2]) -> u64 {
+    let used = bytes_file_mb(&dir.join(usage)).unwrap_or(0);
+    used.saturating_sub(file_lru_mb(&dir.join("memory.stat"), keys))
 }
 
 /// The two file-LRU rows of a `memory.stat`, under v2's names and v1's.
@@ -154,7 +166,7 @@ fn ram_total_mb(roots: &MemRoots) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let total = super::rocm::meminfo_mb(&roots.meminfo, "MemTotal")?;
-        Some(cgroup_limit_mb(roots).map_or(total, |limit| limit.min(total)))
+        Some(cgroup_bounds_mb(roots).map_or(total, |(limit, _)| limit.min(total)))
     }
     #[cfg(target_os = "windows")]
     {
@@ -174,11 +186,7 @@ fn ram_total_mb(roots: &MemRoots) -> Option<u64> {
 /// sysfs fixture on another OS must use its matching meminfo and cgroup.
 pub(super) fn linux_ram_available_mb(roots: &MemRoots) -> Option<u64> {
     let available = super::rocm::ram_deliverable_mb(&roots.meminfo)?;
-    let Some(limit) = cgroup_limit_mb(roots) else {
-        return Some(available);
-    };
-    let used = cgroup_used_mb(roots).unwrap_or(0);
-    Some(available.min(limit.saturating_sub(used)))
+    Some(cgroup_bounds_mb(roots).map_or(available, |(_, room)| available.min(room)))
 }
 
 /// RAM the OS could deliver now, in MiB, as the worker's `"ram"` reading
@@ -446,8 +454,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(cgroup_limit_mb(&v2), Some(gib16));
-        assert_eq!(cgroup_used_mb(&v2), Some(6 * 1024), "the working set");
+        assert_eq!(cgroup_bounds_mb(&v2), Some((gib16, 10 * 1024)));
 
         // cgroup v1: the same facts under the controller's own names.
         let v1 = roots_with(
@@ -462,8 +469,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(cgroup_limit_mb(&v1), Some(gib16));
-        assert_eq!(cgroup_used_mb(&v1), Some(6 * 1024));
+        assert_eq!(cgroup_bounds_mb(&v1), Some((gib16, 10 * 1024)));
 
         // The reclaimable half is **both** file LRUs. A live container under
         // `--memory 16g` measured `inactive_file 0 / active_file 543 MB`:
@@ -478,13 +484,13 @@ mod tests {
                 ("memory.stat", "inactive_file 0\nactive_file 3221225472\n"),
             ],
         );
-        assert_eq!(cgroup_used_mb(&active_only), Some(6 * 1024));
+        assert_eq!(cgroup_bounds_mb(&active_only), Some((gib16, 10 * 1024)));
 
         // Unlimited (v2 writes `max`), and no cgroup files at all.
         let unlimited = roots_with(dir.path(), "unlimited", &[("memory.max", "max\n")]);
-        assert_eq!(cgroup_limit_mb(&unlimited), None);
+        assert_eq!(cgroup_bounds_mb(&unlimited), None);
         let absent = roots_with(dir.path(), "absent", &[]);
-        assert_eq!(cgroup_limit_mb(&absent), None);
+        assert_eq!(cgroup_bounds_mb(&absent), None);
 
         assert_eq!(ram_total_mb(&v2), Some(gib16), "the total is the limit");
         assert_eq!(
@@ -498,6 +504,30 @@ mod tests {
             assert_eq!(ram_total_mb(roots), Some(RAM_MB));
             assert_eq!(ram_available_mb(roots), Some(40 * 1024));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_cgroups_bound_capacity_and_room_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots_with(
+            dir.path(),
+            "slice",
+            &[
+                ("parent/memory.max", "8589934592"),
+                ("parent/memory.current", "7516192768"),
+                ("parent/memory.stat", "active_file 1073741824"),
+                ("parent/app/memory.max", "6442450944"),
+                ("parent/app/memory.current", "1073741824"),
+            ],
+        );
+        let membership = roots.meminfo.with_file_name("self").join("cgroup");
+        std::fs::create_dir(membership.parent().unwrap()).unwrap();
+        std::fs::write(&membership, "0::/parent/app\n").unwrap();
+        assert_eq!(ram_total_mb(&roots), Some(6 * 1024));
+        assert_eq!(ram_available_mb(&roots), Some(2 * 1024));
+        std::fs::write(&membership, "0::/../cgroup/parent\n").unwrap();
+        assert_eq!(ram_total_mb(&roots), Some(RAM_MB));
     }
 
     /// The Linux reader is the `/proc/meminfo` parser `rocm.rs` already owns,

@@ -796,14 +796,17 @@ carrying a footnote forever, and the footnote is the whole complaint.
   on the host side; `inactive_file` alone missed a measured `active_file
   543 MB`). They must agree: the ledger's registration cross-check compares
   the worker's total against the device's, and a divergent worker is
-  dispatched with no admission at all — no grants, no ramp, no store. Two
-  gaps are known and accepted. The device **total** is fixed at probe time,
-  so a `docker update --memory` under a running gateway moves only the free
-  reading and never the capacity the budgets are cut from. And the path is
-  the cgroup **root**, not one resolved
-  through `/proc/self/cgroup`, so a limit set on an *outer* cgroup — a
-  container run with `--cgroupns=host`, or a systemd slice's `MemoryMax=` —
-  is invisible and the machine's own figures stand.
+  dispatched with no admission at all — no grants, no ramp, no store.
+  On cgroup v2, both readers follow
+  `/proc/self/cgroup` from the process’s own group to the visible mount root.
+  Each finite `memory.max` bounds capacity. The smallest remaining room
+  across those groups bounds free RAM. For example, a 6 GiB scope with
+  1 GiB in use has only 2 GiB available if its 8 GiB parent slice has a
+  6 GiB working set. Limits above the visible mount still cannot be read.
+  An unreadable or out-of-namespace membership falls back to the mount
+  root, as does cgroup v1. Device capacity stays fixed at probe time.
+  A live change to the limit updates the free reading, and a restart
+  refreshes capacity.
 - **The GPU name rounds up to a 4 GiB grid**, reusing `rocm.rs`'s
   `capacity_gb_up_4` rather than the nearest-GiB rule MPS uses. What every OS
   calls "total RAM" is what it could count after firmware reservations —

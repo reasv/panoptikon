@@ -1709,8 +1709,17 @@ impl ModelManager {
         // Charged before spawning so no window granted meanwhile collides with
         // the incoming weights; released when the guards drop.
         let mut _load_reservations: Vec<LoadReservation> = Vec::new();
-        for gpu in device_keys.iter().flatten() {
-            let reserve = || self.ledger.reserve_load(inference_id, cost, gpu, None);
+        for key in &device_keys {
+            let reserve = || async {
+                match key {
+                    Some(gpu) => {
+                        self.ledger
+                            .reserve_load(inference_id, cost, gpu, None)
+                            .await
+                    }
+                    None => self.ledger.reserve_masked_load(inference_id, cost),
+                }
+            };
             let mut reservation = reserve().await;
             if reservation.as_ref().is_err_and(|failure| failure.host_ram)
                 && let Some(warm) = claimed.take()
@@ -3318,27 +3327,32 @@ metadata.cost.seed_units = 1000000
         };
         // 6 GiB available on a 16 GiB host, with 2 GiB reserved for the OS.
         fs::write(&roots.meminfo, "MemAvailable: 6291456 kB\n").unwrap();
-        let profiles = Arc::new(RecordingProfiles::default());
-        let setup = test_manager_with(ManagerOpts {
-            gpus: rocm_test_gpus().with_cpu(16 * 1024, roots),
-            calibration: Some(profiles.clone()),
-            ..Default::default()
-        });
-        let manager = &setup.manager;
-        let err = load(manager, "device/test", "k", -1)
-            .await
-            .expect_err("the second replica cannot fit");
-        let reason = format!("{err:#}");
-        assert!(
-            reason.contains("host RAM") && reason.contains("1024"),
-            "{reason}"
-        );
-        assert_eq!(profiles.reservation_gpus.lock().unwrap().len(), 2);
-        let health = manager.health();
-        assert_eq!(health.model_count, 0);
-        assert_eq!(health.vram.len(), 3);
-        assert!(health.vram.iter().all(|gpu| gpu.load_reservations_mb == 0));
-        manager.shutdown().await;
+        // A numeric CUDA mask leaves the cards unknown until the load
+        // reply. Both replicas still need RAM, without a GPU profile lookup.
+        let masked = GpuInventory::masked(test_gpus().gpus().unwrap().to_vec());
+        for (gpus, lookups, devices) in [(rocm_test_gpus(), 2, 3), (masked, 0, 1)] {
+            let profiles = Arc::new(RecordingProfiles::default());
+            let setup = test_manager_with(ManagerOpts {
+                gpus: gpus.with_cpu(16 * 1024, roots.clone()),
+                calibration: Some(profiles.clone()),
+                ..Default::default()
+            });
+            let manager = &setup.manager;
+            let err = load(manager, "device/test", "k", -1)
+                .await
+                .expect_err("the second replica cannot fit");
+            let reason = format!("{err:#}");
+            assert!(
+                reason.contains("host RAM") && reason.contains("1024"),
+                "{reason}"
+            );
+            assert_eq!(profiles.reservation_gpus.lock().unwrap().len(), lookups);
+            let health = manager.health();
+            assert_eq!(health.model_count, 0);
+            assert_eq!(health.vram.len(), devices);
+            assert!(health.vram.iter().all(|gpu| gpu.load_reservations_mb == 0));
+            manager.shutdown().await;
+        }
     }
 
     /// A model whose known base is larger than the card is refused politely:

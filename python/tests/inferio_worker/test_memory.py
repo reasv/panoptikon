@@ -3134,6 +3134,26 @@ def test_the_cpu_device_is_bounded_by_the_cgroup_limit(tmp_path) -> None:
             assert memory.ram_gpu_name() == "CPU (128 GB)"
 
 
+def test_nested_cgroups_bound_capacity_and_room_independently(tmp_path) -> None:
+    root = tmp_path / "cgroup"
+    parent = root / "parent"
+    app = parent / "app"
+    app.mkdir(parents=True)
+    (parent / "memory.max").write_text(str(8 << 30))
+    (parent / "memory.current").write_text(str(7 << 30))
+    (parent / "memory.stat").write_text(f"active_file {1 << 30}")
+    (app / "memory.max").write_text(str(6 << 30))
+    (app / "memory.current").write_text(str(1 << 30))
+    membership = tmp_path / "self" / "cgroup"
+    membership.parent.mkdir()
+    membership.write_text("0::/parent/app\n")
+    ram = FakeRam(total_mb=64 * 1024, available_mb=40 * 1024)
+    with cpu_host(ram, cgroup=str(root), meminfo=str(tmp_path / "meminfo")):
+        assert memory.ram_free_total_mb() == (2 * 1024, 6 * 1024)
+        membership.write_text("0::/../cgroup/parent\n")
+        assert memory.ram_free_total_mb() == (40 * 1024, 64 * 1024)
+
+
 def test_the_diagnostic_gpu_names_match_the_orchestrator_probes() -> None:
     # Both are byte-identical to the probe's own name for the same host: RAM
     # rounded *up* to a 4 GiB grid, and the Mac's chip plus `hw.memsize`.

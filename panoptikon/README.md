@@ -587,7 +587,12 @@ at least 2 GiB, or a quarter of RAM on a machine under 8 GiB): `margin` can
 raise that reserve, never lower it. So under
 `[inference_local.vram.gpu."CPU"]`, `margin = 0` and `cap_fraction = 1.0` do
 not hand over all of RAM: the reserve is still kept.
-On Linux, Panoptikon excludes reclaimable kernel slab from free RAM and
+On Linux, Auto also accounts for visible cgroup v2 limits, including
+systemd’s `MemoryMax`. If another service in the same slice uses RAM,
+the slice can have less memory left than Panoptikon’s own limit allows.
+Restart Panoptikon after changing the limit to refresh the detected capacity.
+
+Panoptikon excludes reclaimable kernel slab from free RAM on Linux and
 asks the kernel to prefer inference workers if it must kill a process.
 The kernel makes the final choice. After a suspected memory kill during
 inference, Auto initially caps the affected model on that device at half
@@ -597,6 +602,11 @@ lift the cap. Repeated kills increase the wait.
 On a discrete GPU with a saved host RAM profile, the reduced limit survives
 a restart on the same build and PyTorch version. Cards of the same architecture
 share that profile. The clean-window count starts over after a restart.
+
+If `CUDA_VISIBLE_DEVICES` selects cards by number, Auto may learn the
+card’s identity only when the worker loads. It still budgets host RAM for
+each such load when the NVIDIA inventory is available. Use a GPU UUID
+to let Auto account for that card’s VRAM before the first load.
 
 Overrides are per **GPU instance**, keyed by GPU UUID (`nvidia-smi -L`
 prints them; ROCm keys its GPUs differently — see below), not by card model

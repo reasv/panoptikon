@@ -220,6 +220,11 @@ Behavior (important)
     Compare with 16 windows of requests before opening or resuming a trial.
     Without a count use completed demand since the queue last ran dry.
     Keep the estimate out of memory accounting and Python worker frames.
+  - Keep Linux host memory readings in cpu.rs and inferio_worker/memory.py
+    aligned. Walk visible cgroup v2 ancestors from /proc/self/cgroup to the
+    mount root. Take the smallest capacity and the smallest remaining room
+    separately. A parent slice can have less room than a smaller scope.
+    Subtract reclaimable file pages from usage at each level.
   - For scaling models on discrete cards with a CPU ledger, refresh host
     room and reserve both devices under one lock in ledger/load_reservations.rs.
     Each guard holds the larger of session load RSS and an estimate for
@@ -228,6 +233,10 @@ Behavior (important)
     CPU, MPS and APUs on their existing shared RAM path. End-of-load RSS
     can miss the peak. Keep the claim through spawn and release on refusal,
     cancellation or completion, including partial replica sets.
+    With a numeric CUDA mask the card may only be identifiable after
+    load. Reserve cold host RAM for each unresolved replica when CUDA
+    devices are available for adoption. Leave the mask intact and defer
+    the GPU claim until the worker reports its UUID.
   - Discrete GPU host RAM history is local to the exact calibration key,
     torch version and generator. Refit stored peaks with the current estimator.
     A new replica always supplies its own load RSS and live free RAM reading.

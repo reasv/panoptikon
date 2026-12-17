@@ -231,23 +231,7 @@ impl VramLedger {
                 // fallback. Read RSS under the same lock as both bookings.
                 let rss = state.calibration.get(&key).map_or(0, |cal| cal.load_rss_mb);
                 let host_mb = host_load_mb(measured, rss);
-                let room_mb = self.headroom_locked(&state, cpu::DEVICE_KEY);
-                if host_mb > room_mb {
-                    return Err(OversizedLoad {
-                        inference_id: inference_id.to_owned(),
-                        gpu: gpu.to_owned(),
-                        needs_mb: host_mb,
-                        room_mb,
-                        refusal_duration: None,
-                        host_ram: true,
-                    });
-                }
-                state
-                    .gpus
-                    .get_mut(cpu::DEVICE_KEY)
-                    .expect("host booking requires CPU ledger")
-                    .load_reservations
-                    .insert(id, host_mb);
+                self.book_host_load(&mut state, id, inference_id, gpu, host_mb)?;
             }
             if !host_only {
                 state
@@ -304,11 +288,70 @@ impl VramLedger {
         Ok(Some((
             LoadReservation {
                 ledger: Arc::downgrade(self),
-                gpu: gpu.to_owned(),
+                gpu: Some(gpu.to_owned()),
                 id,
             },
             exceeds_headroom,
         )))
+    }
+
+    /// A numeric CUDA mask hides the device key until the worker reports
+    /// its UUID. Reserve the cold host estimate without choosing a GPU.
+    pub fn reserve_masked_load(
+        self: &Arc<Self>,
+        inference_id: &str,
+        cost: CostDimension,
+    ) -> Result<Option<LoadReservation>, OversizedLoad> {
+        if !cost.scales() || self.lock().inventory.adoptable().is_empty() {
+            return Ok(None);
+        }
+        self.refresh_host_ram_now(cpu::DEVICE_KEY);
+        let mut state = self.lock();
+        if !state.gpus.contains_key(cpu::DEVICE_KEY) {
+            return Ok(None);
+        }
+        Self::refresh_pools_locked(&mut state);
+        let id = state.next_id();
+        self.book_host_load(
+            &mut state,
+            id,
+            inference_id,
+            "a masked CUDA device",
+            host_load_mb(None, 0),
+        )?;
+        Ok(Some(LoadReservation {
+            ledger: Arc::downgrade(self),
+            gpu: None,
+            id,
+        }))
+    }
+
+    fn book_host_load(
+        &self,
+        state: &mut LedgerState,
+        id: u64,
+        inference_id: &str,
+        gpu: &str,
+        needs_mb: u64,
+    ) -> Result<(), OversizedLoad> {
+        let room_mb = self.headroom_locked(state, cpu::DEVICE_KEY);
+        if needs_mb > room_mb {
+            return Err(OversizedLoad {
+                inference_id: inference_id.to_owned(),
+                gpu: gpu.to_owned(),
+                needs_mb,
+                room_mb,
+                refusal_duration: None,
+                host_ram: true,
+            });
+        }
+        state
+            .gpus
+            .get_mut(cpu::DEVICE_KEY)
+            .expect("host booking requires CPU ledger")
+            .load_reservations
+            .insert(id, needs_mb);
+        Ok(())
     }
 
     /// Mark this pair condemned, for tests.
@@ -328,11 +371,11 @@ impl VramLedger {
         state.remembered_working_sets.contains_key(&key) || state.death_verdicts.contains_key(&key)
     }
 
-    fn release_load_reservation(&self, gpu: &str, id: u64) {
+    fn release_load_reservation(&self, gpu: Option<&str>, id: u64) {
         // IDs are unique across devices. A single guard owns both claims,
         // including on a failed or cancelled multi-replica load.
         let mut state = self.lock();
-        for device in [gpu, cpu::DEVICE_KEY] {
+        for device in gpu.into_iter().chain([cpu::DEVICE_KEY]) {
             if let Some(ledger) = state.gpus.get_mut(device) {
                 ledger.load_reservations.remove(&id);
             }
@@ -399,14 +442,14 @@ impl std::error::Error for OversizedLoad {}
 /// Charge held for an in-flight load; released on drop.
 pub struct LoadReservation {
     ledger: Weak<VramLedger>,
-    gpu: String,
+    gpu: Option<String>,
     id: u64,
 }
 
 impl Drop for LoadReservation {
     fn drop(&mut self) {
         if let Some(ledger) = self.ledger.upgrade() {
-            ledger.release_load_reservation(&self.gpu, self.id);
+            ledger.release_load_reservation(self.gpu.as_deref(), self.id);
         }
     }
 }
