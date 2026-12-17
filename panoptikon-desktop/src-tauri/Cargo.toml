@@ -14,7 +14,7 @@ name = "panoptikon-desktop"
 path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
+tauri-build = { version = "2.7.6", features = [] }
 
 [dependencies]
 anyhow = "1"

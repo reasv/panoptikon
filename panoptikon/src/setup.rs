@@ -1381,13 +1381,12 @@ mod tests {
         }
     }
 
-    /// The auto-detection decision table: macOS is always the PyPI/MPS path
-    /// (even with stray GPU evidence), any NVIDIA probe wins CUDA, ROCm
-    /// evidence only counts on x86_64 Linux, and no evidence means CPU.
     #[test]
     fn desktop_setup_is_explicit_non_destructive_and_rechecks_policy() {
-        let mut local = crate::config::InferenceLocalConfig::default();
-        local.enabled = true;
+        let mut local = crate::config::InferenceLocalConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let options = desktop_setup_options(&local, Accelerator::Auto).unwrap();
         assert_eq!(options.accelerator, Some(Accelerator::Auto));
         assert!(!options.skip_if_converged && !options.force);
@@ -1402,6 +1401,9 @@ mod tests {
         assert!(desktop_setup_options(&local, Accelerator::Auto).is_err());
     }
 
+    /// The auto-detection decision table: macOS is always the PyPI/MPS path
+    /// (even with stray GPU evidence), any NVIDIA probe wins CUDA, ROCm
+    /// evidence only counts on x86_64 Linux, and no evidence means CPU.
     #[test]
     fn accelerator_decision_table() {
         // macOS: always PyPI wheels, which on Apple Silicon carry Metal.

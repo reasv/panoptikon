@@ -29,6 +29,8 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTFLAGS: -D warnings
+      # Use the same interpreter as the managed inference environment.
+      UV_PYTHON: "3.12"
     strategy:
       fail-fast: false
       matrix:
