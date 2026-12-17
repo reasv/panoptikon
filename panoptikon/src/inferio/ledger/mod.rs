@@ -1171,6 +1171,7 @@ struct Persisted {
     knee: Option<u64>,
     /// `(failed_trials, retest_after)` as [`calibration_store`] rounds them.
     cadence: (u32, u32),
+    ram_retry_units: Option<u64>,
 }
 
 /// Per-(model, GPU) calibration state: the fit, its samples, the anchor and

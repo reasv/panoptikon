@@ -909,6 +909,11 @@ booked centrally on the CPU device. It is never a throughput signal.
   matching nonempty generator. Recompute the price from the bounded ring
   of positive peaks. Ignore mismatched arrays. A single measured size
   retains the cold-start item cap. Shipped profiles provide no RAM evidence.
+  A suspected kill during a booked window saves the reduced limit separately
+  as `ram_retry_units` under the same local-only rules. Matching restarts
+  count clean windows from zero. The first doubled window cannot raise the
+  saved limit. The second confirmation clears it. An unrelated fit update on
+  a card sharing the architecture preserves the smaller outstanding limit.
 - **Booking.** Each grant books `fixed + units × MiB per unit` on the CPU
   device, held until the grant settles. There the replica's resident set
   counts as our footprint, not as external usage, and its charge is

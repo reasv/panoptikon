@@ -128,6 +128,9 @@ pub struct CalibrationProfile {
     pub ram_startup_mb: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ram_first_units: u64,
+    /// Temporary ceiling after a possible host kill, independent of the fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_retry_units: Option<u64>,
     /// The fit sample ring as parallel arrays: `sample_units[i]` units
     /// allocated `sample_delta_mb[i]` MiB over `allocated_at_load`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -190,6 +193,7 @@ impl CalibrationProfile {
         self.ram_delta_mb.clear();
         self.ram_startup_mb = 0;
         self.ram_first_units = 0;
+        self.ram_retry_units = None;
         self.sample_units.clear();
         self.sample_delta_mb.clear();
     }
@@ -263,6 +267,7 @@ impl CalibrationProfile {
             ring,
             startup_mb: self.ram_startup_mb,
             first_units: self.ram_first_units,
+            retry_units: self.ram_retry_units.filter(|units| *units > 0),
         }
     }
 
@@ -336,6 +341,7 @@ pub struct RamEvidence {
     pub ring: VecDeque<FitSample>,
     pub startup_mb: u64,
     pub first_units: u64,
+    pub retry_units: Option<u64>,
 }
 
 /// What a matched profile seeds in the ledger.
@@ -394,6 +400,8 @@ pub struct ProfileUpdate {
     /// the stored ones.
     pub knee_rates: Vec<(u64, f64)>,
     pub ram: RamEvidence,
+    /// Only clear a cap this device actually held and recovered from.
+    pub recovered_ram_limit: Option<u64>,
     pub max_units_measured: u64,
     pub local_samples: u32,
     pub ring: Vec<FitSample>,
@@ -768,6 +776,7 @@ impl CalibrationStore {
                 ram_delta_mb: Vec::new(),
                 ram_startup_mb: update.ram.startup_mb,
                 ram_first_units: update.ram.first_units,
+                ram_retry_units: update.ram.retry_units,
                 samples: update.samples.min(u32::MAX as usize) as u32,
                 residual_mb: update.residual_mb,
                 measured_at: now_rfc3339(),
@@ -791,6 +800,13 @@ impl CalibrationStore {
                 .unwrap_or_default();
             profile.ram_startup_mb = profile.ram_startup_mb.max(prior.startup_mb);
             profile.ram_first_units = profile.ram_first_units.max(prior.first_units);
+            // A sibling's ordinary fit update cannot remove a pending retry.
+            if let Some(limit) = prior
+                .retry_units
+                .filter(|limit| Some(*limit) != update.recovered_ram_limit)
+            {
+                profile.ram_retry_units = Some(profile.ram_retry_units.unwrap_or(limit).min(limit));
+            }
             let mut ram = prior.ring;
             for sample in update.ram.ring {
                 if sample.units > 0 && sample.delta_mb > 0 {
@@ -1354,6 +1370,7 @@ mod tests {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            recovered_ram_limit: None,
             max_units_measured: 1024,
             local_samples: 12,
             ring: (1..=4).map(|k| sample(k * 8)).collect(),
@@ -2443,6 +2460,7 @@ sample_delta_mb = [80, 160]
             ring: [sample(4), sample(8)].into(),
             startup_mb: 700,
             first_units: 2,
+            retry_units: Some(4),
         };
         let row = || update("clip/vit", "fp16", 0.79);
         open().record(ProfileUpdate {

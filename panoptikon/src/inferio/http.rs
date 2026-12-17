@@ -2398,6 +2398,7 @@ metadata.cost.unit = "none"
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            recovered_ram_limit: None,
             max_units_measured: 1024,
             local_samples: 12,
             ring: Vec::new(),

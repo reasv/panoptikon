@@ -181,6 +181,11 @@ Behavior (important)
   A 413 on an isolated input gets the same resource verdict as a direct
   single-input 413. Drain the item JoinSet and check for task failures before
   classifying the job. A panic can bypass the item counters.
+- A possible kill with host RAM booked on a discrete GPU stores the reduced
+  limit alongside local RAM evidence. A matching restart begins the clean
+  window count again. Keep the reduced limit through a tentative doubling
+  and remove it only after confirmation. Preserve the measured anchor and
+  working size. A sibling's ordinary fit update cannot clear the limit.
 - The temporary per-device refusal after repeated worker deaths or single-item
   host allocation failures uses the manager's bounded `cooldown_max`. Carry
   that duration into both errors. It applies independently of the exponential

@@ -90,6 +90,11 @@ impl VramLedger {
         // Recompute the price using the live estimator. One size still
         // requires item caps. The new worker supplies its own RSS baseline.
         if confirms && private_gpu && cal.ram_samples.is_empty() {
+            if let Some(limit) = seed.ram.retry_units {
+                cal.death_cap_units = Some(limit);
+                cal.death_retest_after = RETEST_WINDOWS;
+                cal.death_retests = 1;
+            }
             cal.ram_samples = seed.ram.ring;
             cal.ram_first_units = cal.ram_first_units.max(seed.ram.first_units);
             cal.ram_startup_mb = cal.ram_startup_mb.max(seed.ram.startup_mb);
@@ -135,6 +140,7 @@ impl VramLedger {
                 fit_version: cal.fit.map(|fit| fit.version).unwrap_or(0),
                 knee: cal.knee_units.filter(|_| cal.knee_is_local),
                 cadence: stored_cadence(cal),
+                ram_retry_units: cal.death_cap_units,
             });
         }
         tracing::debug!(
@@ -207,6 +213,18 @@ impl VramLedger {
             return None;
         }
         let before = cal.persisted;
+        // A tentative doubling has yet to earn its place. Until confirmed,
+        // restart at the last reduced limit even if the fit changed meanwhile.
+        let ram_retry_units = cal
+            .death_cap_units
+            .filter(|_| entry.has_ram_side())
+            .map(|limit| {
+                if cal.death_confirmations > 0 {
+                    limit / 2
+                } else {
+                    limit
+                }
+            });
         let fit_version = cal.fit.map(|fit| fit.version).unwrap_or(0);
         // Only a working size a trial here measured is written; `None` leaves
         // the stored one as it is.
@@ -219,6 +237,7 @@ impl VramLedger {
             before.fit_version == fit_version
                 && before.anchor >= anchor
                 && (knee.is_none() || before.knee == knee)
+                && before.ram_retry_units == ram_retry_units
                 && before.cadence == cadence
         }) && !unfinished
             && !ram_changed
@@ -232,6 +251,7 @@ impl VramLedger {
             fit_version,
             knee,
             cadence,
+            ram_retry_units,
         });
         let fit = cal.fit.filter(|_| cal.fit_is_local);
         let reason = match before {
@@ -277,7 +297,11 @@ impl VramLedger {
                 ring: cal.ram_samples.clone(),
                 startup_mb: cal.ram_startup_mb,
                 first_units: cal.ram_first_units,
+                retry_units: ram_retry_units,
             },
+            recovered_ram_limit: before
+                .and_then(|old| old.ram_retry_units)
+                .filter(|_| ram_retry_units.is_none()),
             max_units_measured,
             local_samples: cal.local_samples,
             ring: cal.samples.iter().copied().collect(),

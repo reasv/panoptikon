@@ -1520,6 +1520,91 @@ fn a_reload_books_the_start_up_its_first_batch_adds() {
     drop(token);
 }
 
+fn restart_host(root: &tempfile::TempDir) -> Arc<VramLedger> {
+    let store = CalibrationStore::with_debounce(
+        StorePaths {
+            shipped_dirs: Vec::new(),
+            local_path: root.path().join("inferio/calibration.toml"),
+        },
+        StoreEnv {
+            platform: "linux".to_owned(),
+            backend: "cuda".to_owned(),
+            generator: "panoptikon test".to_owned(),
+        },
+        Duration::ZERO,
+    );
+    let ledger = host_with_cards(&[GPU], 200_000, Some(store), CPU_RAM_MB);
+    ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
+    ledger
+}
+
+/// A fitted working size is safe on the original inputs. When the cost
+/// doubles and kills a booked worker, restarting before the retry must
+/// leave enough room for the first new measurement, just like a warm retry.
+#[test]
+fn restart_after_a_booked_death_does_not_repeat_the_failed_batch() {
+    const MODEL: &str = "g/death";
+    let root = tempfile::tempdir().unwrap();
+    let load = |ledger: &Arc<VramLedger>| cold_gpu_replica(ledger, MODEL, GPU, item_cost(8));
+    {
+        let ledger = restart_host(&root);
+        let (handle, admission) = load(&ledger);
+        measure_ram_cost(&handle, &admission, 0, RAM_PER_UNIT_MB);
+        for _ in 0..12 {
+            window_at_the_rate(&handle, &admission, |units| units.min(8) as f64);
+            if row(&ledger, MODEL).knee_is_local {
+                break;
+            }
+        }
+        ledger.profiles.as_ref().unwrap().flush();
+    }
+    let ledger = restart_host(&root);
+    let (_handle, admission) = load(&ledger);
+    let working = row(&ledger, MODEL).knee_units.unwrap();
+    assert_eq!(working, 8);
+    let room = working * RAM_PER_UNIT_MB * 3 / 2;
+    cpu_free_to_book(&ledger, room);
+    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(token.grant().unit_budget, working);
+    assert!(token.grant().ram_mb > 0);
+    token.finish(WindowOutcome::WorkerDied);
+    drop(admission);
+    ledger.profiles.as_ref().unwrap().flush();
+    let heavier = 2 * RAM_PER_UNIT_MB;
+    for retry in [restart_host(&root), ledger] {
+        let (handle, admission) = load(&retry);
+        cpu_free_to_book(&retry, room);
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        let units = token.grant().unit_budget;
+        assert!(
+            units == working / 2 && units * heavier <= room,
+            "retry {units} at {heavier} MiB per unit exceeds {room} MiB (clean start {working})"
+        );
+        handle.lock().unwrap().record_measurements(vec![ram_batch(
+            units,
+            RSS_AT_LOAD_MB + units * heavier,
+            RSS_AT_LOAD_MB,
+        )]);
+        token.finish(WindowOutcome::Responded { oom: None });
+    }
+    // More room allows a full retry. Even a flush during the trial must
+    // retain the smaller limit until the second confirmation.
+    let restart_limit = || {
+        let fresh = restart_host(&root);
+        let (_handle, _admission) = load(&fresh);
+        row(&fresh, MODEL).death_cap_units
+    };
+    let retry = restart_host(&root);
+    let (handle, admission) = load(&retry);
+    for _ in 0..RETEST_WINDOWS {
+        assert_eq!(ram_window(&handle, &admission).unit_budget, working / 2);
+    }
+    assert_eq!(ram_window(&handle, &admission).unit_budget, working);
+    assert_eq!(restart_limit(), Some(working / 2));
+    assert_eq!(ram_window(&handle, &admission).unit_budget, working);
+    assert_eq!(restart_limit(), None);
+}
+
 /// A fresh store and ledger resume the RAM cost, including a peak that
 /// changed only host RAM, and charge the new replica's own resident set.
 #[test]
@@ -1527,23 +1612,7 @@ fn a_restart_reprices_host_ram_and_books_startup_on_the_first_grant() {
     const STARTUP: u64 = 700;
     const MODEL: &str = "g/restart";
     let root = tempfile::tempdir().unwrap();
-    let restart = || {
-        let store = CalibrationStore::with_debounce(
-            StorePaths {
-                shipped_dirs: Vec::new(),
-                local_path: root.path().join("inferio/calibration.toml"),
-            },
-            StoreEnv {
-                platform: "linux".to_owned(),
-                backend: "cuda".to_owned(),
-                generator: "panoptikon test".to_owned(),
-            },
-            Duration::ZERO,
-        );
-        let ledger = host_with_cards(&[GPU], 200_000, Some(store), CPU_RAM_MB);
-        ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
-        ledger
-    };
+    let restart = || restart_host(&root);
     let key = (MODEL.to_owned(), GPU.to_owned());
     let before = {
         let ledger = restart();

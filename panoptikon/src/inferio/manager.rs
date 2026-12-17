@@ -2871,6 +2871,7 @@ metadata.cost.seed_units = 1000000
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            recovered_ram_limit: None,
             max_units_measured: 16,
             local_samples: 3,
             ring: vec![FitSample {
