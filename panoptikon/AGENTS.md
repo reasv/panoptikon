@@ -181,6 +181,10 @@ Behavior (important)
   A 413 on an isolated input gets the same resource verdict as a direct
   single-input 413. Drain the item JoinSet and check for task failures before
   classifying the job. A panic can bypass the item counters.
+- When an implementation recovers from an allocation failure and reports
+  smaller chunks, keep that item cap for the rest of the worker window.
+  The ledger receives the negative sample at settlement. Do not persist
+  the worker cap as a shape ceiling.
 - A possible kill with host RAM booked on a discrete GPU stores the reduced
   limit alongside local RAM evidence. A matching restart begins the clean
   window count again. Keep the reduced limit through a tentative doubling

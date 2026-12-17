@@ -530,6 +530,10 @@ the lower of free physical memory and available commit sets the limit.
 If memory has fallen, Auto allows for fixed costs such as startup before
 calculating how many items still fit. It always tries at least one item.
 
+If a model recovers from an allocation failure by processing smaller chunks,
+Auto uses the reported smaller chunk size as a cap for the rest of that
+window. The next window follows the server's updated memory budget.
+
 Auto allows for the largest input when reserving memory for a batch.
 A long document or large image can still exceed the available memory
 even if processed alone.

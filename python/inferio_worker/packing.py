@@ -1788,6 +1788,11 @@ def run_window(
                 clamped=clamped,
             )
             if absorbed_ooms:
+                # The ledger sees this failure only after the window ends.
+                # Reuse the smaller successful chunk for the remaining items
+                # without turning a transient failure into a shape ceiling.
+                if executed and executed < len(batch):
+                    cap_items = executed
                 logger.warning(
                     "the impl's own halving loop absorbed %d out-of-memory "
                     "condition(s) inside a batch of %d inputs; reporting it as a "

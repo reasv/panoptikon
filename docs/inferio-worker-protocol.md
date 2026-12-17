@@ -1461,6 +1461,12 @@ whatever ran before the failure, and an out-of-memory batch is precisely the
 sample the orchestrator most needs. The error semantics are unchanged (the
 request failed, the worker stays alive); the fields are advisory telemetry.
 
+When the implementation recovers from an allocation failure and reports a
+smaller largest successful chunk, the worker caps the remaining batches in
+that window at that many items. It reports the original failure as an
+`oom` measurement. This temporary cap expires at the next grant and does
+not generate an `index_limit` clamp.
+
 A whole-batch out-of-memory condition the harness could not recover from is
 additionally recognisable from the error *message*, which the orchestrator
 classifies without parsing anything structured:

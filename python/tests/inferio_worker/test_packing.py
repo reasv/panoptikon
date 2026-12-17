@@ -1864,27 +1864,24 @@ def test_a_failed_batch_is_never_priced(fake_torch):
     assert measurements[1]["items"] == 2
 
 
-def slowing_impl(cuda):
-    """Each pool-growing batch takes 4x longer than the previous one."""
-    calls = {"n": 0}
-
-    def predict(inputs):
-        import time
-
-        calls["n"] += 1
-        cuda.grow_pool(100)
-        time.sleep(0.01 * (4 ** (calls["n"] - 1)))
-        return [None] * len(inputs)
-
-    return SimpleNamespace(predict=predict)
-
-
 @pytest.mark.parametrize("backend", ["fake_torch", "fake_rocm_torch"], ids=["cuda", "rocm"])
 def test_throughput_collapse_flags_a_spilling_growth_batch(request, backend):
     """On CUDA and HIP, compare equally sized growing batches even when the
     backend has other OOM signals. A smaller tail can be slow from overhead."""
     cuda = request.getfixturevalue(backend)
-    payload = run_items(slowing_impl(cuda), 5, unit_budget=2)
+    # Advance only the packing clock. Scheduler delays on busy runners
+    # can otherwise mask the fourfold slowdown between growing batches.
+    elapsed = 0.0
+    durations = iter((0.01, 0.04, 0.16))
+
+    def grow(_):
+        nonlocal elapsed
+        cuda.grow_pool(100)
+        elapsed += next(durations)
+
+    with mock.patch.object(packing, "time", wraps=packing.time) as clock:
+        clock.perf_counter.side_effect = lambda: elapsed
+        payload = run_items(Recorder(on_batch=grow), 5, unit_budget=2)
     flags = [m.get("throughput_collapse") for m in payload["measurements"]]
     assert flags[0] is None, "the first growing batch has no comparator"
     assert flags[1] is True, "units/sec fell far below the previous growth batch"
@@ -1941,6 +1938,35 @@ def test_retry_measurements(fake_torch, fake_oom_retry, count, calls, priced, oo
         assert measurement["units"] == count
     else:
         assert "units" not in measurement
+
+
+@pytest.mark.parametrize("failure", [MemoryError, RuntimeError])
+def test_absorbed_oom_limits_only_the_rest_of_this_window(fake_torch, failure):
+    class Model:
+        room = 2
+
+        def chunk(self, inputs):
+            if len(inputs) > self.room:
+                raise failure("allocation failed")
+            return [item.data for item in inputs]
+
+        def predict(self, inputs):
+            return impl_utils.run_with_oom_retry(
+                self.chunk, inputs, oom_exceptions=RuntimeError
+            )
+
+    model = Model()
+    payload = run_items(model, 15, unit_budget=12, user_cap_items=8)
+    assert payload["outputs"] == list(range(15))
+    first, *rest = payload["measurements"]
+    assert first["items"] == 8 and "units" not in first
+    assert first["oom_class"]["host_ram"] is (failure is MemoryError)
+    assert all("oom" not in m and "clamped" not in m for m in rest)
+    assert [m["units"] for m in rest] == [2, 2, 2, 1]
+
+    model.room = 12
+    recovered = run_items(model, 12, unit_budget=12, user_cap_items=8)
+    assert [m["units"] for m in recovered["measurements"]] == [8, 4]
 
 
 def test_a_stale_retry_record_does_not_unprice_the_next_batch(
