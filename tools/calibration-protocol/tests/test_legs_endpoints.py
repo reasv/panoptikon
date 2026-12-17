@@ -18,27 +18,16 @@ Run with the managed interpreter:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from calibration_test_support import load_script
+
 HERE = Path(__file__).resolve().parents[1]
 LEGS = HERE / "legs.py"
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("_calib_legs_endpoints",
-                                                  LEGS)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-legs = _load()
+legs = load_script("_calib_legs_endpoints", LEGS)
 
 
 # --- the ports come from the config, not from a constant -------------------

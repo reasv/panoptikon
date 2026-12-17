@@ -20,26 +20,14 @@ Run with the managed interpreter:
 from __future__ import annotations
 
 import argparse
-import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
 
+from calibration_test_support import load_script
+
 ANALYZE = Path(__file__).resolve().parents[1] / "analyze.py"
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("_calib_analyze_knee",
-                                                  ANALYZE)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-analyze = _load()
+analyze = load_script("_calib_analyze_knee", ANALYZE)
 
 MODEL = "tags/wd-vit-tagger-v3"
 STORE = {"profile": [{"inference_id": MODEL}]}

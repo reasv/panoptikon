@@ -219,7 +219,7 @@ pub(super) fn build(
 /// A unified GPU's total is carve-out plus GTT, and its free is
 /// `(vram_total − vram_used) + min(gtt_total − gtt_used, deliverable RAM)`,
 /// because unclaimed GTT is backed by RAM that may not be free. Deliverable
-/// RAM is the CPU device's free reading ([`cpu::ram_available_mb`]): within
+/// RAM is the Linux CPU device's free reading ([`cpu::linux_ram_available_mb`]): within
 /// the cgroup limit too.
 pub(super) fn query_memory(
     pci_devices: &Path,
@@ -249,7 +249,7 @@ pub(super) fn query_memory(
         let gtt_free_mb = gtt_total_mb.saturating_sub(read_mb(&dir.join("mem_info_gtt_used"))?);
         let available_mb = match ram_available_mb {
             Some(mb) => mb,
-            None => *ram_available_mb.insert(cpu::ram_available_mb(ram)?),
+            None => *ram_available_mb.insert(cpu::linux_ram_available_mb(ram)?),
         };
         out.push(GpuMemory {
             uuid: gpu.key.clone(),

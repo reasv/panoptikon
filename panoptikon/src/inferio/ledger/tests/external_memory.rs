@@ -1,28 +1,81 @@
 //! External memory: free readings, other processes' usage, and the probe.
 use super::*;
 
+/// A whole-GPU reading of `free_mb` taken at `at`.
+fn free_sample(free_mb: u64, at: Instant) -> FreeSample {
+    FreeSample {
+        free_mb,
+        paged: false,
+        source: "nvml".to_owned(),
+        at,
+        ram: None,
+        gtt: None,
+    }
+}
+
+/// Plants [`GPU`]'s own free reading, bypassing every frame.
+fn set_free(ledger: &VramLedger, free_mb: u64, at: Instant) {
+    ledger.lock().gpus.get_mut(GPU).expect("the GPU").free = Some(free_sample(free_mb, at));
+}
+
+/// A memory sample with no pool, from `source`.
+fn sample(free_mb: u64, total_mb: u64, source: &str) -> MemorySample {
+    MemorySample {
+        free_mb: Some(free_mb),
+        total_mb: Some(total_mb),
+        free_source: Some(source.to_owned()),
+        reserved_mb: Some(0),
+        allocated_mb: Some(0),
+        ..MemorySample::default()
+    }
+}
+
+/// The next probe of `uuid` reads `free_mb` of `total_mb` free.
+fn stub_free(ledger: &VramLedger, uuid: &str, total_mb: u64, free_mb: u64) {
+    ledger.install_probe_stub(Some(vec![GpuMemory {
+        uuid: uuid.to_owned(),
+        total_mb,
+        free_mb,
+        gtt: None,
+    }]));
+}
+
+/// Whether [`GPU`] is due a live probe.
+fn probe_due(ledger: &VramLedger) -> bool {
+    refresh_due(ledger.lock().gpus.get(GPU).expect("the GPU"))
+}
+
+/// One clean unbounded window that reports `batches`.
+fn settle(admission: &Admission, handle: &TelemetryHandle, batches: Vec<BatchMeasurement>) {
+    let token = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    handle.lock().unwrap().record_measurements(batches);
+    token.finish(WindowOutcome::Responded { oom: None });
+}
+
 /// Every measurement's `free_mb` refreshes the GPU, so `external_mb` follows
 /// the world at **response** cadence instead of at the window boundary.
 #[test]
 fn every_batchs_free_reading_refreshes_the_gpus_external_usage() {
     let ledger = ledger(32_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory_with_total(&handle, 30_000, 0, Some(32_000), "nvml");
     ledger.ingest_all_for_test();
     assert_eq!(ledger.health()[0].external_mb, 1_000);
 
     // Mid-window something else takes 20 GB and gives half of it back.
     handle.lock().unwrap().memory = None;
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle.lock().unwrap().record_measurements(vec![
-        measurement_with_free(4, 0, 10, 30_000, "nvml"),
-        measurement_with_free(4, 10, 20, 10_000, "nvml"),
-        measurement_with_free(4, 20, 30, 20_000, "nvml"),
-    ]);
-    token.finish(WindowOutcome::Responded { oom: None });
+    settle(
+        &admission,
+        &handle,
+        vec![
+            measurement_with_free(4, 0, 10, 30_000, "nvml"),
+            measurement_with_free(4, 10, 20, 10_000, "nvml"),
+            measurement_with_free(4, 20, 30, 20_000, "nvml"),
+        ],
+    );
     assert_eq!(
         ledger.health()[0].external_mb,
         32_000 - 20_000 - 1_030,
@@ -41,12 +94,8 @@ fn an_in_flight_replicas_pool_growth_is_not_another_processs_memory() {
     let ledger = ledger(TOTAL, no_margin());
     let big = loaded(Some(1_000), Some(0));
     let small = loaded(Some(500), Some(0));
-    let a = ledger
-        .register_worker("g/big", item_cost(4), &big, None)
-        .expect("registers");
-    let b = ledger
-        .register_worker("g/small", item_cost(4), &small, None)
-        .expect("registers");
+    let a = register_item_worker(&ledger, "g/big", 4, &big).expect("registers");
+    let b = register_item_worker(&ledger, "g/small", 4, &small).expect("registers");
     // A quiet card: 500 MB of somebody else's, our two bases, nothing more.
     push_memory_with_total(&big, TOTAL - 1_000 - 500 - 500, 0, Some(TOTAL), "nvml");
     ledger.ingest_all_for_test();
@@ -114,9 +163,7 @@ fn an_in_flight_replicas_pool_growth_is_not_another_processs_memory() {
 fn a_stale_frame_never_overwrites_a_newer_pool_reading() {
     let ledger = ledger(32_000, no_margin());
     let handle = loaded(Some(1_000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     push_memory_with_total(&handle, 25_000, 4_000, Some(32_000), "nvml");
     ledger.ingest_all_for_test();
     assert_eq!(ledger.health()[0].footprints_mb, 5_000);
@@ -131,14 +178,7 @@ fn a_stale_frame_never_overwrites_a_newer_pool_reading() {
             .captured_at
             - Duration::from_secs(5);
         telemetry.memory = Some(Timestamped {
-            value: MemorySample {
-                free_mb: Some(31_000),
-                total_mb: Some(32_000),
-                free_source: Some("nvml".to_owned()),
-                reserved_mb: Some(0),
-                allocated_mb: Some(0),
-                ..MemorySample::default()
-            },
+            value: sample(31_000, 32_000, "nvml"),
             captured_at: older,
         });
     }
@@ -163,22 +203,20 @@ fn a_stale_frame_never_overwrites_a_newer_pool_reading() {
 fn a_windows_batches_carry_its_pool_when_the_reply_carries_none() {
     let ledger = ledger(32_000, no_margin());
     let handle = loaded(Some(1_000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     push_memory_with_total(&handle, 30_000, 0, Some(32_000), "nvml");
     ledger.ingest_all_for_test();
     assert_eq!(ledger.health()[0].external_mb, 1_000);
 
     handle.lock().unwrap().memory = None;
-    let token = admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
-    handle.lock().unwrap().record_measurements(vec![
-        measurement_with_free(4, 0, 500, 29_000, "nvml"),
-        measurement_with_free(4, 500, 1_500, 28_000, "nvml"),
-    ]);
-    token.finish(WindowOutcome::Responded { oom: None });
+    settle(
+        &admission,
+        &handle,
+        vec![
+            measurement_with_free(4, 0, 500, 29_000, "nvml"),
+            measurement_with_free(4, 500, 1_500, 28_000, "nvml"),
+        ],
+    );
 
     let health = &ledger.health()[0];
     assert_eq!(
@@ -201,9 +239,7 @@ fn a_mid_window_frame_moves_the_next_grants_price_before_the_settle() {
     const TOTAL: u64 = 100_000;
     let ledger = ledger(TOTAL, no_margin());
     let handle = loaded(Some(1_000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory_with_total(&handle, 98_000, 0, Some(TOTAL), "nvml");
     ledger.ingest_all_for_test();
     assert_eq!(ledger.health()[0].external_mb, 1_000);
@@ -249,24 +285,15 @@ fn a_mid_window_frame_moves_the_next_grants_price_before_the_settle() {
 #[tokio::test]
 async fn a_frame_fresh_gpu_is_not_re_probed_before_a_load() {
     let ledger = ledger(32_000, no_margin());
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 32_000,
-        free_mb: 1_000,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, 32_000, 1_000);
     let handle = loaded(Some(1_000), Some(0));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     // The GPU's own reading is due a probe; the resident's frame is not.
-    ledger.lock().gpus.get_mut(GPU).expect("the GPU").free = Some(FreeSample {
-        free_mb: 20_000,
-        source: "nvml".to_owned(),
-        at: Instant::now() - EXTERNAL_SAMPLE_MAX_AGE - Duration::from_secs(1),
-        ram: None,
-        gtt: None,
-    });
+    set_free(
+        &ledger,
+        20_000,
+        Instant::now() - EXTERNAL_SAMPLE_MAX_AGE - Duration::from_secs(1),
+    );
     push_memory_with_total(&handle, 25_000, 0, Some(32_000), "nvml");
 
     let _reservation = ledger
@@ -287,20 +314,17 @@ async fn a_frame_fresh_gpu_is_not_re_probed_before_a_load() {
 fn per_batch_free_readings_obey_the_sample_map_rules() {
     let ledger = ledger(32_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory_with_total(&handle, 30_000, 0, Some(32_000), "nvml");
     ledger.ingest_all_for_test();
     handle.lock().unwrap().memory = None;
 
     // A `torch` reading on a GPU that has seen NVML: dropped.
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![measurement_with_free(4, 0, 10, 5_000, "torch")]);
-    token.finish(WindowOutcome::Responded { oom: None });
+    settle(
+        &admission,
+        &handle,
+        vec![measurement_with_free(4, 0, 10, 5_000, "torch")],
+    );
     assert_eq!(
         ledger.health()[0].external_mb,
         990,
@@ -312,14 +336,7 @@ fn per_batch_free_readings_obey_the_sample_map_rules() {
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
     {
         let mut telemetry = handle.lock().unwrap();
-        telemetry.memory = Some(Timestamped::now(MemorySample {
-            free_mb: Some(6_000),
-            total_mb: Some(8_192),
-            free_source: Some("nvml".to_owned()),
-            reserved_mb: Some(0),
-            allocated_mb: Some(0),
-            ..MemorySample::default()
-        }));
+        telemetry.memory = Some(Timestamped::now(sample(6_000, 8_192, "nvml")));
         telemetry.record_measurements(vec![measurement_with_free(4, 0, 10, 6_000, "nvml")]);
     }
     token.finish(WindowOutcome::Responded { oom: None });
@@ -347,9 +364,7 @@ fn per_batch_free_readings_obey_the_sample_map_rules() {
 fn a_negative_windows_free_readings_still_reach_the_gpu() {
     let ledger = ledger(32_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory_with_total(&handle, 30_000, 0, Some(32_000), "nvml");
     ledger.ingest_all_for_test();
     handle.lock().unwrap().memory = None;
@@ -379,7 +394,7 @@ fn a_negative_windows_free_readings_still_reach_the_gpu() {
 fn external_clamps_at_zero() {
     let ledger = ledger(10_000, VramBudget::default());
     let handle = loaded(Some(8000), Some(0));
-    let _admission = ledger.register_worker("g/a", item_cost(4), &handle, None);
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle);
     // free 9000 + our 8000 > total 10000 — impossible in one instant.
     push_memory(&handle, 9000, 0);
     ledger.ingest_all_for_test();
@@ -401,8 +416,8 @@ fn a_spilling_gpu_holds_external_while_it_reads_full() {
         let ledger = VramLedger::for_test(&[(GPU, "TEST 9000", TOTAL)], budgets);
         let a = loaded(Some(1_000), Some(0));
         let b = loaded(Some(1_000), Some(0));
-        let a_admission = ledger.register_worker("g/a", item_cost(4), &a, None);
-        let _b = ledger.register_worker("g/b", item_cost(4), &b, None);
+        let a_admission = register_item_worker(&ledger, "g/a", 4, &a);
+        let _b = register_item_worker(&ledger, "g/b", 4, &b);
         push_memory_with_total(&b, 17_000, 1_000, Some(TOTAL), "nvml");
         // A worker's pool and the card's free reading.
         let read = |handle: &TelemetryHandle, free_mb, pool_mb| {
@@ -458,9 +473,7 @@ fn a_spilling_gpu_holds_external_while_it_reads_full() {
 fn a_baseless_worker_contributes_only_pool_growth() {
     let ledger = ledger(10_000, no_margin());
     let handle = loaded(None, Some(0));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     push_memory(&handle, 4000, 300);
     ledger.ingest_all_for_test();
     let gpu = &ledger.health()[0];
@@ -475,18 +488,10 @@ fn a_frame_that_arrived_mid_window_prices_the_next_grant() {
     const TOTAL: u64 = 32_000;
     let ledger = ledger(TOTAL, no_margin());
     let handle = loaded(Some(1_000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     // The ledger's reading has the GPU nearly full; the frame says 25 GB
     // came back.
-    ledger.lock().gpus.get_mut(GPU).expect("the GPU").free = Some(FreeSample {
-        free_mb: 2_000,
-        source: "nvml".to_owned(),
-        at: Instant::now(),
-        ram: None,
-        gtt: None,
-    });
+    set_free(&ledger, 2_000, Instant::now());
     push_memory_with_total(&handle, 25_000, 0, Some(TOTAL), "nvml");
 
     // Priced first, so only `request_grant`'s own fold-in applied the frame.
@@ -504,9 +509,7 @@ fn a_frame_that_arrived_mid_window_prices_the_next_grant() {
 fn a_ram_sample_prices_external_pressure() {
     let ledger = cpu_ledger(no_margin());
     let handle = loaded_cpu(Some(CPU_RAM_MB));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("admitted");
     // A browser eating most of the machine counts as external.
     push_memory_with_total(&handle, 8_192, 0, Some(CPU_RAM_MB), "ram");
     ledger.ingest_all_for_test();
@@ -529,21 +532,14 @@ fn the_load_report_seeds_the_gpus_free_reading() {
         reserved_at_load_mb: Some(0),
         allocated_at_load_mb: Some(0),
         gpu_uuid: Some(GPU.to_owned()),
-        memory: Some(MemorySample {
+        memory: Some(
             // 20 GB is held by something else; only ~11 GB is free.
-            free_mb: Some(11_264),
-            total_mb: Some(32_768),
-            free_source: Some("nvml".to_owned()),
-            reserved_mb: Some(0),
-            allocated_mb: Some(0),
-            ..MemorySample::default()
-        }),
+            sample(11_264, 32_768, "nvml"),
+        ),
         ..LoadReport::default()
     }));
     let handle: TelemetryHandle = Arc::new(StdMutex::new(telemetry));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     let gpu = &ledger.health()[0];
     assert!(gpu.external_known, "the load report is a reading");
     assert_eq!(
@@ -586,19 +582,10 @@ fn a_whole_gpu_reading_outranks_a_torch_one_on_every_backend() {
     for authoritative in ["nvml", "amdgpu-sysfs"] {
         let ledger = ledger(32_768, no_margin());
         let handle = loaded(Some(1024), Some(0));
-        let _admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .unwrap();
+        let _admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
         let push = |free_mb: u64, source: &str| {
             let mut telemetry = handle.lock().unwrap();
-            telemetry.memory = Some(Timestamped::now(MemorySample {
-                free_mb: Some(free_mb),
-                total_mb: Some(32_768),
-                free_source: Some(source.to_owned()),
-                reserved_mb: Some(0),
-                allocated_mb: Some(0),
-                ..MemorySample::default()
-            }));
+            telemetry.memory = Some(Timestamped::now(sample(free_mb, 32_768, source)));
         };
 
         // Only torch has answered so far, so its reading is used.
@@ -636,9 +623,7 @@ fn a_whole_gpu_reading_outranks_a_torch_one_on_every_backend() {
 fn a_departed_replicas_footprint_is_not_reattributed_to_external() {
     let ledger = ledger(32_000, no_margin());
     let handle = loaded(Some(4_000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("admitted");
     // 20 GB free with our 4 GB resident on a 32 GB GPU: 8 GB is somebody else's.
     push_memory_with_total(&handle, 20_000, 0, Some(32_000), "nvml");
     ledger.ingest_all_for_test();
@@ -652,9 +637,8 @@ fn a_departed_replicas_footprint_is_not_reattributed_to_external() {
         "the departure changed nothing about anyone else's usage"
     );
     assert_eq!(gpu.total_mb - gpu.limit_mb, 8_000, "nor about the limit");
-    let state = ledger.lock();
     assert!(
-        refresh_due(state.gpus.get(GPU).expect("the GPU")),
+        probe_due(&ledger),
         "and the adjusted reading is due a live probe, whatever its age"
     );
 }
@@ -666,12 +650,8 @@ fn a_later_free_reading_supersedes_the_departure_adjustment() {
     let ledger = ledger(32_000, no_margin());
     let departing = loaded(Some(4_000), Some(0));
     let staying = loaded(Some(1_000), Some(0));
-    let leaving = ledger
-        .register_worker("g/a", item_cost(4), &departing, None)
-        .expect("admitted");
-    let _resident = ledger
-        .register_worker("g/b", item_cost(4), &staying, None)
-        .expect("admitted");
+    let leaving = register_item_worker(&ledger, "g/a", 4, &departing).expect("admitted");
+    let _resident = register_item_worker(&ledger, "g/b", 4, &staying).expect("admitted");
     push_memory_with_total(&departing, 20_000, 0, Some(32_000), "nvml");
     ledger.ingest_all_for_test();
     assert_eq!(ledger.health()[0].external_mb, 7_000, "32 − 20 − (4 + 1)");
@@ -693,7 +673,7 @@ fn a_later_free_reading_supersedes_the_departure_adjustment() {
         "and a reading from before the exit does not undo the credit"
     );
     assert!(
-        refresh_due(ledger.lock().gpus.get(GPU).expect("the GPU")),
+        probe_due(&ledger),
         "the GPU is still waiting on a reading of its own"
     );
 
@@ -703,9 +683,8 @@ fn a_later_free_reading_supersedes_the_departure_adjustment() {
     ledger.ingest_all_for_test();
     let gpu = &ledger.health()[0];
     assert_eq!(gpu.external_mb, 10_000, "32 − 21 − 1, the reading's own");
-    let state = ledger.lock();
     assert!(
-        !refresh_due(state.gpus.get(GPU).expect("the GPU")),
+        !probe_due(&ledger),
         "a real reading clears the forced refresh with it"
     );
 }
@@ -718,12 +697,8 @@ fn back_to_back_departures_credit_each_replicas_grown_footprint() {
     // 4 GB of weights over a 1 GB load-time pool, and a quiet second replica.
     let grown = loaded(Some(4_000), Some(1_000));
     let quiet = loaded(Some(1_000), Some(0));
-    let first = ledger
-        .register_worker("g/a", item_cost(4), &grown, None)
-        .expect("admitted");
-    let second = ledger
-        .register_worker("g/b", item_cost(4), &quiet, None)
-        .expect("admitted");
+    let first = register_item_worker(&ledger, "g/a", 4, &grown).expect("admitted");
+    let second = register_item_worker(&ledger, "g/b", 4, &quiet).expect("admitted");
     // The pool grew to 3 GB, so the footprint is 4 000 + (3 000 - 1 000).
     push_memory_with_total(&grown, 20_000, 3_000, Some(32_000), "nvml");
     ledger.ingest_all_for_test();
@@ -748,7 +723,7 @@ fn back_to_back_departures_credit_each_replicas_grown_footprint() {
         "the second departure credits against the first's adjusted figure"
     );
     assert!(
-        refresh_due(ledger.lock().gpus.get(GPU).expect("the GPU")),
+        probe_due(&ledger),
         "and the GPU is still waiting on a reading of its own"
     );
 }
@@ -760,12 +735,8 @@ fn a_departure_from_a_gpu_with_no_reading_does_not_refuse_the_first_one() {
     let ledger = ledger(32_000, no_margin());
     let departing = loaded(Some(4_000), Some(0));
     let staying = loaded(Some(1_000), Some(0));
-    let leaving = ledger
-        .register_worker("g/a", item_cost(4), &departing, None)
-        .expect("admitted");
-    let _resident = ledger
-        .register_worker("g/b", item_cost(4), &staying, None)
-        .expect("admitted");
+    let leaving = register_item_worker(&ledger, "g/a", 4, &departing).expect("admitted");
+    let _resident = register_item_worker(&ledger, "g/b", 4, &staying).expect("admitted");
     assert!(
         !ledger.health()[0].external_known,
         "no reading has ever landed on this GPU"
@@ -788,22 +759,11 @@ fn a_reading_that_predates_the_load_is_not_credited() {
     {
         let mut telemetry = first.lock().unwrap();
         let load = telemetry.load.as_mut().expect("the load report");
-        load.value.memory = Some(MemorySample {
-            free_mb: Some(20_000),
-            total_mb: Some(32_000),
-            free_source: Some("nvml".to_owned()),
-            reserved_mb: Some(0),
-            allocated_mb: Some(0),
-            ..MemorySample::default()
-        });
+        load.value.memory = Some(sample(20_000, 32_000, "nvml"));
     }
-    let _resident = ledger
-        .register_worker("g/a", item_cost(4), &first, None)
-        .expect("admitted");
+    let _resident = register_item_worker(&ledger, "g/a", 4, &first).expect("admitted");
     let late = loaded(Some(4_000), Some(0));
-    let leaving = ledger
-        .register_worker("g/b", item_cost(4), &late, None)
-        .expect("admitted");
+    let leaving = register_item_worker(&ledger, "g/b", 4, &late).expect("admitted");
     assert_eq!(ledger.health()[0].external_mb, 7_000, "32 − 20 − (1 + 4)");
 
     drop(leaving);
@@ -814,10 +774,7 @@ fn a_reading_that_predates_the_load_is_not_credited() {
         "the reading never saw the 4 GB, so there is none of it to give \
          back: external reads high rather than inventing headroom"
     );
-    assert!(
-        refresh_due(ledger.lock().gpus.get(GPU).expect("the GPU")),
-        "and the probe is what settles it"
-    );
+    assert!(probe_due(&ledger), "and the probe is what settles it");
 }
 
 /// The staleness refresh backs off after a failure.
@@ -832,13 +789,10 @@ fn a_failed_external_refresh_backs_off() {
         ..GpuLedger::default()
     };
     let stale = || {
-        Some(FreeSample {
-            free_mb: 1000,
-            source: "nvml".to_owned(),
-            at: Instant::now() - EXTERNAL_SAMPLE_MAX_AGE - Duration::from_secs(1),
-            ram: None,
-            gtt: None,
-        })
+        Some(free_sample(
+            1000,
+            Instant::now() - EXTERNAL_SAMPLE_MAX_AGE - Duration::from_secs(1),
+        ))
     };
     assert!(
         refresh_due(&fresh(None, None, false)),
@@ -846,17 +800,7 @@ fn a_failed_external_refresh_backs_off() {
     );
     assert!(refresh_due(&fresh(stale(), None, false)), "stale reading");
     assert!(
-        !refresh_due(&fresh(
-            Some(FreeSample {
-                free_mb: 1000,
-                source: "nvml".to_owned(),
-                at: Instant::now(),
-                ram: None,
-                gtt: None,
-            }),
-            None,
-            false
-        )),
+        !refresh_due(&fresh(Some(free_sample(1000, Instant::now())), None, false)),
         "a fresh reading needs nothing"
     );
     assert!(
@@ -878,17 +822,7 @@ fn a_failed_external_refresh_backs_off() {
     // The departure stamp forces a probe past the staleness clock, but not
     // past a failure backoff or a probe already in flight.
     let adjusted = |failed: Option<Instant>, refreshing: bool| {
-        let mut gpu = fresh(
-            Some(FreeSample {
-                free_mb: 1000,
-                source: "nvml".to_owned(),
-                at: Instant::now(),
-                ram: None,
-                gtt: None,
-            }),
-            failed,
-            refreshing,
-        );
+        let mut gpu = fresh(Some(free_sample(1000, Instant::now())), failed, refreshing);
         gpu.free_adjusted_at = Some(Instant::now());
         gpu
     };
@@ -911,12 +845,7 @@ fn a_failed_external_refresh_backs_off() {
 #[tokio::test]
 async fn a_load_reservation_probes_a_gpu_with_no_reading() {
     let ledger = ledger(97_887, no_margin());
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 97_887,
-        free_mb: 2_271,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, 97_887, 2_271);
     assert!(
         !ledger.health()[0].external_known,
         "nothing has ever read this GPU"
@@ -964,12 +893,7 @@ async fn a_load_reservation_probes_a_gpu_with_no_reading() {
 #[tokio::test]
 async fn a_placeholder_reservation_is_clamped_to_the_headroom() {
     let ledger = ledger(32_606, no_margin());
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 32_606,
-        free_mb: 196,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, 32_606, 196);
     let (reservation, exceeds_headroom) = ledger
         .reserve_load_signalling_for_test("g/a", item_cost(4), GPU, None)
         .await
@@ -1000,19 +924,8 @@ async fn a_placeholder_reservation_is_clamped_to_the_headroom() {
 #[tokio::test]
 async fn a_fresh_reading_suppresses_the_load_probe() {
     let ledger = ledger(32_000, no_margin());
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 32_000,
-        free_mb: 1_000,
-        gtt: None,
-    }]));
-    ledger.lock().gpus.get_mut(GPU).expect("the GPU").free = Some(FreeSample {
-        free_mb: 20_000,
-        source: "nvml".to_owned(),
-        at: Instant::now(),
-        ram: None,
-        gtt: None,
-    });
+    stub_free(&ledger, GPU, 32_000, 1_000);
+    set_free(&ledger, 20_000, Instant::now());
 
     let (_reservation, exceeds_headroom) = ledger
         .reserve_load_signalling_for_test("g/a", item_cost(4), GPU, None)
@@ -1066,12 +979,7 @@ async fn a_probe_that_misses_the_pinned_gpu_backs_off_like_a_failure() {
         &[(GPU, "TEST 9000", 32_000), (OTHER, "TEST 9000", 32_000)],
         no_margin(),
     );
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: OTHER.to_owned(),
-        total_mb: 32_000,
-        free_mb: 1_000,
-        gtt: None,
-    }]));
+    stub_free(&ledger, OTHER, 32_000, 1_000);
 
     let _first = ledger
         .reserve_load_signalling_for_test("g/a", item_cost(4), GPU, None)
@@ -1196,7 +1104,7 @@ fn a_panicking_probe_leaves_the_gpu_refreshable() {
         .last_refresh_failed_at =
         Some(Instant::now() - EXTERNAL_SAMPLE_MAX_AGE - Duration::from_secs(1));
     assert!(
-        refresh_due(ledger.lock().gpus.get(GPU).expect("the GPU")),
+        probe_due(&ledger),
         "the panic cost this GPU one backoff window, not every future \
          refresh"
     );
@@ -1224,9 +1132,7 @@ fn a_telemetry_ring_overflow_is_detectable() {
     // End to end: more measurements than the ring holds, in one window.
     let ledger = ledger(1_000_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 900_000, 0);
     let flood: Vec<BatchMeasurement> = (1..=(WorkerTelemetry::RING as u64 + 10))
         .map(|k| measurement(k, 0, 10 * k + 100))
@@ -1252,9 +1158,7 @@ fn a_telemetry_ring_overflow_is_detectable() {
 fn an_aborted_windows_telemetry_is_not_charged_to_the_next_one() {
     let ledger = ledger(100_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     // A window runs one OOM batch and is then aborted.
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
@@ -1290,9 +1194,7 @@ fn an_aborted_windows_telemetry_is_not_charged_to_the_next_one() {
 fn health_reads_absence_not_zero_for_a_worker_off_cuda() {
     let ledger = ledger(10_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let resident = ledger
-        .register_worker("g/mps", item_cost(4), &handle, None)
-        .unwrap();
+    let resident = register_item_worker(&ledger, "g/mps", 4, &handle).unwrap();
     push_memory(&handle, 6000, 1000);
     ledger.ingest_all_for_test();
     handle
@@ -1310,9 +1212,7 @@ fn health_reads_absence_not_zero_for_a_worker_off_cuda() {
 
     // A CUDA replica that measured a zero of each says so.
     let cuda = loaded(Some(1000), Some(0));
-    let on_cuda = ledger
-        .register_worker("g/cuda", item_cost(4), &cuda, None)
-        .unwrap();
+    let on_cuda = register_item_worker(&ledger, "g/cuda", 4, &cuda).unwrap();
     push_memory(&cuda, 6000, 1000);
     ledger.ingest_all_for_test();
     cuda.lock()
@@ -1340,9 +1240,7 @@ fn health_reads_absence_not_zero_for_a_worker_off_cuda() {
 fn a_frame_with_no_post_batch_pool_is_priced_from_the_peak_as_before() {
     let ledger = ledger(24_576, no_margin());
     let handle = loaded(Some(1_000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(8), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 8, &handle).expect("registers");
     let token = admission.request_grant(8, None, 1, 0).expect("granted");
     handle
         .lock()
@@ -1363,9 +1261,7 @@ fn a_frame_with_no_post_batch_pool_is_priced_from_the_peak_as_before() {
 fn the_cuda_branch_still_nets_what_nvidia_smi_counts() {
     let ledger = ledger(24_576, no_margin());
     let handle = loaded(Some(1_000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     for (free, pool) in [(20_000u64, 0u64), (18_000, 2_000), (18_000, 5_000)] {
         push_memory(&handle, free, pool);
         admission
@@ -1387,12 +1283,7 @@ async fn a_cuda_probe_before_the_first_worker_prices_as_before() {
     const TOTAL: u64 = 24_576;
     const HOG: u64 = 20_000;
     let ledger = ledger(TOTAL, no_margin());
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: TOTAL,
-        free_mb: TOTAL - HOG,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, TOTAL, TOTAL - HOG);
     let (_reservation, exceeds) = ledger
         .reserve_load_signalling_for_test("g/a", item_cost(4), GPU, None)
         .await
@@ -1437,9 +1328,7 @@ fn a_ram_basis_on_a_cuda_frame_changes_nothing() {
     let priced = |basis: bool| {
         let ledger = ledger(24_576, no_margin());
         let handle = loaded(Some(1_000), Some(0));
-        let admission = ledger
-            .register_worker("g/a", item_cost(8), &handle, None)
-            .expect("registers");
+        let admission = register_item_worker(&ledger, "g/a", 8, &handle).expect("registers");
         let token = admission.request_grant(8, None, 1, 0).expect("granted");
         let mut batch = measurement_with_free(8, 0, 400, 18_000, "nvml");
         if basis {
@@ -1451,4 +1340,89 @@ fn a_ram_basis_on_a_cuda_frame_changes_nothing() {
         ledger.health()[0].external_mb
     };
     assert_eq!(priced(true), priced(false));
+}
+
+/// The pressure at booking can differ from the reading, even within a
+/// single load. A measured zero still clamps, unlike a paging zero.
+#[tokio::test]
+async fn a_load_rechecks_a_paging_zero_and_never_clamps_to_it() {
+    use mps::MemoryPressure::{Critical, Normal, Paging, Warning};
+    for (recorded, now, refreshing, free, probes, reserved, exceeds) in [
+        (
+            Paging,
+            Normal,
+            false,
+            90_000,
+            1,
+            CONSERVATIVE_BASE_MB,
+            false,
+        ),
+        (Paging, Normal, true, 90_000, 0, CONSERVATIVE_BASE_MB, true),
+        (Normal, Normal, false, 0, 0, 0, true),
+        (
+            Normal,
+            Warning,
+            false,
+            cpu::ram_reserve_mb(MAC_RAM_MB) + 1_000,
+            0,
+            1_000,
+            true,
+        ),
+        (
+            Normal,
+            Critical,
+            true,
+            90_000,
+            0,
+            CONSERVATIVE_BASE_MB,
+            true,
+        ),
+    ] {
+        let ledger = mps_ledger();
+        ledger.set_memory_pressure_for_test(recorded);
+        ledger.record_free_for_test(MPS_GPU, free);
+        ledger.set_memory_pressure_for_test(now);
+        ledger.lock().gpus.get_mut(MPS_GPU).unwrap().refreshing = refreshing;
+        ledger.install_probe_stub(Some(vec![GpuMemory {
+            uuid: MPS_GPU.to_owned(),
+            total_mb: MAC_RAM_MB,
+            free_mb: 90_000,
+            gtt: None,
+        }]));
+        let (_reservation, over) = ledger
+            .reserve_load_signalling("g/a", item_cost(4), MPS_GPU, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let booked = ledger.lock().gpus[MPS_GPU]
+            .load_reservations
+            .values()
+            .sum::<u64>();
+        assert_eq!(
+            (ledger.probe_calls(), booked, over),
+            (probes, reserved, exceeds),
+            "{recorded:?} to {now:?}, refreshing={refreshing}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cpu_only_mac_prices_paging_even_when_the_probe_is_busy() {
+    let ledger = cpu_ledger(no_margin());
+    let device = cpu::DEVICE_KEY;
+    ledger.record_free_for_test(device, 40_000);
+    ledger.lock().gpus.get_mut(device).unwrap().refreshing = true;
+    ledger.install_probe_stub(None);
+    ledger.set_memory_pressure_for_test(mps::MemoryPressure::Paging);
+    ledger.refresh_external_for_load("g/a", device).await;
+    assert_eq!(ledger.probe_calls(), 0);
+    assert_eq!(
+        VramLedger::free_before_locked(&ledger.lock(), device),
+        Some(0)
+    );
+    ledger.record_free_for_test(device, 40_000);
+    assert_eq!(
+        VramLedger::free_before_locked(&ledger.lock(), device),
+        Some(0)
+    );
 }

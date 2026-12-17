@@ -6,6 +6,7 @@ import json
 import re
 import struct
 from typing import List, Optional, Sequence
+from inferio_worker.packing import OOM_HOST_RAM_PREFIX, exception_chain, oom_evidence
 import numpy as np
 from PIL import Image
 import PIL.Image
@@ -301,22 +302,28 @@ OOM_BATCH1_PREFIX = "INFERENCE_OOM_BATCH_SIZE_1:"
 
 
 class InferenceOOMError(RuntimeError):
-    """Out of GPU memory on a single input after cache-clearing retries.
+    """Out of memory on a single input after cache-clearing retries.
 
-    str() starts with OOM_BATCH1_PREFIX: the worker's error frame carries
-    only the message string, so the prefix is what the orchestrator (and
-    future dispatch-side classification) can recognise the condition by.
+    str() starts with OOM_BATCH1_PREFIX, or OOM_HOST_RAM_PREFIX when only host
+    RAM ran out: the worker's error frame carries only the message string, so
+    the prefix is what the orchestrator recognises the condition by.
     """
 
 
 _oom_retry_generation = 0
 _last_oom_retry: "tuple[int, int, int] | None" = None
 _total_oom_halvings = 0
+_total_host_ram_halvings = 0
 
 
 def total_oom_halvings() -> int:
     """OOM halvings across every `run_with_oom_retry` call in this process."""
     return _total_oom_halvings
+
+
+def total_host_ram_halvings() -> int:
+    """The part of `total_oom_halvings` that host RAM caused."""
+    return _total_host_ram_halvings
 
 
 def last_oom_retry():
@@ -325,38 +332,12 @@ def last_oom_retry():
     return _last_oom_retry
 
 
-# How many links of an exception's cause/context chain are read.
-CHAIN_DEPTH_LIMIT = 16
-
-
-def _exception_chain(exc: BaseException) -> "list[BaseException]":
-    """`exc` and its `__cause__`/`__context__` chain, nearest first, bounded and
-    loop-safe."""
-    found: list[BaseException] = []
-    seen: set[int] = set()
-    pending: list[BaseException | None] = [exc]
-    while pending and len(found) < CHAIN_DEPTH_LIMIT:
-        error = pending.pop(0)
-        if error is None or id(error) in seen:
-            continue
-        seen.add(id(error))
-        found.append(error)
-        pending.append(getattr(error, "__cause__", None))
-        pending.append(getattr(error, "__context__", None))
-    return found
-
-
 def looks_like_oom(exc: BaseException) -> bool:
-    """Whether an exception's text says out of memory. Deliberately broader than
-    `packing.classify_oom`: a false positive only costs a retry."""
-    for error in _exception_chain(exc):
-        text = str(error)
-        lowered = text.lower()
-        if "out of memory" in lowered or "INFERENCE_OOM" in text:
-            return True
-        if "defaultcpuallocator" in lowered and "allocate memory" in lowered:
-            return True
-    return False
+    """Allow bare OOM wording for retries only. It cannot prove a device OOM."""
+    chain = exception_chain(exc)
+    return oom_evidence(chain) is not None or any(
+        "out of memory" in str(error).lower() for error in chain
+    )
 
 
 # Lower-cased messages of a kernel whose 32-bit index overflowed, or of an MPS
@@ -383,7 +364,7 @@ def note_index_limit_event() -> None:
 
 def looks_like_index_limit(exc: BaseException) -> bool:
     """Whether an exception's text is a kernel's 32-bit index ceiling."""
-    for error in _exception_chain(exc):
+    for error in exception_chain(exc):
         lowered = str(error).lower()
         if any(marker in lowered for marker in INDEX_LIMIT_MARKERS):
             return True
@@ -404,21 +385,23 @@ def run_with_oom_retry(
     are concatenated in input order. On OOM the torch cache is cleared and
     the same position is retried at half the size — never re-grown within
     a call, since the dispatcher forms fresh full batches on the next
-    request anyway. An OOM with a single item raises InferenceOOMError;
-    any other exception propagates untouched.
+    request anyway. An OOM with a single item raises InferenceOOMError,
+    with the host RAM prefix only when no device OOM preceded it in the
+    call; any other exception propagates untouched.
 
-    An OOM is the CUDA/HIP exception type, `MemoryError`, or `looks_like_oom`
-    text. A 32-bit index ceiling also halves but counts as an index-limit
+    An OOM is an allocator exception or `looks_like_oom` text. A 32-bit index ceiling also halves but counts as an index-limit
     event, not an OOM, and propagates at one item.
     `oom_exceptions` overrides the caught types (used by torch-free tests).
     """
     global _oom_retry_generation, _last_oom_retry, _total_oom_halvings
+    global _total_host_ram_halvings
 
     log = logger or logging.getLogger(__name__)
     _oom_retry_generation += 1
     generation = _oom_retry_generation
     largest = 0
     halvings = 0
+    device_halvings = 0
     _last_oom_retry = (generation, largest, halvings)
     if oom_exceptions is None:
         import torch
@@ -440,11 +423,13 @@ def run_with_oom_retry(
         try:
             out = list(process_chunk(chunk))
         except Exception as err:
-            if not (
-                isinstance(err, oom_exceptions)
-                or isinstance(err, MemoryError)
-                or looks_like_oom(err)
-            ):
+            chain = exception_chain(err)
+            device = any(isinstance(error, oom_exceptions) for error in chain)
+            evidence = oom_evidence(chain)
+            host_ram = not device and evidence is not None and evidence.host_ram
+            if not (device or evidence or any(
+                "out of memory" in str(error).lower() for error in chain
+            )):
                 if not looks_like_index_limit(err):
                     raise
                 # Not a memory event: no OOM count, no `clear_cache()`.
@@ -463,16 +448,27 @@ def run_with_oom_retry(
                 continue
             clear_cache()
             if len(chunk) == 1:
+                # A device OOM earlier in the call outranks host RAM here.
+                prefix = (
+                    OOM_HOST_RAM_PREFIX
+                    if host_ram and not device_halvings
+                    else OOM_BATCH1_PREFIX
+                )
+                what = "host RAM" if host_ram else "GPU memory"
                 raise InferenceOOMError(
-                    f"{OOM_BATCH1_PREFIX} out of GPU memory on a single "
-                    f"input: {err}"
+                    f"{prefix} out of {what} on a single input: {err}"
                 ) from err
             chunk_size = max(1, len(chunk) // 2)
             halvings += 1
             _total_oom_halvings += 1
+            if host_ram:
+                _total_host_ram_halvings += 1
+            else:
+                device_halvings += 1
             _last_oom_retry = (generation, largest, halvings)
             log.warning(
-                "GPU OOM on a chunk of %d inputs; retrying at %d.",
+                "out of %s on a chunk of %d inputs; retrying at %d.",
+                "host RAM" if host_ram else "GPU memory",
                 len(chunk),
                 chunk_size,
             )

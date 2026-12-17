@@ -79,6 +79,9 @@ struct Args {
     /// stdin shutdown/EOF handling and identifies Desktop mode to clients.
     #[arg(long, global = true, hide = true)]
     desktop_managed: bool,
+    /// One Desktop restart only. Never inferred from saved configuration.
+    #[arg(long, requires = "desktop_managed", hide = true)]
+    desktop_setup_accelerator: Option<config::Accelerator>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -266,7 +269,9 @@ async fn async_main() -> anyhow::Result<()> {
         None => {}
     }
 
-    accelerator_report::log_report(&settings);
+    if !args.desktop_managed {
+        accelerator_report::log_report(&settings);
+    }
 
     // Server path only (Setup/Inferio/Update returned above). Fire-and-forget a
     // best-effort, throttled check for a newer release; it prints a banner if
@@ -360,7 +365,25 @@ async fn async_main() -> anyhow::Result<()> {
     // `panoptikon setup` now (blocking, before the orchestrator starts
     // serving). A failure logs and continues — the server comes up with
     // inference unavailable instead of dying.
-    setup::maybe_auto_setup(&settings, settings.inference_local.enabled).await;
+    if let Some(selected) = args.desktop_setup_accelerator {
+        tracing::info!("running setup automatically at Desktop user request");
+        let result = match setup::desktop_setup_options(&settings.inference_local, selected) {
+            Ok(options) => setup::run(&settings, options).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => tracing::info!("automatic Python environment setup finished"),
+            Err(error) => tracing::error!(
+                error = format!("{error:#}"),
+                "automatic Python environment setup failed; review Accelerator setup in Desktop"
+            ),
+        }
+    } else {
+        setup::maybe_auto_setup(&settings, settings.inference_local.enabled).await;
+    }
+    if args.desktop_managed {
+        accelerator_report::log_report(&settings);
+    }
 
     // Local inference (design doc §3): when enabled, the /api/inference/*
     // paths that used to be proxied are served in-process by the inferio
@@ -518,6 +541,10 @@ async fn async_main() -> anyhow::Result<()> {
                 .route(
                     "/api/desktop/gpu-memory-setting/open",
                     post(api::desktop::open_gpu_memory_setting),
+                )
+                .route(
+                    "/api/desktop/accelerator-setting/open",
+                    post(api::desktop::open_accelerator_setting),
                 )
                 .layer(axum::Extension(api::desktop::DesktopInferenceState(
                     inferio_state.clone(),
@@ -1013,6 +1040,31 @@ mod route_tests {
     use super::*;
 
     #[test]
+    fn desktop_setup_requires_an_explicit_managed_restart() {
+        let flag = "--desktop-setup-accelerator";
+        assert!(Args::try_parse_from(["panoptikon", flag, "auto"]).is_err());
+        let ordinary = Args::try_parse_from(["panoptikon", "--desktop-managed"]).unwrap();
+        assert!(ordinary.desktop_setup_accelerator.is_none());
+        let restart = Args::try_parse_from([
+            "panoptikon",
+            "--root",
+            "Desktop data",
+            "--config",
+            "config/server/desktop.toml",
+            "--disable-update-check",
+            "--desktop-managed",
+            flag,
+            "auto",
+        ])
+        .unwrap();
+        assert_eq!(
+            restart.desktop_setup_accelerator,
+            Some(config::Accelerator::Auto)
+        );
+        assert_eq!(restart.root, Some(PathBuf::from("Desktop data")));
+    }
+
+    #[test]
     fn the_root_flag_beats_the_environment_variable() {
         let (flag, env) = (PathBuf::from("/flag"), std::ffi::OsString::from("/env"));
         assert_eq!(root_dir(Some(flag.clone()), Some(env.clone())), Some(flag));
@@ -1083,6 +1135,13 @@ mod route_tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // A parallel test can reclaim the port, and a forked child can
+        // briefly hold the socket until exec. Track our socket on Linux.
+        #[cfg(target_os = "linux")]
+        let socket = {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).unwrap()
+        };
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve_with_stream_limit(listener, app, async move {
             let _ = stop_rx.await;
@@ -1111,6 +1170,15 @@ mod route_tests {
             .await
             .expect("the serve future returns once the signal fires and connections drain");
         drained.expect("no panic").expect("clean shutdown");
+        #[cfg(target_os = "linux")]
+        assert!(
+            !std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == socket)),
+            "the server still holds {socket:?} after shutdown"
+        );
+        #[cfg(not(target_os = "linux"))]
         assert!(
             tokio::net::TcpStream::connect(addr).await.is_err(),
             "the listener must be closed once the serve future returns"

@@ -718,14 +718,17 @@ impl VramLedger {
         // Host RAM is booked on the CPU device for a replica on a GPU with its
         // own memory; a unified device (the CPU device, MPS, an APU) is priced
         // in RAM already.
-        let ram_at_load_mb = report.rss_at_load_mb.filter(|_| {
-            state.gpus.contains_key(cpu::DEVICE_KEY)
-                && state
-                    .gpus
-                    .get(&gpu)
-                    .is_some_and(|device| device.unified_ram_mb.is_none())
-        });
+        let discrete = state.gpus.get(&gpu)?.unified_ram_mb.is_none();
+        let opening_units = cost
+            .opening_units
+            .filter(|_| discrete)
+            .map_or(seed_units, u64::from);
+        let ram_at_load_mb = report
+            .rss_at_load_mb
+            .filter(|_| discrete && state.gpus.contains_key(cpu::DEVICE_KEY));
         if let Some(rss) = ram_at_load_mb {
+            let cal = state.calibration.entry(key.clone()).or_default();
+            cal.load_rss_mb = cal.load_rss_mb.max(rss);
             Self::shift_free_locked(&mut state, cpu::DEVICE_KEY, 0, rss, loaded_at);
         }
         let pool_at_load = pool_at_load_mb(&gpu, &report);
@@ -755,6 +758,7 @@ impl VramLedger {
                 dtype_method: report.dtype_method.clone(),
                 base_method: report.base_method.clone(),
                 seed_units,
+                opening_units,
                 base_mb: report.base_mb,
                 base_recorded: report.base_mb.is_some(),
                 reserved_at_load_mb: pool_at_load,
@@ -763,6 +767,8 @@ impl VramLedger {
                 reserved_seen_at: None,
                 grants: HashMap::new(),
                 pending_requests: 0,
+                remaining_items: None,
+                requests_since_dry: 0,
                 oom_at_floor: floor_strikes,
                 deflation: 0,
                 deflation_repaid_at: None,
@@ -772,6 +778,7 @@ impl VramLedger {
                 fit_watermark: 0,
                 fit_version_sent: 0,
                 last_trim_at: None,
+                last_pressure_trim_at: None,
                 last_grant_settled_at: None,
                 alloc_retries_last_window: None,
                 alloc_retries_total: None,
@@ -895,8 +902,58 @@ impl Admission {
             .map(|entry| entry.gpu.clone())
     }
 
-    /// Whether a batch size trial left this replica's pool to release; the
-    /// answer is given once.
+    /// Update the estimate for the window about to run, including clearing
+    /// an earlier caller's hint. This never changes the memory limit.
+    pub fn note_remaining_items(&self, items: Option<u64>) {
+        if let Some(entry) = self.ledger.lock().workers.get_mut(&self.worker) {
+            entry.remaining_items = items;
+        }
+    }
+
+    /// Before dispatch, give back cached blocks if the device has fallen
+    /// below its reserve. A tentative model's extra margin does not count.
+    /// The next dispatch must price the window from the trim reply.
+    pub(in crate::inferio) fn take_pressure_trim(&self) -> bool {
+        let mut state = self.ledger.lock();
+        let Some(entry) = state.workers.get(&self.worker) else {
+            return false;
+        };
+        let gpu = &entry.gpu;
+        if entry.reusable_pool_mb() < TRIM_SLACK_MB
+            || !entry.grants.is_empty()
+            || entry
+                .last_pressure_trim_at
+                .is_some_and(|at| at.elapsed() < TRIM_DEBOUNCE)
+            || !state
+                .gpus
+                .get(gpu)
+                .is_some_and(|g| g.unified_ram_mb.is_none())
+            || self.ledger.overdraft_with_margin_locked(
+                &state,
+                gpu,
+                self.ledger.budgets.for_gpu(gpu).margin_in_force(),
+            ) >= 0
+        {
+            return false;
+        }
+        let entry = state.workers.get_mut(&self.worker).expect("checked above");
+        entry.last_pressure_trim_at = Some(Instant::now());
+        entry.trial_trim_due = false;
+        true
+    }
+
+    /// Before an idle replica holding pool resumes, refresh a stale free
+    /// reading so [`Self::take_pressure_trim`] and the grant see memory
+    /// another program took while it idled
+    /// ([`VramLedger::refresh_external_for_idle_resume`]).
+    pub(in crate::inferio) async fn refresh_before_idle_resume(&self) {
+        self.ledger
+            .refresh_external_for_idle_resume(self.worker)
+            .await;
+    }
+
+    /// Whether a trial left this replica's pool to release at the window
+    /// boundary. The answer is given once.
     pub fn take_trial_trim(&self) -> bool {
         let mut state = self.ledger.lock();
         state
@@ -962,7 +1019,10 @@ impl Admission {
         queued_behind: usize,
     ) -> Option<GrantToken> {
         self.request_grant_byte_bound(
-            window_units,
+            WindowUnits {
+                total: window_units,
+                largest: 1,
+            },
             user_cap_items,
             window_requests,
             queued_behind,
@@ -975,7 +1035,7 @@ impl Admission {
     /// `byte_bound`: the byte limit, not the queue, closed the window.
     pub fn request_grant_byte_bound(
         &self,
-        window_units: u64,
+        window_units: WindowUnits,
         user_cap_items: Option<u32>,
         window_requests: usize,
         queued_behind: usize,

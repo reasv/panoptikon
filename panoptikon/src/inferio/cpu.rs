@@ -55,7 +55,6 @@ impl Default for MemRoots {
 /// This cgroup's memory limit in MiB: v2's `memory.max`, else v1's
 /// `memory.limit_in_bytes`. `None` when absent or `max`; v1's unlimited
 /// sentinel is larger than RAM and drops out of the `min`.
-#[cfg(target_os = "linux")]
 fn cgroup_limit_mb(roots: &MemRoots) -> Option<u64> {
     bytes_file_mb(&roots.cgroup.join("memory.max"))
         .or_else(|| bytes_file_mb(&roots.cgroup.join("memory/memory.limit_in_bytes")))
@@ -65,7 +64,6 @@ fn cgroup_limit_mb(roots: &MemRoots) -> Option<u64> {
 /// (`active_file + inactive_file`, as `MemAvailable` counts it), so a job
 /// that reads many files does not look out of memory. `inactive_file` alone
 /// is not enough: it can be 0 while `active_file` holds hundreds of MB.
-#[cfg(target_os = "linux")]
 fn cgroup_used_mb(roots: &MemRoots) -> Option<u64> {
     let v2 = bytes_file_mb(&roots.cgroup.join("memory.current"));
     if let Some(used) = v2 {
@@ -78,14 +76,11 @@ fn cgroup_used_mb(roots: &MemRoots) -> Option<u64> {
 }
 
 /// The two file-LRU rows of a `memory.stat`, under v2's names and v1's.
-#[cfg(target_os = "linux")]
 const FILE_LRU_V2: [&str; 2] = ["active_file", "inactive_file"];
-#[cfg(target_os = "linux")]
 const FILE_LRU_V1: [&str; 2] = ["total_active_file", "total_inactive_file"];
 
 /// A cgroup file holding one byte count, in MiB. `None` for `max` and for
 /// anything that is not a number.
-#[cfg(target_os = "linux")]
 fn bytes_file_mb(path: &std::path::Path) -> Option<u64> {
     let text = std::fs::read_to_string(path).ok()?;
     text.trim().parse::<u64>().ok().map(|bytes| bytes / MIB)
@@ -93,7 +88,6 @@ fn bytes_file_mb(path: &std::path::Path) -> Option<u64> {
 
 /// The named `key value` rows of a `memory.stat`, summed, in MiB. An absent
 /// file or row contributes zero: less cache subtracted is the safe direction.
-#[cfg(target_os = "linux")]
 fn file_lru_mb(path: &std::path::Path, keys: [&str; 2]) -> u64 {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 0;
@@ -108,7 +102,6 @@ fn file_lru_mb(path: &std::path::Path, keys: [&str; 2]) -> u64 {
         / MIB
 }
 
-#[cfg(target_os = "linux")]
 const MIB: u64 = 1024 * 1024;
 
 /// This host's physical RAM in MiB, or `None` when it could not be read.
@@ -177,6 +170,17 @@ fn ram_total_mb(roots: &MemRoots) -> Option<u64> {
     }
 }
 
+/// The Linux reading shared by the CPU and ROCm backends. Reading a
+/// sysfs fixture on another OS must use its matching meminfo and cgroup.
+pub(super) fn linux_ram_available_mb(roots: &MemRoots) -> Option<u64> {
+    let available = super::rocm::ram_deliverable_mb(&roots.meminfo)?;
+    let Some(limit) = cgroup_limit_mb(roots) else {
+        return Some(available);
+    };
+    let used = cgroup_used_mb(roots).unwrap_or(0);
+    Some(available.min(limit.saturating_sub(used)))
+}
+
 /// RAM the OS could deliver now, in MiB, as the worker's `"ram"` reading
 /// counts it. On Linux that is [`super::rocm::ram_deliverable_mb`], bounded
 /// by the cgroup limit.
@@ -184,12 +188,7 @@ fn ram_total_mb(roots: &MemRoots) -> Option<u64> {
 pub(super) fn ram_available_mb(roots: &MemRoots) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let available = super::rocm::ram_deliverable_mb(&roots.meminfo)?;
-        let Some(limit) = cgroup_limit_mb(roots) else {
-            return Some(available);
-        };
-        let used = cgroup_used_mb(roots).unwrap_or(0);
-        Some(available.min(limit.saturating_sub(used)))
+        linux_ram_available_mb(roots)
     }
     #[cfg(target_os = "windows")]
     {

@@ -85,13 +85,19 @@ clear(lo, hi, f, n): the same question, decided only by a difference of more
 
 opening:  W = the stored knee_units (a row with a fit), with the wait stored
           beside it; otherwise the first window that ran at its budget with
-          memory to spare, and a trial at once. With a host-RAM side that is
-          the first window that ran the size asked (the seed): the windows
-          under the item cap and the ratchet before it open nothing.
+          memory to spare. A discrete GPU can have a separate opening
+          target (`metadata.cost.opening_units`). Memory pricing still uses
+          the seed. While growing toward the target, item-capped windows
+          and smaller steps under the ratchet do not establish W.
           A stored W that is the largest size this machine has measured is
           asked past (2W) once W has run, as while memory grants nothing above
 
-after `wait` full windows at W, a trial:
+after `wait` full windows at W and enough work for a trial:
+  require 16 × the current window's request count in remaining source items
+          or, if unknown, in requests served since the queue ran dry
+  apply the same check before asking past a previously constrained W
+  pause an existing trial when the remaining count falls below that threshold
+  reset the fallback request count at a dry queue even during a trial
   up:    G = W, the last size that gained; T = 2G, never above 4W
          faster(G, T, TRIAL_STEP per doubling) and memory granted T in full
                 -> G = T, T = 2T
@@ -182,16 +188,18 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   change of `W`'s own rate starts no trial: it says nothing about the sizes
   next to `W`, and on a shared host it happens every few windows.
 - **The pool follows the size.** A trial that ran a larger size than the one
-  it leaves marks the replica, and the dispatcher sends it a `trim`
-  (`trial_over`) when its window returns, before the next one, with work
-  queued or not. So does a queue that runs dry inside a trial, `TRIM_DEBOUNCE`
-  apart at most: a run that ends there does not keep the trial's pool. The
-  other trims go to idle replicas and are declined by a busy one. A pool
-  under `TRIM_SLACK_MB` is left.
+  it leaves marks all replicas of that model on the same device for a
+  `trim` at a window boundary. A queue that runs dry inside a trial marks
+  its own replica. On a discrete GPU, if claims exceed the device limit
+  after the reserve, the dispatcher asks a free replica to return cached
+  blocks before taking work off the queue. It prices the window after the
+  reply so a grant cannot rely on blocks that were just released. Repeated
+  pressure requests to that replica have their own `TRIM_DEBOUNCE` clock,
+  including when the worker declines. An earlier trial release cannot
+  delay the first response to a deficit. Pools under `TRIM_SLACK_MB` stay.
 - **Memory decides what a trial may run.** When memory grants nothing above
-  `W`, the up half is skipped and the replica keeps asking for `2 W`, which
-  costs nothing; the first window granted a larger size starts a trial at
-  once. A window that runs out of memory, collapses, or whose worker dies
+  `W`, the up half is skipped. With enough work left the replica asks
+  for `2 W` again, and the first window granted a larger size starts a trial. A window that runs out of memory, collapses, or whose worker dies
   ends the trial and the asking; one under memory pressure puts the trial
   off for 12 windows. Either way `W` keeps what the trial had measured below
   that window's size.
@@ -700,7 +708,7 @@ other device's charges and load reservations come off the shared room before
 the device's own ceiling applies: `limit_mb = min(room − external − reserve −
 the other's charges, ceiling)`, the ceiling being that allocator's own,
 `recommended_max_memory()` on Metal and RAM on the CPU device, under
-`cap_fraction` where one is set. `headroom_mb` subtracts the device's own charges, so on either device
+the configured partition less its own reserve where one is set. `headroom_mb` subtracts the device's own charges, so on either device
 `headroom + Σ charges` stays inside `memsize − external`, and a cap bounds
 only its own device's memory. The ledger lock serialises grant issuance,
 which is what makes "the other device's headroom drops immediately" true
@@ -790,49 +798,23 @@ therefore differs from a GPU in six ways.
   the replica's next grant, and a grant in flight is charged in full:
   `charge = footprint + Σ grants`, `room = headroom`. So what one replica
   gave back, or was granted, cannot be granted again.
-- **A worker is the first process killed.** On Linux every worker is spawned
-  with `oom_score_adj = 1000`. If a batch outgrows RAM despite all of the
-  above (a cost that varies with the input, a co-tenant that grew faster
-  than a batch runs), the kernel kills the worker and not another program.
-  The death settles as `WorkerDied` and the job re-queues the items.
-- **A death caps the batch.** A death halves the anchor on a unified-memory
-  device, but the next replica is admitted for twice the anchor, which is
-  the batch that died; deflation is lost with the replica. So a worker that
-  stops answering with a granted window in flight (killed by the kernel or
-  by anyone but the gateway, or crashed) caps its (model, device) at half
-  that window's unit budget, at least one unit. The cap holds for the life
-  of the server process, halves again at each further death, and stops the
-  ramp like a shape ceiling; `/health` shows it as `death_cap_units`. It
-  applies on every unified-memory device (the CPU device, MPS, an APU) and to
-  a replica on a private-memory GPU whose window had host RAM booked. That
-  GPU death is still no memory negative: its anchor and ramp are untouched.
-  A window the gateway tore down itself (a cancel) and the death of an idle
-  replica cap nothing; the latter includes a replica that had already exited
-  when the next request reached it, which the worker handle checks before it
-  sends a frame. A window the queue sized (fewer units in hand than the model
-  is admitted for) caps nothing either: one failed search query must not
-  hold a model that ran 256 at one unit. An item-capped cold-start window is
-  sized by its cap and does count. The cap and the one a paging episode leaves on a Mac
-  bound the batch together, the smaller ruling: the paging cap lifts as the
-  batch grows back, this one stays. A death while the Mac pages sets it
-  like any other death (it is most likely the system killing the worker),
-  though an out-of-memory error there still does not count toward the
-  one-item verdict. A model that cannot run one item is still condemned
-  as before, and a death at one unit counts toward that verdict whatever
-  room the ledger saw, on the devices where a death caps: the batch cannot
-  shrink further, so three such deaths in a row (a clean window clears the
-  count, which passes from a dead replica to the next) refuse the model's
-  next load and arm the load cooldown instead of reloading it for ever. The
-  ledger cannot tell a memory kill from another crash, so a verdict reached
-  by a death names no memory figure: it and the load refusal say that the
-  worker died three times in a row running a single item. Such a verdict
-  lapses after 300 s (`DEATH_VERDICT_LAPSE`, the default ceiling of the load
-  cooldown) while the strike count is kept: the model gets one load attempt
-  every five minutes, one more death at one unit refuses it again at once,
-  and a clean window clears everything. A host another program squeezed for
-  a while therefore gets its model back without a restart. A verdict reached
-  by out-of-memory errors keeps its working set until a clean window, as
-  before.
+- **Possible memory kills.** Linux workers request `oom_score_adj = 1000`
+  to make them preferred OOM victims. An external SIGKILL is consistent with
+  memory pressure but can also be a manual kill. Windows reports
+  `STATUS_NO_MEMORY` or `STATUS_COMMITMENT_LIMIT`. A gateway kill gives
+  no such evidence. A likely memory kill halves the unit limit on a unified
+  device or when a discrete GPU had host RAM booked, even on a short queue.
+  The minimum is one unit. The unified device also halves its anchor.
+  Twelve full clean windows at the limit allow one doubling under normal
+  memory checks. A partial grant stays at or below the old limit. Two full
+  clean windows at the doubled limit release it. Further kills double the
+  wait up to 384 windows.
+  The shape ceiling and Mac pressure cap remain independent bounds.
+- **Crash loops.** An ordinary crash changes no memory estimate. Three
+  fatal windows on a model and device without a clean response trigger
+  a five-minute refusal, even across reloads or different batch sizes.
+  Aborted windows leave the count unchanged. A clean window clears it.
+  Refusal after a crash carries no claim about the model's memory needs.
 
 The reserve and the free reading apply to every replica whose host RAM is
 booked on the CPU device, GPU replicas included (next section), and to the
@@ -871,6 +853,13 @@ whose host cost dwarfs its GPU cost grows its batch until the host runs out
 pages held 57–67 GB). RAM is therefore a ceiling on such a replica's batch,
 booked centrally on the CPU device. It is never a throughput signal.
 
+- **Reloads.** Remember the highest load RSS reported in this process for
+  each discrete GPU and model. A subsequent load reserves this on the CPU
+  device in the same critical section as the GPU reservation. Another load
+  or a concurrent window sees the reduced room. A refused, failed or
+  cancelled load leaves no reservation. If a claimed warm worker may account
+  for the shortage, reap it and remeasure once before refusing. The first
+  load without a measurement still has no host estimate.
 - **Measurement.** A CUDA or ROCm worker reports its resident set at load
   (`rss_at_load_mb`) and, per batch, its in-batch maximum and the level after
   (`peak_rss_mb`, `rss_after_mb`). The ledger keeps the samples
@@ -914,8 +903,12 @@ booked centrally on the CPU device. It is never a throughput signal.
   the fitted figures price at most `RATCHET_FACTOR` × the largest batch
   measured; a larger batch books `fixed + units × whole`, where `whole` is
   the largest growth per unit, with no fixed part taken out, among the same
-  batches. The figure is runtime-only: no profile row, no calibration
-  change.
+  batches. A local profile can carry paired `ram_units` and `ram_delta_mb`
+  samples plus `ram_startup_mb` and `ram_first_units`. Restore them only on
+  a discrete GPU for the same calibration key, exact torch version and
+  matching nonempty generator. Recompute the price from the bounded ring
+  of positive peaks. Ignore mismatched arrays. A single measured size
+  retains the cold-start item cap. Shipped profiles provide no RAM evidence.
 - **Booking.** Each grant books `fixed + units × MiB per unit` on the CPU
   device, held until the grant settles. There the replica's resident set
   counts as our footprint, not as external usage, and its charge is
@@ -937,8 +930,11 @@ booked centrally on the CPU device. It is never a throughput signal.
   the batch size is unchanged and under tight RAM it can still double each
   window. The grant also tells the worker the CPU device's reserve and the
   RAM the booking needs beyond what the replica holds (`ram_reserve_mb`,
-  `ram_mb`); before each batch the worker shrinks it in proportion if free
-  RAM above the reserve is less. It is recomputed at every grant from the host's free
+  `ram_mb`). The fixed part left after crediting resident growth is
+  `ram_fixed_mb`. On a shortfall before a batch the worker subtracts that
+  part from both the booking and spendable host RAM, then scales the
+  budget by the remaining fraction, rounding down to at least one unit.
+  The ledger recomputes the ceiling at every grant from the host's free
   RAM read at that moment (a cheap read, unlike a GPU driver query; skipped
   while a probe is in flight or backing off after a failure), so RAM another
   process takes shrinks the very next grant.
@@ -967,8 +963,13 @@ booked centrally on the CPU device. It is never a throughput signal.
   batch larger than the first grows RAM, then book at that one-size estimate
   until a second size gives the slope, when capping ends. So a one-size
   estimate that is wrong for costlier inputs costs at most one capped batch.
-  The cost lives as long as the process, so a reload books from it at once,
-  plus the start-up its first batch will add; of what that batch keeps, up to
+  A reload with a known cost books from it at once, including after a
+  restart with matching local measurements. The first grant also books
+  start-up memory. For that window, the fitted variable cost must fit
+  with 15% extra room above the reserve, subject to the one-unit floor.
+  This limits the batch size without inflating the recorded cost or the
+  actual booking. Another worker can still use the extra room.
+  Of what that batch keeps, up to
   the start-up measured before joins its load level. The cap never ends by
   count; it ends once a filled doubling would hold a `seed_units` batch (in
   items, from the largest units per item run so far), where the unit budget
@@ -1027,17 +1028,15 @@ Under auto:
   budget on their own (whole audio tracks, RAW scans) would persist nothing
   — while it is no window at its budget for the gain rule, because the wall
   bounds the next window just as hard.
-- **Dispatcher-side unit counts are estimates, and safety never depends
-  on them.** Window sizing and grant pricing need per-item units before
-  any worker has decoded anything: `pixel` models use image-header
-  dimensions (parsed at dispatch, or forwarded by core, which already
-  knows post-slicing dims); `token` models use a bytes-per-token
-  heuristic (the dispatcher cannot tokenize); `max-times-count` window
-  depth uses the sum-of-units approximation (true max×count is undefined
-  before the worker buckets). Mis-estimates only mis-size windows — an
-  over-estimate yields a larger grant still clamped by headroom, an
-  under-estimate yields more GPU batches per window — because the worker
-  packs within the grant using exact post-decode counts.
+- **Window estimates include the largest input.** At enqueue the dispatcher
+  reads image headers, estimates tokens from bytes and uses a fixed allowance
+  for audio. It sums the estimates to size the window, including for
+  `max-times-count` where the worker has yet to form batches. The worker
+  packs up to its unit budget but runs an oversized input by itself. Price
+  the reservation at the larger of that budget and the largest input, within
+  the device share and the host RAM ceiling. This protects peers without
+  increasing how many smaller items the worker can combine. A single input
+  can still exceed the available memory or cost more than estimated.
 - **The user cap travels per request.** Windows are partitioned by cap
   value — capped jobs are the exception under auto, so mixed-cap queues
   are rare and the partition costs nothing — and the worker enforces the
@@ -1137,29 +1136,19 @@ returns its replica when it completes. Pickup is FIFO by construction
 (windows are queue prefixes); completion order across replicas may differ,
 which is harmless because every request replies through its own oneshot.
 
-Death policy: any replica failing fatally kills the whole model (degrading to
-a smaller set is future work). Queued requests are failed, windows in flight
-on other replicas are aborted, idle replicas get a ladder-less kill, and the
-manager's death handler runs once under the load-generation guard. A death is
-normally discovered by a request failing on the pipe, which leaves an *idle*
-replica's death invisible — a model nobody predicts against reads nothing —
-so the manager's sweeper ticks a liveness message that `try_wait`s every free
-replica and takes the same path, minus the window settlement it has no window
-for. An idle replica's death settles nothing on purpose: a death mid-window
-is a synthetic memory negative on unified-memory devices, and a replica with
-no window in flight can say nothing honest about a batch size. A request
-that reaches such a replica before the sweep does finds the process already
-gone before it sends a frame; that window settles as aborted. On Linux a
-worker is spawned as the kernel's first out-of-memory victim
-(`oom_score_adj = 1000`), so a host that runs out of RAM takes this path
-rather than losing another program, and the death caps the model's batch
-("Host RAM on the CPU device").
+A fatal failure retires the replica set. The dispatcher lets healthy
+windows finish within `unload_grace` and keeps their results. When the
+initial failure suggests an OS memory kill it releases the other workers
+immediately. It reports the deaths under the generation guard and hands
+back inputs left in the queue or still awaiting individual fallback.
+The manager retries those requests on a fresh set, subject to cooldowns
+and a limit of three internal reloads. Dropped callers are skipped.
+Explicit unload and shutdown leave queued requests unattempted.
 
-A fatal failure settles as `WorkerDied` only when the worker actually stopped
-answering; a torn-down stream the dispatcher itself caused by dropping a
-request future (the user-cancel path) settles as `Aborted`, which teaches the
-ledger nothing. The death is claimed rather than read, so one death settles
-at most one window.
+The dispatcher distinguishes an ordinary crash (`WorkerCrashed`) from
+a possible OS memory kill (`WorkerDied`). An idle worker found dead by
+the sweep has no window to settle. Cancellation and a torn-down stream
+without a pending worker request settle as `Aborted`.
 
 When a merged window fails with a per-request error the requests are retried
 individually inside the same reservation, but if the failure was an
@@ -1182,8 +1171,8 @@ growth(w)    = max(0, reserved(w) − reserved_at_load(w))
 footprint(w) = base(w) + growth(w)      # driver currency, ≥ base
 charge(w)    = footprint(w) + max(0, Σ grants(w) − growth(w))
 external  = max(0, total − free − Σ footprint(our workers))
-limit     = min(total × cap_fraction,           # server lever, default off
-                total − external × (1 + margin)) # desktop lever, default on
+limit     = min(partition − reserve(partition), # explicit cap only
+                total − external − reserve(total))
 headroom  = limit − Σ charge(residents) − Σ load_reservations  # may go negative
 room(w)   = headroom + max(0, growth(w) − Σ grants(w))  # w's own pool is free
 price(u)  = pool margin × (max(0, intercept) + slope × u)
@@ -1221,9 +1210,9 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   budget derives from the MB side via the price (the largest batch whose
   `price` the share covers); pre-fit there is no
   slope, so the unit budget is the ramp value (`seed_units × 2^k`) and
-  the MB side is the contention share held while that step is measured —
-  the whole headroom for a replica alone on its device, a part of it
-  otherwise ("A pre-fit reservation beside other replicas", below).
+  the MB side starts at the contention share. A known size can reserve less
+  even before a fit exists ("A pre-fit reservation beside other replicas",
+  below).
   Without this the ramp is unit-shaped, the ledger is MB-shaped, and the
   conversion is undefined exactly when it is needed most.
 - **A grant and the pool it grows are the same memory, charged once.** Post-fit
@@ -1316,11 +1305,13 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   weights fitting is not the same as the model running; that bound is measured,
   and a later clean window of that model on that card clears it (a load that
   succeeds does not: it proves only that the weights fit, which the
-  condemnation already granted). On a **unified-memory** device the
-  refusal is judged against the device's capacity rather than its current
-  limit: there `external` is every other process's RAM, which a browser tab
-  moves by tens of GB, and only a model larger than the machine is refused
-  (transient pressure is the MPS pressure handling's business). A death the
+  condemnation already granted). A **unified-memory** device judges
+  that working set against capacity. On Metal, a separate check compares
+  the known weight footprint with current headroom before starting a load.
+  This includes running workers, other loads and the RAM reserve. The
+  most recent local load takes precedence over an unambiguous profile.
+  A shortfall blocks this attempt and leaves the saved profile intact.
+  An unknown base still uses the conservative reservation. A death the
   ledger itself called — on the card that condemned it, never another — arms
   the same cooldown ladder as a failed load. The ladder does not escalate
   across cycles: a load that comes up clears it, so a reload that is admitted
@@ -1474,8 +1465,8 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
 
   **A pre-fit reservation beside other replicas.** The split above only
   sees replicas that are asking at the same instant. Post-fit that is enough:
-  a lone requester reserves `price(units)` and leaves the rest. Pre-fit the
-  share *is* the reservation, so a lone requester reserved the whole headroom
+  a lone requester reserves `price(units)` and leaves the rest. Before we
+  priced repeated sizes, a lone requester reserved the whole headroom
   and the next replica to ask — idle a moment earlier, in a window, or still
   loading — got `mb = 0` and one unit until that window settled (measured on
   a 16 GiB card: the first model's 5.3 s first window held all 15 333 MiB
@@ -1493,6 +1484,15 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   if share + held < price(units) and another replica holds a reservation on the device:
       units = the largest u with price(u) ≤ share + held, at least 1
   ```
+
+  After all size cuts, cap the reservation at the measured price for an
+  exact repeat of the largest size, or for a smaller size once two sizes
+  establish a rise. Subtract resident growth already in use on the CPU.
+  This applies to lone replicas as well. Larger unmeasured steps keep the
+  full share. On Metal, a fast batch can finish between allocator samples.
+  The driver pool still counts against room. A sampled peak at or below
+  the load baseline contributes no cost point or confirmation. Ignore old
+  fits containing those zero samples and keep the positive observations.
 
   `split` is the share of the paragraph above (the whole headroom when nobody
   else is asking), `pool` the requester's own free pool, `held` that pool or,
@@ -1548,23 +1548,17 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
     replica already holds, since the batch reuses its pool and the memory it
     kept is charged to it already.
   - *The batch is cut to what the grant covers* when the headroom cannot
-    supply the price and either another replica holds a reservation on the
-    device or on the one sharing its RAM (a GPU replica's host RAM booking
-    is one; an unpriced one-unit window is not), or two sizes of this model
-    have measured its price here. The second applies alone on the device
-    too: a pre-fit batch the room does not cover at the measured rise would
-    only run out of memory. With one size measured a further unit is priced
-    at the design figure, which is no ground to cut on: a model far under
-    its design cost in a small room would be cut to the one unit it
-    measured, and never measure a second. A batch priced
-    within what the replica already holds is never cut: it allocates
-    nothing new. A cut window is squeezed, so the dispatcher sizes it to
-    the cut budget. A replica that has measured fewer than two sizes,
-    asking while nobody holds a reservation, keeps the full ramp value, so
-    a card that
-    is merely full sets no new one-unit trap; and one unit is still the
-    floor, so a replica left with no headroom runs one unpriced unit, as
-    before.
+    supply the price on Metal, when another replica holds a reservation
+    on the same device or shared RAM, or when two sizes have measured
+    the price here. A GPU replica's host RAM booking counts as a
+    reservation. An unpriced one-unit window does not.
+    Metal applies the cut from the first batch because the driver pool
+    competes directly with applications for system RAM. Elsewhere, with
+    fewer than two sizes measured and no competing reservation, a replica
+    can still try its full target. Otherwise an overly cautious design
+    price could hold it at one unit indefinitely. A cut window is squeezed
+    and the dispatcher sizes it to the cut budget. One unit remains the
+    floor even on a zero-byte grant.
   - *A cut batch varies its size until three are measured.* A cut size
     depends only on the headroom and the pools, which do not move while the
     replicas stay busy, so the same size would run in every window and the
@@ -1588,21 +1582,40 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   windows are 8 and 64 units, 16 and 128, then 30 and 135 instead of 32 and
   256, and both fit at the fourth.
 
-  What the open windows use then stays inside the headroom, with these
-  exceptions. The one-unit floor: four cold replicas on a 16 GB CPU host
-  with 6500 MiB of headroom run 8, 8, 4 and 1 units, the last one unpriced,
-  220 MiB over. The first batch on Metal, priced at the default pool margin
-  before any is measured: with a pool 2.9 times its tensors, an MPS and a
-  CPU replica on a 16 GB Mac are 1212 MiB over in their first two windows
-  and inside from the third (at 2.3 times, inside throughout). And a first
-  batch that takes far more than its design, which nothing can price
-  beforehand. That is
-  about what the lone ramp was exposed to before this rule, which ran 8, 16,
-  32 units against the whole headroom and passed it on its own at the second
-  or third window on every one of these small devices; the rule is inside
-  the headroom where that was not. After the fit a grant prices the fit's
-  intercept too ("The price covers the intercept", below), which holds
-  memory a first batch kept once every sample carries it.
+  One unit can still run when no bytes are left. Once a competing window
+  holds a reservation, limit a cold replica's growth to leave idle peers
+  on that device room for one seed-priced unit apiece, up to their equal
+  share, allowing for their reusable pools. In the 16 GB CPU simulation
+  four cold replicas with 6500 MiB of headroom run 8, 8, 3 and 1 units.
+  The first round leaves 100 MiB free. It previously ran 8, 8, 4 and 1,
+  which exceeded the available room by 220 MiB.
+
+  Actual batches can exceed their initial estimates. The first batch on
+  Metal starts at the allocator's margin ceiling. In the 16 GB Mac
+  simulation the CPU and GPU jobs stay within room in either launch
+  order at a 3.67 pool ratio. That ratio came from an M3 Max running
+  WD-ViT at 24 items, with 4,196 MiB of driver pool growth for a
+  sampled tensor peak 1,144 MiB above load. The earlier initial margin
+  let the pair exceed the reserve by 736 MiB in the first two windows.
+  Small tensors can still grow the pool by more than four times their size.
+
+  **Metal growth.** A repeat can reuse the pool it holds. Beyond the
+  largest batch with a qualifying pool measurement, allow for new heaps.
+  During a WD-ViT restart, 12 items grew the pool by 1,144 MiB but the
+  sampler saw anywhere from 193 to 600 MiB of tensor growth. In another
+  run adding just one item at 17 grew the pool by another 2,040 MiB.
+
+  For those larger sizes the grant must cover both the usual price and
+  a second estimate. Keep the existing pool charged and allow the larger
+  of four times the estimated tensor cost per unit and twice the held
+  pool per unit of the largest qualifying pool measurement. For tensor
+  cost use at least the peak per unit at the largest sampled size.
+  This applies before and after the fit. These allowances are estimates.
+  The one-item floor and unexpected allocator steps can exceed them.
+
+  After the fit a grant prices the intercept too ("The price covers the
+  intercept", below), which holds memory a first batch kept once every
+  sample carries it.
 
   `room` — what the one-item out-of-memory rule and the ramp's
   ample-headroom test read — is not cut. The worker's clamp needs no change:
@@ -1665,9 +1678,11 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
 Worker, per batch within its window:
 
 - Pack up to the grant's unit budget (bucketed for `max-times-count`);
-  a batch is never smaller than one item — a single item over budget
-  goes through anyway (the backstop catches it if it truly cannot run;
-  Package 1 already decided batch-1 OOM = item fails, job continues).
+  a single item above the packing target runs alone. A token or pixel
+  model with a Metal fit also has a per-input limit based on the full
+  device room, independent of the packing target and fair share. Reject
+  an input above that limit with a transient slot before inference.
+  Preserve its neighbours and learn only from executed batches.
   Bucketed packing reorders items; the worker restores input order
   before replying, since the dispatcher splits outputs back per request
   by position.
@@ -1790,9 +1805,8 @@ Worker, per batch within its window:
   the pool-growing batch with the most units in the ring and clamped to
   [1.0, 2.0] on CUDA and ROCm and to [1.0, **4.0**] on MPS — the ceiling
   bounds a figure learned from one batch and so is the allocator's, and
-  Metal's ratio measured 2.3–2.9 on wd-vit where CUDA's runs 1.2–1.4; it
-  defaults to 1.25, the sweep median, until a pool-growing
-  batch allocates at least 64 MiB. That ring holds one entry per distinct
+  the initial margin is 4.0 on Metal and 1.25 elsewhere until a
+  pool-growing batch allocates at least 64 MiB. That ring holds one entry per distinct
   `units`, like the fit ring and for a sharper reason: small batches read
   a lower ratio, so a steady state regrowing the pool at one small size
   would otherwise evict the largest sample and under-price every later
@@ -1984,6 +1998,16 @@ Worker, per batch within its window:
   - **Cleared on respawn**, which holds by construction: the counter lives on
     the ledger's per-replica entry and the manager builds a fresh one. The
     (model, GPU) ratchet anchor, which is not per replica, survives.
+- **Host allocation failures on a discrete GPU.** The worker identifies
+  these with `oom_class.host_ram` or `INFERENCE_OOM_HOST_RAM:`. Free VRAM
+  cannot disprove a host failure. Skip the failed sample and cap the model
+  on this device at half the smallest failed item count, rounded down with
+  a floor of one. Without a count start at one. Twelve clean windows that
+  fill this cap allow another trial under the normal budgets. The cap lives
+  in memory only. Three failures at one item use the five-minute refusal
+  for possible host kills because no amount of VRAM proves a retry safe.
+  Independent GPU negatives in the same window still count. On CPU and
+  unified devices the ordinary device backoff applies directly.
 - **What counts as an out-of-memory condition at all** (host half). The host
   once deflated on any error text containing the words "out of memory", and
   that was measured firing 15 times
@@ -2229,7 +2253,7 @@ budget is the `min`:
 
 Defaults live in serde defaults per the config-authoring rules; the TOML
 ships commented examples only. `margin` defaults on (0.10) everywhere —
-on a headless server other-usage is ~0 so it costs nothing; server
+on a quiet server the default floor can still bind. Server
 operators who partition VRAM among services set `cap_fraction` and are
 encouraged to leave `margin` alone.
 
@@ -2252,9 +2276,17 @@ reserve = min(ceil(external × margin), 1024 MiB)           # margin unset
 reserve = max(reserve, min(1024 MiB, 3 % of total))        # unset, any GPU but Apple's
 reserve = 1024 MiB                                         # unset, CUDA GPU that spills
 reserve = max(reserve, clamp(total / 10, min(2 GiB, total / 4), 16 GiB))  # CPU device and Mac GPU, of RAM (hw.memsize on a Mac), always
-limit   = min(total × cap_fraction, total − external − reserve)
-limit   = min(total × cap_fraction, hw.memsize − external − reserve, total)  # Mac GPU (total = Metal's ceiling)
+physical_limit = total − external − reserve
+physical_limit = min(hw.memsize − external − reserve, total)  # Mac GPU
+partition = floor(total × cap_fraction)                       # if configured
+limit = min(physical_limit, partition − reserve(partition))   # at least zero
 ```
+
+The partition pays its own reserve. Compute percentage floors on the
+partition and retain the independent check over physical memory. External
+usage determines the margin on both sides and only comes directly out of
+physical memory. The tighter limit supplies the reserve shown in health.
+The worker still checks available host RAM against the physical RAM floor.
 
 - A margin the user wrote down is honoured **verbatim**, exactly as before —
   `total − external − ceil(external × margin)` is
@@ -2399,6 +2431,10 @@ knee_retest_after  = 84                # knee_units in place, and the windows
 knee_rate_units    = [64, 128, 128]    # optional: what a trial had measured
 knee_rates         = [29.7, 30.1, 31.4] # when its run ended, as units and
                                        # units a second, for the next start
+ram_units          = [2, 4]            # optional discrete GPU host RAM history
+ram_delta_mb       = [120, 160]        # paired peaks above the load level
+ram_startup_mb     = 700               # first-batch retained growth
+ram_first_units    = 1                 # largest cold first batch
 ```
 
 Key tuple for lookup: `(inference_id, epoch, arch, unit, aggregation,
@@ -2440,11 +2476,11 @@ bound what a conferred number can do:
 
 What is under the anchor itself is the **OOM backstop**: deflation halves the
 grants of the replica that OOMed, and a window that ran out of memory *halves a
-seeded anchor*. Three triggers, all of them the same evidence: the window's own
-error frame, a batch's out-of-memory report inside it, and a worker **killed**
-mid-window — on a discrete card that is the harshest form of the failure the
-backstop exists for, and the unified-memory death path already covers the rest.
-A cancelled window lowers nothing; it reports no failure. An anchor a clean
+seeded anchor*. A device allocation failure can reach the ledger in the
+window's error frame or in a batch report. On a discrete card a host allocation
+failure or a possible host memory kill leaves this GPU estimate alone. On a
+unified-memory device a memory kill halves the anchor once. A crash or
+cancellation provides no evidence about the batch's memory needs. An anchor a clean
 batch on this GPU has reached is a batch size it has actually run and no OOM
 unmeasures it, but a seeded one is a claim about another card and
 an OOM is the evidence against it. Both corrections are runtime-only; a seeded
@@ -2457,11 +2493,10 @@ the file as `gpu`, a provenance field nothing matches on.
 
 The host derives the architecture itself where it can — the compute capability
 `nvidia-smi --query-gpu=compute_cap` already reports on CUDA, KFD's packed
-`gfx_target_version` on ROCm — so a stored profile prices even the first load of
-a run. On MPS and CPU only a loaded worker can name one (`gpu_arch` on the load
-report), so those hosts learn it from the first load report on the card and the
-load before it is priced from the conservative constant. Both derivations
-produce the same spelling by construction.
+`gfx_target_version` on ROCm and the Apple chip family on MPS. A stored
+profile can therefore price the first load of a run. On CPU and when the
+architecture is unknown the ledger learns it from `gpu_arch` in the first
+load report. The initial reservation then uses the conservative constant.
 
 `unit`/`aggregation` are in the key rather than being decoration:
 `slope_mb_per_unit`, `knee_units`, `max_units_measured` and the sample ring
@@ -2525,12 +2560,17 @@ ramp, which governs growth regardless (see the extrapolation ratchet).
   the fit, and throughput samples feed the knee. To make continuous
   refitting survive restarts, the local entry also persists a **bounded
   ring of fit samples**, at most one per distinct `units` value so a
-  steady state at one size cannot evict the ramp's diverse points
+  steady state at one size cannot evict the ramp's diverse points.
+  Retain the highest cost at each size. A new replica can revise its own
+  initial peak only if it started with an empty ring, has no fit and its
+  second clean window repeats that size at less than a quarter of the
+  peak at least twice with the original pool still available. A smaller
+  size only displaces a pre-fit estimate when the per-unit reduction
+  exceeds both 5% and 1 MiB. Confirmation requires at least five local
+  samples and two sizes. The local sample ring
   (`(units, delta_mb)` pairs; local-only like the ratchet fields,
-  stripped on baseline import) — a robust fit cannot be resumed from aggregates
-  alone, and ring eviction doubles as recency aging: samples from a
-  since-changed driver or allocator fall out instead of anchoring the
-  fit forever. Ring size: implementation detail, a few dozen.
+  stripped on baseline import) allows refitting after a restart. Inserting a
+  new size into a full ring evicts the least recently visited size.
 - **Seeding runs once per (model, GPU) per process.** The runtime
   calibration outlives its replica, so after an idle (TTL) unload the reload
   looks the profile up again, and the local store now holds samples that are
@@ -2627,6 +2667,16 @@ max_tokens  = 8192
 Why every shipped `token` model has one, and what pricing it uncapped cost:
 `docs/inferio-worker-protocol.md`, "Memory grants".
 
+On Metal, the full sequence length also controls a quadratic temporary
+allocation. Qwen3-VL embedding on MPS with SDPA splits the query rows
+when the score matrix would exceed 2²⁵ elements (128 MiB at fp32).
+Every row keeps all its keys. Text preserves its absolute causal position
+and any padding mask. Images use the same slicing without a causal mask.
+This limits the scores for one call. The rest of the model, intermediate
+buffers and allocator caches still count toward the observed peak. Image
+epoch 4 and text epoch 5 invalidate older fits. The shipped CUDA rows
+retain their measurements because that path is unchanged.
+
 All three scale-bound keys — `seed_units`, `canvas_pixels` and `max_tokens` —
 stop being inherited the moment an ID redeclares `unit`; every other cost key
 is scale-free and inherits key by key.
@@ -2690,11 +2740,10 @@ Migration and surface changes:
     beside a re-created index database holds real caps.
   - **Stamp**: a named-row table in the index schema (the
     `maintenance_state` pattern), created empty by a normal sqlx
-    migration; the Rust step checks it, and inserts the row only after
-    the TOML rewrite succeeds. Config-then-stamp ordering is the
-    crash-safe direction: a crash between the two re-runs the null on
-    the next startup, which is harmless because no user interaction can
-    intervene before that restart completes.
+    migration. The Rust step checks it and inserts the row after attempting
+    the TOML rewrite, including when that attempt fails. A crash between
+    the rewrite and the stamp can repeat the cleanup at next startup,
+    before the user has had a chance to enter a new cap.
   - **Rewrite**: `SystemConfigStore` load → null the two fields → save,
     which goes through the comment-preserving `TomlDocument`
     patch path and the atomic write. A DB directory with no

@@ -68,7 +68,8 @@ impl InferencePool {
 
     /// Weighted round-robin with failover: when the selected endpoint fails
     /// (after the client's own HTTP retries), the request is retried on each
-    /// remaining endpoint before giving up.
+    /// remaining endpoint before giving up, unless a gateway timeout means
+    /// the first endpoint may still be processing the upload.
     #[allow(clippy::too_many_arguments)]
     pub async fn predict(
         &self,
@@ -78,6 +79,7 @@ impl InferencePool {
         ttl_seconds: i64,
         max_batch: Option<u32>,
         prewarm: Option<bool>,
+        remaining_items: Option<u64>,
         inputs: &[InferenceInput],
     ) -> Result<PredictResponse> {
         let mut tried = Vec::new();
@@ -98,6 +100,7 @@ impl InferencePool {
                     ttl_seconds,
                     max_batch,
                     prewarm,
+                    remaining_items,
                     inputs,
                 )
                 .await
@@ -109,6 +112,12 @@ impl InferencePool {
                         client.observe_desired_in_flight(items);
                     }
                     return Ok(output);
+                }
+                Err(err)
+                    if inference_failure(&err)
+                        .is_some_and(InferenceFailure::is_gateway_timeout) =>
+                {
+                    return Err(err);
                 }
                 Err(err) => {
                     static TRYING_ANOTHER: LazyLock<LogThrottle> = LazyLock::new(|| {
@@ -269,31 +278,56 @@ mod tests {
     use axum::routing::put;
     use axum::{Json, Router};
 
+    async fn spawn(handler: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, handler).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn pool(urls: [String; 2]) -> InferencePool {
+        InferencePool::new(
+            urls.map(|base_url| InferenceEndpointConfig {
+                base_url,
+                weight: 1.0,
+                use_for_jobs: true,
+            })
+            .to_vec(),
+        )
+        .unwrap()
+    }
+
+    async fn constant(status: StatusCode) -> String {
+        spawn(Router::new().fallback(move || async move { status })).await
+    }
+
+    /// The second endpoint would replace the timeout with a 403 if contacted.
+    #[tokio::test]
+    async fn a_gateway_timeout_stops_predict_failover() {
+        let pool = pool([
+            constant(StatusCode::GATEWAY_TIMEOUT).await,
+            constant(StatusCode::FORBIDDEN).await,
+        ]);
+        let input = InferenceInput::new(serde_json::json!({"text":"test"}), None);
+        let err = pool
+            .predict("g/m", "key", 1, 60, None, None, None, &[input])
+            .await
+            .expect_err("the first upstream timed out");
+        assert!(
+            inference_failure(&err).is_some_and(InferenceFailure::is_gateway_timeout),
+            "{err:#}"
+        );
+    }
+
     /// The error the pool keeps names the endpoint it came from, so a 403
     /// from the second endpoint is reported against that endpoint.
     #[tokio::test]
     async fn a_kept_load_error_names_its_endpoint() {
-        async fn spawn(status: StatusCode) -> String {
-            let app = Router::new().fallback(move || async move { status });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap();
-            });
-            format!("http://{addr}")
-        }
-        let broken = spawn(StatusCode::INTERNAL_SERVER_ERROR).await;
-        let refusing = spawn(StatusCode::FORBIDDEN).await;
-        let pool = InferencePool::new(
-            [&broken, &refusing]
-                .map(|base_url| InferenceEndpointConfig {
-                    base_url: base_url.clone(),
-                    weight: 1.0,
-                    use_for_jobs: true,
-                })
-                .to_vec(),
-        )
-        .expect("pool builds");
+        let broken = constant(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let refusing = constant(StatusCode::FORBIDDEN).await;
+        let pool = pool([broken, refusing.clone()]);
 
         let err = pool
             .load_model_all("group/model-a", "key", 10, -1, None)
@@ -314,15 +348,6 @@ mod tests {
     /// cooldown comes from the endpoint asked first, so the two rules differ.
     #[tokio::test]
     async fn a_cooldown_survives_a_plainer_failure_on_another_endpoint() {
-        async fn spawn(handler: Router) -> String {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                axum::serve(listener, handler).await.unwrap();
-            });
-            format!("http://{addr}")
-        }
-
         let cooling = spawn(Router::new().route(
             "/api/inference/load/{group}/{id}",
             put(|| async {
@@ -346,20 +371,7 @@ mod tests {
         ))
         .await;
 
-        let pool = InferencePool::new(vec![
-            InferenceEndpointConfig {
-                base_url: cooling,
-                weight: 1.0,
-                use_for_jobs: true,
-            },
-            InferenceEndpointConfig {
-                base_url: broken,
-                weight: 1.0,
-                use_for_jobs: true,
-            },
-        ])
-        .expect("pool builds");
-
+        let pool = pool([cooling, broken]);
         let err = pool
             .load_model_all("group/model-a", "key", 10, -1, None)
             .await

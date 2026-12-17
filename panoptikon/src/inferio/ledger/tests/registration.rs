@@ -12,6 +12,7 @@ fn unadmissible_replicas_get_no_handle() {
         aggregation: None,
         epoch: 1,
         seed_units: None,
+        opening_units: None,
         degraded: false,
         canvas_pixels: None,
         max_tokens: None,

@@ -270,10 +270,16 @@ pub(crate) async fn update_status(
             "Desktop shell rejected the request",
         ));
     }
-    response.json().await.map(Json).map_err(|error| {
+    let mut status: JsonValue = response.json().await.map_err(|error| {
         tracing::warn!(%error, "Desktop shell returned invalid update status");
         ApiError::internal("Desktop shell returned invalid update status")
-    })
+    })?;
+    if let Some(notice) = crate::accelerator_report::desktop_notice()
+        && let Some(fields) = status.as_object_mut()
+    {
+        fields.insert("accelerator_notice".into(), notice.into());
+    }
+    Ok(Json(status))
 }
 
 async fn desktop_bridge_action(
@@ -444,6 +450,23 @@ pub(crate) async fn open_gpu_memory_setting(
         uri,
         headers,
         "/gpu-memory-setting/open",
+        None,
+    )
+    .await
+}
+#[utoipa::path(post, operation_id = "open_desktop_accelerator_setting", path = "/api/desktop/accelerator-setting/open", tag = "desktop", responses((status = 204, description = "Desktop settings opened at the accelerator setting"), (status = 403, description = "Same-origin browser request required")))]
+pub(crate) async fn open_accelerator_setting(
+    State(state): State<Arc<ProxyState>>,
+    Extension(context): Extension<PolicyContext>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    desktop_bridge_action(
+        state,
+        context,
+        uri,
+        headers,
+        "/accelerator-setting/open",
         None,
     )
     .await

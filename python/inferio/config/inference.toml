@@ -58,9 +58,9 @@ input_mime_types = ["image/", "video/", "application/pdf", "text/html"]
 # Cost dimension for batch calibration. unit: item | pixel | token |
 # audio-second | none; aggregation: count | sum | max-times-count. Bumping
 # `epoch` invalidates stored calibration for the model; `seed_units` is the
-# first batch on unknown hardware; `canvas_pixels` / `max_tokens` cap the
-# per-item price. Per-id blocks override these key by key, except that an id
-# changing `unit` inherits no `seed_units`, `canvas_pixels` or `max_tokens`.
+# pricing basis on unknown hardware. `opening_units` optionally sets a
+# discrete GPU target. `canvas_pixels` / `max_tokens` cap the per-item price.
+# Per-id blocks override these key by key. Changing `unit` drops all four.
 # The WD v3 taggers resize every image to a fixed 448px square.
 [group.tags.metadata.cost]
 unit        = "item"
@@ -342,10 +342,11 @@ input_mime_types     = ["image/", "video/", "application/pdf", "text/html"]
 # The processor resizes to a fixed 768x768; the generation budget is fixed per
 # task prompt.
 [group.florence2.metadata.cost]
-unit        = "item"
-aggregation = "count"
-epoch       = 1
-seed_units  = 4
+unit          = "item"
+aggregation   = "count"
+epoch         = 1
+seed_units    = 4
+opening_units = 16
 
 [group.florence2.metadata.input_spec]
 handler = "image_frames"
@@ -765,17 +766,17 @@ config.impl_class = "qwen3-vl-embedding"
 config.model_name_or_path = "Qwen/Qwen3-VL-Embedding-8B"
 config.attn_implementation = "sdpa"
 metadata.description = """Qwen3-VL Embedding 8B (text+image) multimodal embedding \
-  model. Leads MMEB-V2 across natural images and visual documents. Heavier \
-  than CLIP (roughly 16 GB VRAM in bf16; pre-Ampere GPUs, Macs and CPU load \
-  fp32 at about twice that); consider smaller batch sizes."""
+  model. Leads MMEB-V2 across natural images and visual documents. The weights \
+  use about 16 GB in bf16 and about twice that on Macs, CPUs and \
+  pre-Ampere GPUs in fp32. Long texts and large images need extra memory."""
 metadata.link = "https://huggingface.co/Qwen/Qwen3-VL-Embedding-8B"
 # Variable resolution, batched in one forward; the vision tower packs patches
 # rather than padding them, hence `sum`.
 metadata.cost.unit        = "pixel"
 metadata.cost.aggregation = "sum"
 metadata.cost.seed_units  = 9100000
-# epoch 2: the per-item canvas cap changed the unit; epoch 3: bf16, not fp32.
-metadata.cost.epoch       = 3
+# Epoch 2 added the per-item canvas cap, 3 enabled bf16, 4 slices Metal attention.
+metadata.cost.epoch       = 4
 # MAX_PIXELS = 1800 * 32 * 32 (impl/deps/qwen_3_vl_embedding.py).
 metadata.cost.canvas_pixels = 1843200
 metadata.cost.platform_copies = ["windows"]
@@ -787,14 +788,14 @@ config.model_name_or_path = "Qwen/Qwen3-VL-Embedding-2B"
 config.attn_implementation = "sdpa"
 metadata.description = """Qwen3-VL Embedding 2B (text+image) multimodal embedding \
   model. Strong on visual documents/screenshots as well as natural images \
-  (MMEB-V2). Heavier than CLIP (roughly 4.5 GB VRAM in bf16; pre-Ampere \
-  GPUs, Macs and CPU load fp32 at about twice that); consider smaller batch \
-  sizes."""
+  (MMEB-V2). The weights \
+  use about 4.5 GB in bf16 and about twice that on Macs, CPUs and \
+  pre-Ampere GPUs in fp32. Long texts and large images need extra memory."""
 metadata.link = "https://huggingface.co/Qwen/Qwen3-VL-Embedding-2B"
 metadata.cost.unit        = "pixel"
 metadata.cost.aggregation = "sum"
 metadata.cost.seed_units  = 10000000
-metadata.cost.epoch       = 3
+metadata.cost.epoch       = 4
 metadata.cost.canvas_pixels = 1843200   # the same MAX_PIXELS as the 8B id
 metadata.cost.platform_copies = ["windows"]
 
@@ -1110,9 +1111,9 @@ config.impl_class = "qwen3-vl-embedding"
 config.model_name_or_path = "Qwen/Qwen3-VL-Embedding-8B"
 config.attn_implementation = "sdpa"
 metadata.description = """Qwen3-VL Embedding 8B (text+image) multimodal embedding \
-  model. Leads MMEB-V2 across natural images and visual documents. Heavier \
-  than CLIP (roughly 16 GB VRAM in bf16; pre-Ampere GPUs, Macs and CPU load \
-  fp32 at about twice that); consider smaller batch sizes."""
+  model. Leads MMEB-V2 across natural images and visual documents. The weights \
+  use about 16 GB in bf16 and about twice that on Macs, CPUs and \
+  pre-Ampere GPUs in fp32. Long texts and large images need extra memory."""
 metadata.link = "https://huggingface.co/Qwen/Qwen3-VL-Embedding-8B"
 # Text tower: the processor truncates at MAX_LENGTH = 8192 and pads the batch to
 # its longest member, so a batch costs longest x count.
@@ -1121,8 +1122,8 @@ metadata.cost.aggregation = "max-times-count"
 metadata.cost.seed_units  = 21000
 metadata.cost.max_tokens  = 8192
 # epoch 2: reclassified from item/count; epoch 3: the `max_tokens` cap;
-# epoch 4: bf16, not fp32.
-metadata.cost.epoch       = 4
+# Epoch 4 enabled bf16, 5 slices Metal attention.
+metadata.cost.epoch       = 5
 
 
 [group.tclip.inference_ids.qwen3-vl-embedding-2b]
@@ -1131,16 +1132,16 @@ config.model_name_or_path = "Qwen/Qwen3-VL-Embedding-2B"
 config.attn_implementation = "sdpa"
 metadata.description = """Qwen3-VL Embedding 2B (text+image) multimodal embedding \
   model. Strong on visual documents/screenshots as well as natural images \
-  (MMEB-V2). Heavier than CLIP (roughly 4.5 GB VRAM in bf16; pre-Ampere \
-  GPUs, Macs and CPU load fp32 at about twice that); consider smaller batch \
-  sizes."""
+  (MMEB-V2). The weights \
+  use about 4.5 GB in bf16 and about twice that on Macs, CPUs and \
+  pre-Ampere GPUs in fp32. Long texts and large images need extra memory."""
 metadata.link = "https://huggingface.co/Qwen/Qwen3-VL-Embedding-2B"
 # As the 8B id above.
 metadata.cost.unit        = "token"
 metadata.cost.aggregation = "max-times-count"
 metadata.cost.seed_units  = 43000
 metadata.cost.max_tokens  = 8192
-metadata.cost.epoch       = 4
+metadata.cost.epoch       = 5
 
 [group.tclip.inference_ids.PE-Core-L-14-336_meta]
 config.model_name = "PE-Core-L-14-336"

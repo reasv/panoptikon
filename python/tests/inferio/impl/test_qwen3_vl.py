@@ -19,7 +19,7 @@ from inferio.inferio_types import PredictionInput
 DEPS = "inferio.impl.deps.qwen_3_vl_embedding"
 
 
-def _load(device, cap=None, torch_dtype=None, embeddings=None):
+def _load(device, cap=None, torch_dtype=None, embeddings=None, attention=None):
     """Load with a fake embedder on `device`; return (model, its kwargs)."""
     captured = {}
 
@@ -30,7 +30,9 @@ def _load(device, cap=None, torch_dtype=None, embeddings=None):
         def process(self, payloads):
             return embeddings
 
-    model = Qwen3VLEmbeddingModel("fake/qwen", torch_dtype=torch_dtype)
+    model = Qwen3VLEmbeddingModel(
+        "fake/qwen", torch_dtype=torch_dtype, attn_implementation=attention
+    )
     with mock.patch.dict(
         sys.modules, {DEPS: SimpleNamespace(Qwen3VLEmbedder=FakeEmbedder)}
     ), mock.patch(
@@ -117,3 +119,44 @@ def test_the_embedder_normalizes_bf16_hidden_states_in_fp32():
     pooled = torch.stack([hidden[0, 1], hidden[1, 0]]).float()
     assert out.dtype is torch.float32
     assert torch.equal(out, torch.nn.functional.normalize(pooled, dim=-1))
+
+
+@pytest.mark.parametrize("kind,attention", [("mps", "sdpa"), ("mps", "eager"), ("cuda", "sdpa")])
+def test_only_metal_sdpa_uses_the_sliced_backend(kind, attention):
+    from transformers import AttentionInterface, AttentionMaskInterface
+    from inferio.impl import qwen3_vl
+
+    _, kwargs = _load(torch.device(kind), cap=(8, 6), attention=attention)
+    name = kwargs["attn_implementation"]
+    if (kind, attention) == ("mps", "sdpa"):
+        assert AttentionInterface()[name] is qwen3_vl._sliced_sdpa
+        assert AttentionMaskInterface()[name] is AttentionMaskInterface()["sdpa"]
+    else:
+        assert name == attention
+
+
+@pytest.mark.parametrize("mode", ["causal", "padded", "vision"])
+def test_query_slices_match_full_attention_and_bound_the_score_matrix(mode, monkeypatch):
+    from transformers.integrations import sdpa_attention
+    from inferio.impl import qwen3_vl
+
+    # Two full slices and one last row. Text uses grouped keys and values.
+    module = SimpleNamespace(is_causal=mode != "vision")
+    heads = 4 if mode == "vision" else 2
+    if mode != "vision":
+        module.num_key_value_groups = 2
+    rng = torch.Generator().manual_seed(7)
+    query = torch.randn(2, 4, 9, 8, generator=rng)
+    key, value = torch.randn(2, 2, heads, 9, 8, generator=rng)
+    mask = None
+    if mode == "padded":
+        mask = torch.ones(2, 1, 9, 9, dtype=torch.bool).tril()
+        mask[0, :, :, 5:] = False
+    args = (module, query, key, value, mask)
+    original = sdpa_attention.sdpa_attention_forward
+    expected, _ = original(*args, scaling=0.2)
+    monkeypatch.setattr(qwen3_vl, "_MAX_SCORES", 2 * 4 * 4 * 9)
+    with mock.patch.object(sdpa_attention, "sdpa_attention_forward", wraps=original) as calls:
+        actual, _ = qwen3_vl._sliced_sdpa(*args, scaling=0.2)
+    assert [call.args[1].size(2) for call in calls.call_args_list] == [4, 4, 1]
+    torch.testing.assert_close(actual, expected)

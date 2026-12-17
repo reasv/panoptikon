@@ -1,37 +1,117 @@
 //! Trims: when an idle or squeezing resident is asked to release its pool.
 use super::*;
 
+/// An unbounded window for `admission`.
+fn window(admission: &Admission) -> GrantToken {
+    admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted")
+}
+
+/// Ages `admission`'s trim clocks one second past `quiet`.
+fn age_past(ledger: &VramLedger, admission: &Admission, quiet: Duration) {
+    ledger.age_trim_clocks_for_test(admission.worker_id(), quiet + Duration::from_secs(1));
+}
+
+/// A 1000 MiB-base resident with `pool_mb` of pool on a card with 6000 free.
+fn resident(ledger: &Arc<VramLedger>, id: &str, pool_mb: u64) -> (TelemetryHandle, Admission) {
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(ledger, id, 4, &handle).unwrap();
+    push_memory(&handle, 6000, pool_mb);
+    ledger.ingest_all_for_test();
+    (handle, admission)
+}
+
+/// The squeezed 10 000 MiB card: an idle resident (4000 base + 1000 MiB of
+/// retained pool) beside a hungry one (4800 base, no pool of its own).
+/// footprints = (4000 + 1000) + 4800 = 9800; external = 0; headroom = 200,
+/// below the 256 MiB pre-fit contention floor.
+struct Squeeze {
+    idle: TelemetryHandle,
+    resident: Admission,
+    _hungry: TelemetryHandle,
+    asking: Admission,
+}
+
+fn squeeze(ledger: &Arc<VramLedger>) -> Squeeze {
+    let idle = loaded(Some(4000), Some(0));
+    let resident = register_item_worker(ledger, "g/idle", 4, &idle).unwrap();
+    let hungry = loaded(Some(4800), Some(0));
+    let asking = register_item_worker(ledger, "g/hungry", 4, &hungry).unwrap();
+    push_memory(&idle, 200, 1000);
+    push_memory(&hungry, 200, 0);
+    ledger.ingest_all_for_test();
+    Squeeze {
+        idle,
+        resident,
+        _hungry: hungry,
+        asking,
+    }
+}
+
+/// Records one batch that paid `retries` allocator retries.
+fn record_retries(handle: &TelemetryHandle, retries: u64) {
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![BatchMeasurement {
+            alloc_retries: Some(retries),
+            ..measurement(4, 0, 10)
+        }]);
+}
+
+/// An eight-sample fit with this slope and no intercept.
+fn fit_with_slope(slope_mb_per_unit: f64) -> FitSnapshot {
+    FitSnapshot {
+        slope_mb_per_unit,
+        intercept_mb: 0.0,
+        residual_mb: 0.0,
+        samples: 8,
+        version: 1,
+    }
+}
+
+#[test]
+fn a_busy_replica_returns_excess_pool_when_another_program_needs_the_room() {
+    let ledger = ledger(16_000, user_margin(0.1));
+    let handle = loaded(Some(1_000), Some(0));
+    let active = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
+    push_memory(&handle, 9_000, 6_000);
+    ledger.ingest_all_for_test();
+    assert!(!active.take_pressure_trim());
+    active.note_trim_declined(); // an unrelated request just finished
+    ledger.record_free_for_test(GPU, 0);
+    assert!(active.take_pressure_trim());
+    active.note_trim_declined();
+    assert!(!active.take_pressure_trim(), "a declined trim is debounced");
+    age_past(&ledger, &active, TRIM_DEBOUNCE);
+    assert!(active.take_pressure_trim());
+    push_memory(&handle, 6_000, 0);
+    active.note_trimmed(TrimReply {
+        released_mb: Some(6_000),
+        release_ms: None,
+    });
+    age_past(&ledger, &active, TRIM_DEBOUNCE);
+    assert!(!active.take_pressure_trim());
+}
+
 /// A squeezed window plus an **idle** resident holding pool slack on the same
 /// GPU raises a trim signal for the manager.
 #[test]
 fn a_squeezed_window_flags_an_idle_resident_holding_pool_slack() {
     let ledger = ledger(10_000, no_margin());
-    // The idle resident: 4000 base plus 1000 MiB of retained pool.
-    let idle = loaded(Some(4000), Some(0));
-    let _idle = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    // The hungry one: 4800 base, no pool of its own yet.
-    let hungry = loaded(Some(4800), Some(0));
-    let asking = ledger
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&idle, 200, 1000);
-    push_memory(&hungry, 200, 0);
-    ledger.ingest_all_for_test();
-    // footprints = (4000 + 1000) + 4800 = 9800; external = 0; headroom =
-    // 200, below the 256 MiB pre-fit contention floor, so squeezed.
+    let s = squeeze(&ledger);
     assert_eq!(ledger.headroom_mb(GPU), 200);
     assert!(
         ledger.take_pending_trims().is_empty(),
         "nothing is flagged until someone actually comes up short"
     );
 
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&s.asking);
     let trims = ledger.take_pending_trims();
     assert_eq!(trims.len(), 1, "the idle resident is flagged, once");
     assert_eq!(trims[0].inference_id, "g/idle");
-    assert_eq!(trims[0].worker, _idle.worker_id());
+    assert_eq!(trims[0].worker, s.resident.worker_id());
     assert!(
         ledger.take_pending_trims().is_empty(),
         "the queue is drained, not copied"
@@ -39,7 +119,7 @@ fn a_squeezed_window_flags_an_idle_resident_holding_pool_slack() {
     drop(token);
 
     // An undelivered flag leaves the resident a candidate.
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&s.asking);
     assert_eq!(
         ledger.take_pending_trims().len(),
         1,
@@ -49,9 +129,9 @@ fn a_squeezed_window_flags_an_idle_resident_holding_pool_slack() {
     drop(token);
 
     // Debounce: once it has answered, a squeezed window re-flags nothing.
-    push_memory(&idle, 1200, 0);
-    _idle.note_trimmed(released(1000));
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    push_memory(&s.idle, 1200, 0);
+    s.resident.note_trimmed(released(1000));
+    let token = window(&s.asking);
     assert!(
         ledger.take_pending_trims().is_empty(),
         "the same resident is not re-flagged within TRIM_DEBOUNCE"
@@ -62,64 +142,46 @@ fn a_squeezed_window_flags_an_idle_resident_holding_pool_slack() {
 /// The three ways an idle resident is *not* worth trimming.
 #[test]
 fn trims_are_not_flagged_without_a_squeeze_slack_and_idleness() {
-    // 1.
-    let roomy = ledger(10_000, no_margin());
-    let idle = loaded(Some(1000), Some(0));
-    let _idle = roomy
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let hungry = loaded(Some(1000), Some(0));
-    let asking = roomy
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&idle, 7000, 1000);
-    push_memory(&hungry, 7000, 0);
-    roomy.ingest_all_for_test();
-    assert_eq!(roomy.headroom_mb(GPU), 7000);
-    let token = asking.request_grant(u64::MAX, None, 1, 0).unwrap();
-    assert!(
-        roomy.take_pending_trims().is_empty(),
-        "a comfortable GPU never trims, however much pool a neighbour holds"
-    );
-    drop(token);
+    for (base, pool, candidate, why) in [
+        (
+            1000,
+            1000,
+            true,
+            "a comfortable GPU never trims, however much pool a neighbour holds",
+        ),
+        (
+            4800,
+            TRIM_SLACK_MB - 1,
+            false,
+            "below TRIM_SLACK_MB the trade is not worth making",
+        ),
+    ] {
+        let ledger = ledger(10_000, no_margin());
+        let idle = loaded(Some(base), Some(0));
+        let resident = register_item_worker(&ledger, "g/idle", 4, &idle).unwrap();
+        let hungry = loaded(Some(base), Some(0));
+        let asking = register_item_worker(&ledger, "g/hungry", 4, &hungry).unwrap();
+        let free = 10_000 - 2 * base - pool;
+        push_memory(&idle, free, pool);
+        push_memory(&hungry, free, 0);
+        ledger.ingest_all_for_test();
+        assert_eq!(ledger.headroom_mb(GPU), free);
+        assert_eq!(
+            VramLedger::largest_free_pool_locked(&ledger.lock(), GPU, asking.worker_id()),
+            candidate.then_some(resident.worker_id()),
+        );
+        let token = window(&asking);
+        assert!(ledger.take_pending_trims().is_empty(), "{why}");
+        drop(token);
+    }
 
-    // 2.
-    let tight = ledger(10_000, no_margin());
-    let idle = loaded(Some(4900), Some(0));
-    let _idle = tight
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let hungry = loaded(Some(4900), Some(0));
-    let asking = tight
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&idle, 100, TRIM_SLACK_MB - 1);
-    push_memory(&hungry, 100, 0);
-    tight.ingest_all_for_test();
-    let token = asking.request_grant(u64::MAX, None, 1, 0).unwrap();
+    // The squeezed card, with the resident's own window in flight.
+    let ledger = ledger(10_000, no_margin());
+    let s = squeeze(&ledger);
+    let held = window(&s.resident);
+    let token = window(&s.asking);
     assert!(
-        tight.take_pending_trims().is_empty(),
-        "below TRIM_SLACK_MB the trade is not worth making"
-    );
-    drop(token);
-
-    // 3.
-    let busy_gpu = ledger(10_000, no_margin());
-    let busy = loaded(Some(4000), Some(0));
-    let busy_admission = busy_gpu
-        .register_worker("g/busy", item_cost(4), &busy, None)
-        .unwrap();
-    let hungry = loaded(Some(4800), Some(0));
-    let asking = busy_gpu
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&busy, 200, 1000);
-    push_memory(&hungry, 200, 0);
-    busy_gpu.ingest_all_for_test();
-    let held = busy_admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    let token = asking.request_grant(u64::MAX, None, 1, 0).unwrap();
-    assert!(
-        busy_gpu.take_pending_trims().is_empty(),
+        ledger.take_pending_trims().is_empty(),
         "a replica with a window in flight is never flagged"
     );
     drop(token);
@@ -133,13 +195,9 @@ fn trims_are_not_flagged_without_a_squeeze_slack_and_idleness() {
 fn a_starved_neighbour_reaches_a_busy_residents_pool_through_a_trim() {
     let ledger = ledger(10_000, no_margin());
     let pinned = loaded(Some(1000), Some(0));
-    let pinned_admission = ledger
-        .register_worker("g/pinned", item_cost(4), &pinned, None)
-        .unwrap();
+    let pinned_admission = register_item_worker(&ledger, "g/pinned", 4, &pinned).unwrap();
     let neighbour = loaded(Some(200), Some(0));
-    let neighbour_admission = ledger
-        .register_worker("g/neighbour", item_cost(4), &neighbour, None)
-        .unwrap();
+    let neighbour_admission = register_item_worker(&ledger, "g/neighbour", 4, &neighbour).unwrap();
     neighbour_admission.note_demand(1);
     push_memory(&pinned, 0, 8500);
     push_memory(&neighbour, 0, 0);
@@ -147,9 +205,7 @@ fn a_starved_neighbour_reaches_a_busy_residents_pool_through_a_trim() {
 
     // With the pool credit the resident is not squeezed, so it will not
     // self-trim, and settling leaves it not idle.
-    let held = pinned_admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
+    let held = window(&pinned_admission);
     assert!(!held.grant().squeezed, "no longer its own squeeze");
     drop(held);
     assert!(
@@ -157,9 +213,7 @@ fn a_starved_neighbour_reaches_a_busy_residents_pool_through_a_trim() {
         "the resident's own window asks nothing of anyone"
     );
 
-    let starved = neighbour_admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
+    let starved = window(&neighbour_admission);
     assert_eq!(starved.grant().mb, 0);
     assert!(
         starved.grant().squeezed,
@@ -178,9 +232,7 @@ fn a_starved_neighbour_reaches_a_busy_residents_pool_through_a_trim() {
 
     // Once the resident has answered, the debounce bounds it.
     pinned_admission.note_trimmed(released(0));
-    let starved = neighbour_admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
+    let starved = window(&neighbour_admission);
     assert!(ledger.take_pending_trims().is_empty());
     drop(starved);
 }
@@ -192,18 +244,14 @@ fn a_starved_neighbour_reaches_a_busy_residents_pool_through_a_trim() {
 fn a_memory_blind_window_flags_the_resident_whose_pool_filled_the_gpu() {
     let ledger = ledger(69_500, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/pinned", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/pinned", 4, &handle).unwrap();
     // 1000 base + 8500 pool against a 60 000 MiB external tenant plus a 9000
     // margin bonus: limit = 500, under the base alone.
     push_memory(&handle, 0, 8500);
     ledger.ingest_all_for_test();
     assert_eq!(ledger.health()[0].headroom_mb, 0);
 
-    let token = admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
+    let token = window(&admission);
     assert_eq!(token.grant().mb, 0, "memory-blind: priced at nothing");
     assert!(token.grant().squeezed);
     let trims = ledger.take_pending_trims();
@@ -215,9 +263,7 @@ fn a_memory_blind_window_flags_the_resident_whose_pool_filled_the_gpu() {
     // Bounded, once it has answered, by the same debounce.
     push_memory(&handle, 8500, 0);
     admission.note_trimmed(released(8500));
-    let token = admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
+    let token = window(&admission);
     assert!(
         ledger.take_pending_trims().is_empty(),
         "not re-flagged on every window within TRIM_DEBOUNCE"
@@ -231,17 +277,13 @@ fn a_memory_blind_window_flags_the_resident_whose_pool_filled_the_gpu() {
 fn a_memory_blind_window_does_not_flag_a_resident_holding_no_pool() {
     let ledger = ledger(10_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/starved", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/starved", 4, &handle).unwrap();
     // 1000 base + 100 pool; the other 8900 MiB is an external process.
     push_memory(&handle, 0, 100);
     ledger.ingest_all_for_test();
     assert_eq!(ledger.health()[0].headroom_mb, 0);
 
-    let token = admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
+    let token = window(&admission);
     assert_eq!(token.grant().mb, 0);
     assert!(
         ledger.take_pending_trims().is_empty(),
@@ -255,9 +297,7 @@ fn a_memory_blind_window_does_not_flag_a_resident_holding_no_pool() {
 fn a_trim_reply_releases_the_slack_from_the_footprint() {
     let ledger = ledger(10_000, no_margin());
     let handle = loaded(Some(4000), Some(0));
-    let admission = ledger
-        .register_worker("g/idle", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/idle", 4, &handle).unwrap();
     push_memory(&handle, 5000, 1000);
     ledger.ingest_all_for_test();
     assert_eq!(
@@ -287,18 +327,12 @@ fn a_lopsided_pre_fit_split_on_a_wide_open_gpu_is_not_a_squeeze() {
     let ledger = ledger(200_000, no_margin());
     // The trim candidate: idle, and holding 1000 MiB of pool slack.
     let idle = loaded(Some(1000), Some(0));
-    let _idle = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
+    let _idle = register_item_worker(&ledger, "g/idle", 4, &idle).unwrap();
     // Two hungry pre-fit models, appetites 1 vs 4000.
     let small = loaded(Some(1), Some(0));
-    let asking = ledger
-        .register_worker("g/small", item_cost(64), &small, None)
-        .unwrap();
+    let asking = register_item_worker(&ledger, "g/small", 64, &small).unwrap();
     let big = loaded(Some(4000), Some(0));
-    let other = ledger
-        .register_worker("g/big", item_cost(4), &big, None)
-        .unwrap();
+    let other = register_item_worker(&ledger, "g/big", 4, &big).unwrap();
     other.note_demand(3);
     // footprints = (1000 + 1000) + 1 + 4000 = 6001; external = 0.
     push_memory(&idle, 193_999, 1000);
@@ -333,13 +367,9 @@ fn post_fit_a_squeeze_is_affordability_not_the_ramp() {
     // A GPU with room to spare: the budget is bounded by what was measured.
     let roomy = ledger(200_000, no_margin());
     let idle = loaded(Some(1000), Some(0));
-    let _idle = roomy
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
+    let _idle = register_item_worker(&roomy, "g/idle", 4, &idle).unwrap();
     let handle = loaded(Some(1000), Some(0));
-    let admission = roomy
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&roomy, "g/a", 4, &handle).unwrap();
     push_memory(&idle, 190_000, 1000);
     push_memory(&handle, 190_000, 0);
     roomy.ingest_all_for_test();
@@ -355,9 +385,7 @@ fn post_fit_a_squeeze_is_affordability_not_the_ramp() {
         .slope_mb_per_unit;
     assert!(slope > 0.0);
     roomy.take_pending_trims();
-    let token = admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
+    let token = window(&admission);
     assert!(
         (token.grant().unit_budget as f64) * slope < roomy.headroom_mb(GPU) as f64,
         "the premise: memory was nowhere near the binding constraint"
@@ -372,13 +400,9 @@ fn post_fit_a_squeeze_is_affordability_not_the_ramp() {
     // The same fitted model on a GPU with almost nothing left.
     let tight = ledger(10_000, no_margin());
     let idle = loaded(Some(4000), Some(0));
-    let _idle = tight
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
+    let _idle = register_item_worker(&tight, "g/idle", 4, &idle).unwrap();
     let handle = loaded(Some(4980), Some(0));
-    let admission = tight
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&tight, "g/a", 4, &handle).unwrap();
     // footprints = (4000 + 1000) + 4980 = 9980; external = 0; headroom = 20.
     push_memory(&idle, 20, 1000);
     push_memory(&handle, 20, 0);
@@ -386,17 +410,7 @@ fn post_fit_a_squeeze_is_affordability_not_the_ramp() {
     assert_eq!(tight.headroom_mb(GPU), 20);
     // 10 MiB/unit against a 20 MiB slice buys 2 units where the seed batch
     // wants 4.
-    tight.install_fit_for_test(
-        "g/a",
-        GPU,
-        FitSnapshot {
-            slope_mb_per_unit: 10.0,
-            intercept_mb: 0.0,
-            residual_mb: 0.0,
-            samples: 8,
-            version: 1,
-        },
-    );
+    tight.install_fit_for_test("g/a", GPU, fit_with_slope(10.0));
     tight.take_pending_trims();
     let token = admission
         .request_grant(1_000_000, None, 1, 0)
@@ -412,30 +426,10 @@ fn post_fit_a_squeeze_is_affordability_not_the_ramp() {
 #[test]
 fn a_degenerate_fit_falls_back_to_the_pre_fit_squeeze_rule() {
     let ledger = ledger(10_000, no_margin());
-    let idle = loaded(Some(4000), Some(0));
-    let _idle = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let hungry = loaded(Some(4800), Some(0));
-    let asking = ledger
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&idle, 200, 1000);
-    push_memory(&hungry, 200, 0);
-    ledger.ingest_all_for_test();
-    ledger.install_fit_for_test(
-        "g/hungry",
-        GPU,
-        FitSnapshot {
-            slope_mb_per_unit: 0.0,
-            intercept_mb: 0.0,
-            residual_mb: 0.0,
-            samples: 8,
-            version: 1,
-        },
-    );
+    let s = squeeze(&ledger);
+    ledger.install_fit_for_test("g/hungry", GPU, fit_with_slope(0.0));
 
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&s.asking);
     assert_eq!(
         ledger.take_pending_trims().len(),
         1,
@@ -449,12 +443,7 @@ fn a_degenerate_fit_falls_back_to_the_pre_fit_squeeze_rule() {
 #[test]
 fn a_stopped_replica_releases_its_pool_after_the_idle_timeout() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let resident = ledger
-        .register_worker("g/stopped", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 6000, 1000);
-    ledger.ingest_all_for_test();
+    let (_handle, resident) = resident(&ledger, "g/stopped", 1000);
     clean_window(&resident);
 
     ledger.flag_idle_pool_releases();
@@ -463,10 +452,7 @@ fn a_stopped_replica_releases_its_pool_after_the_idle_timeout() {
         "a window settled a moment ago is between windows, not stopped"
     );
 
-    ledger.age_trim_clocks_for_test(
-        resident.worker_id(),
-        IDLE_POOL_RELEASE + Duration::from_secs(1),
-    );
+    age_past(&ledger, &resident, IDLE_POOL_RELEASE);
     ledger.flag_idle_pool_releases();
     let trims = ledger.take_pending_trims();
     assert_eq!(trims.len(), 1, "it has stopped and is holding 1000 MiB");
@@ -478,17 +464,12 @@ fn a_stopped_replica_releases_its_pool_after_the_idle_timeout() {
 #[test]
 fn a_working_replica_is_never_flagged_for_an_idle_release() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let busy = ledger
-        .register_worker("g/busy", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 6000, 1000);
-    ledger.ingest_all_for_test();
+    let (_handle, busy) = resident(&ledger, "g/busy", 1000);
     clean_window(&busy);
-    ledger.age_trim_clocks_for_test(busy.worker_id(), IDLE_POOL_RELEASE + Duration::from_secs(1));
+    age_past(&ledger, &busy, IDLE_POOL_RELEASE);
 
     // A window in flight: the clocks are old, the replica is not idle.
-    let token = busy.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&busy);
     ledger.flag_idle_pool_releases();
     assert!(
         ledger.take_pending_trims().is_empty(),
@@ -497,7 +478,7 @@ fn a_working_replica_is_never_flagged_for_an_idle_release() {
     token.finish(WindowOutcome::Responded { oom: None });
 
     // And a queue behind it, with no grant outstanding at this instant.
-    ledger.age_trim_clocks_for_test(busy.worker_id(), IDLE_POOL_RELEASE + Duration::from_secs(1));
+    age_past(&ledger, &busy, IDLE_POOL_RELEASE);
     busy.note_demand(3);
     ledger.flag_idle_pool_releases();
     assert!(
@@ -511,31 +492,18 @@ fn a_working_replica_is_never_flagged_for_an_idle_release() {
 #[test]
 fn the_idle_release_respects_the_slack_floor_and_the_debounce() {
     let ledger = ledger(10_000, no_margin());
-    let small = loaded(Some(1000), Some(0));
-    let thin = ledger
-        .register_worker("g/thin", item_cost(4), &small, None)
-        .unwrap();
-    push_memory(&small, 6000, TRIM_SLACK_MB - 1);
-    ledger.ingest_all_for_test();
+    let (_small, thin) = resident(&ledger, "g/thin", TRIM_SLACK_MB - 1);
     clean_window(&thin);
-    ledger.age_trim_clocks_for_test(thin.worker_id(), IDLE_POOL_RELEASE + Duration::from_secs(1));
+    age_past(&ledger, &thin, IDLE_POOL_RELEASE);
     ledger.flag_idle_pool_releases();
     assert!(
         ledger.take_pending_trims().is_empty(),
         "below TRIM_SLACK_MB the re-grow costs more than the pool is worth"
     );
 
-    let fat = loaded(Some(1000), Some(0));
-    let resident = ledger
-        .register_worker("g/fat", item_cost(4), &fat, None)
-        .unwrap();
-    push_memory(&fat, 6000, 1000);
-    ledger.ingest_all_for_test();
+    let (fat, resident) = resident(&ledger, "g/fat", 1000);
     clean_window(&resident);
-    ledger.age_trim_clocks_for_test(
-        resident.worker_id(),
-        IDLE_POOL_RELEASE + Duration::from_secs(1),
-    );
+    age_past(&ledger, &resident, IDLE_POOL_RELEASE);
     ledger.flag_idle_pool_releases();
     assert_eq!(ledger.take_pending_trims().len(), 1, "flagged once");
     // It answered, handing back 400 of the 1000 MiB.
@@ -555,44 +523,37 @@ fn the_idle_release_respects_the_slack_floor_and_the_debounce() {
     );
 }
 
+/// An idle neighbour holding 1000 MiB of pool, past [`IDLE_BEFORE_TRIM`],
+/// beside a working replica, with `free_mb` free on the card.
+fn retry_neighbours(free_mb: u64) -> (Arc<VramLedger>, TelemetryHandle, Admission, Admission) {
+    let ledger = ledger(10_000, no_margin());
+    let idle = loaded(Some(1000), Some(0));
+    let neighbour = register_item_worker(&ledger, "g/idle", 4, &idle).unwrap();
+    let working = loaded(Some(1000), Some(0));
+    let worker = register_item_worker(&ledger, "g/working", 4, &working).unwrap();
+    push_memory(&idle, free_mb, 1000);
+    push_memory(&working, free_mb, 0);
+    ledger.ingest_all_for_test();
+    clean_window(&neighbour);
+    age_past(&ledger, &neighbour, IDLE_BEFORE_TRIM);
+    ledger.take_pending_trims();
+    (ledger, working, worker, neighbour)
+}
+
 /// A window whose worker paid allocator retries on a card with nothing free
 /// asks its idle neighbours for their pools at once, without waiting out
 /// [`IDLE_POOL_RELEASE`].
 #[test]
 fn a_window_that_paid_allocator_retries_flags_its_idle_neighbours() {
-    let ledger = ledger(10_000, no_margin());
-    let idle = loaded(Some(1000), Some(0));
-    let neighbour = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let working = loaded(Some(1000), Some(0));
-    let worker = ledger
-        .register_worker("g/working", item_cost(4), &working, None)
-        .unwrap();
-    // Less free than the smallest pool worth reclaiming; the neighbour
-    // holds 1000 MiB.
-    push_memory(&idle, TRIM_SLACK_MB - 1, 1000);
-    push_memory(&working, TRIM_SLACK_MB - 1, 0);
-    ledger.ingest_all_for_test();
-    clean_window(&neighbour);
-    ledger.age_trim_clocks_for_test(
-        neighbour.worker_id(),
-        IDLE_BEFORE_TRIM + Duration::from_secs(1),
-    );
-    ledger.take_pending_trims();
+    // Less free than the smallest pool worth reclaiming.
+    let (ledger, working, worker, neighbour) = retry_neighbours(TRIM_SLACK_MB - 1);
 
     // A card this full squeezes the grant, which flags the neighbour too;
     // draining and re-arming isolates the settle path.
     let quiet = TRIM_DEBOUNCE + IDLE_BEFORE_TRIM + Duration::from_secs(1);
     let settle_with = |retries: u64| {
-        working
-            .lock()
-            .unwrap()
-            .record_measurements(vec![BatchMeasurement {
-                alloc_retries: Some(retries),
-                ..measurement(4, 0, 10)
-            }]);
-        let token = worker.request_grant(u64::MAX, None, 1, 0).expect("granted");
+        record_retries(&working, retries);
+        let token = window(&worker);
         ledger.take_pending_trims();
         ledger.age_trim_clocks_for_test(neighbour.worker_id(), quiet);
         token.finish(WindowOutcome::Responded { oom: None });
@@ -612,36 +573,9 @@ fn a_window_that_paid_allocator_retries_flags_its_idle_neighbours() {
 /// a neighbour holding the memory.
 #[test]
 fn allocator_retries_on_a_roomy_card_flag_nobody() {
-    let ledger = ledger(10_000, no_margin());
-    let idle = loaded(Some(1000), Some(0));
-    let neighbour = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let working = loaded(Some(1000), Some(0));
-    let worker = ledger
-        .register_worker("g/working", item_cost(4), &working, None)
-        .unwrap();
-    push_memory(&idle, 6000, 1000);
-    push_memory(&working, 6000, 0);
-    ledger.ingest_all_for_test();
-    clean_window(&neighbour);
-    ledger.age_trim_clocks_for_test(
-        neighbour.worker_id(),
-        IDLE_BEFORE_TRIM + Duration::from_secs(1),
-    );
-    ledger.take_pending_trims();
-
-    working
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            alloc_retries: Some(9),
-            ..measurement(4, 0, 10)
-        }]);
-    worker
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted")
-        .finish(WindowOutcome::Responded { oom: None });
+    let (ledger, working, worker, _neighbour) = retry_neighbours(6000);
+    record_retries(&working, 9);
+    clean_window(&worker);
     assert!(
         ledger.take_pending_trims().is_empty(),
         "6000 MiB free: nothing on this card is starved"
@@ -654,25 +588,15 @@ fn allocator_retries_on_a_roomy_card_flag_nobody() {
 fn a_starved_requester_is_never_its_own_candidate() {
     let ledger = ledger(10_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let working = ledger
-        .register_worker("g/working", item_cost(4), &handle, None)
-        .unwrap();
+    let working = register_item_worker(&ledger, "g/working", 4, &handle).unwrap();
     push_memory(&handle, TRIM_SLACK_MB - 1, 1000);
     ledger.ingest_all_for_test();
     ledger.take_pending_trims();
 
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            alloc_retries: Some(3),
-            ..measurement(4, 0, 10)
-        }]);
-    let token = working
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
+    record_retries(&handle, 3);
+    let token = window(&working);
     ledger.take_pending_trims();
-    ledger.age_trim_clocks_for_test(working.worker_id(), TRIM_DEBOUNCE + Duration::from_secs(1));
+    age_past(&ledger, &working, TRIM_DEBOUNCE);
     token.finish(WindowOutcome::Responded { oom: None });
     assert!(
         ledger.take_pending_trims().is_empty(),
@@ -700,21 +624,15 @@ fn idle_flags_leave_the_shared_cap_for_another_cards_squeeze() {
         .iter()
         .enumerate()
         .map(|(index, handle)| {
-            ledger
-                .register_worker(&format!("a/idle{index}"), item_cost(4), handle, None)
-                .unwrap()
+            register_item_worker(&ledger, &format!("a/idle{index}"), 4, handle).unwrap()
         })
         .collect();
     // Card B: full, a resident that just stopped and a neighbour about to
     // come up short.
     let on_b = loaded_on(B, Some(4000), Some(0));
-    let resident_b = ledger
-        .register_worker("b/idle", item_cost(4), &on_b, None)
-        .unwrap();
+    let resident_b = register_item_worker(&ledger, "b/idle", 4, &on_b).unwrap();
     let hungry = loaded_on(B, Some(4800), Some(0));
-    let asking = ledger
-        .register_worker("b/hungry", item_cost(4), &hungry, None)
-        .unwrap();
+    let asking = register_item_worker(&ledger, "b/hungry", 4, &hungry).unwrap();
     for handle in &handles {
         push_memory(handle, 9000, 300);
     }
@@ -723,21 +641,15 @@ fn idle_flags_leave_the_shared_cap_for_another_cards_squeeze() {
     ledger.ingest_all_for_test();
     for resident in &residents {
         clean_window(resident);
-        ledger.age_trim_clocks_for_test(
-            resident.worker_id(),
-            IDLE_POOL_RELEASE + Duration::from_secs(1),
-        );
+        age_past(&ledger, resident, IDLE_POOL_RELEASE);
     }
     clean_window(&resident_b);
-    ledger.age_trim_clocks_for_test(
-        resident_b.worker_id(),
-        IDLE_BEFORE_TRIM + Duration::from_secs(1),
-    );
+    age_past(&ledger, &resident_b, IDLE_BEFORE_TRIM);
     ledger.take_pending_trims();
 
     // The sweep flags card A's residents, then card B's squeeze arrives.
     ledger.flag_idle_pool_releases();
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&asking);
     let trims = ledger.take_pending_trims();
     assert!(
         trims.len() <= MAX_IDLE_TRIMS_PER_SWEEP + 1,
@@ -751,10 +663,7 @@ fn idle_flags_leave_the_shared_cap_for_another_cards_squeeze() {
     drop(token);
 
     // With both cards holding stopped residents, the budget is split.
-    ledger.age_trim_clocks_for_test(
-        resident_b.worker_id(),
-        IDLE_POOL_RELEASE + Duration::from_secs(1),
-    );
+    age_past(&ledger, &resident_b, IDLE_POOL_RELEASE);
     ledger.flag_idle_pool_releases();
     let trims = ledger.take_pending_trims();
     assert_eq!(
@@ -773,41 +682,28 @@ fn idle_flags_leave_the_shared_cap_for_another_cards_squeeze() {
 #[test]
 fn an_undelivered_idle_flag_does_not_burn_the_debounce_a_squeeze_needs() {
     let ledger = ledger(10_000, no_margin());
-    let idle = loaded(Some(4000), Some(0));
-    let resident = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let hungry = loaded(Some(4800), Some(0));
-    let asking = ledger
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&idle, 200, 1000);
-    push_memory(&hungry, 200, 0);
-    ledger.ingest_all_for_test();
-    clean_window(&resident);
+    let s = squeeze(&ledger);
+    clean_window(&s.resident);
     ledger.take_pending_trims();
 
-    ledger.age_trim_clocks_for_test(
-        resident.worker_id(),
-        IDLE_POOL_RELEASE + Duration::from_secs(1),
-    );
+    age_past(&ledger, &s.resident, IDLE_POOL_RELEASE);
     ledger.flag_idle_pool_releases();
     assert_eq!(ledger.take_pending_trims().len(), 1, "flagged as idle");
     // Dropped on the floor, as `try_trim` does with a busy replica.
 
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&s.asking);
     let trims = ledger.take_pending_trims();
     assert_eq!(
         trims.len(),
         1,
         "the squeeze reaches the neighbour still holding its whole pool"
     );
-    assert_eq!(trims[0].worker, resident.worker_id());
+    assert_eq!(trims[0].worker, s.resident.worker_id());
     drop(token);
 
     // A decline is an answer, and does start the debounce.
-    resident.note_trim_declined();
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    s.resident.note_trim_declined();
+    let token = window(&s.asking);
     assert!(
         ledger.take_pending_trims().is_empty(),
         "it was asked and it said no; asking again now repeats the answer"
@@ -819,17 +715,9 @@ fn an_undelivered_idle_flag_does_not_burn_the_debounce_a_squeeze_needs() {
 #[test]
 fn a_flag_already_queued_is_not_queued_again() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let resident = ledger
-        .register_worker("g/idle", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 6000, 1000);
-    ledger.ingest_all_for_test();
+    let (_handle, resident) = resident(&ledger, "g/idle", 1000);
     clean_window(&resident);
-    ledger.age_trim_clocks_for_test(
-        resident.worker_id(),
-        IDLE_POOL_RELEASE + Duration::from_secs(1),
-    );
+    age_past(&ledger, &resident, IDLE_POOL_RELEASE);
 
     ledger.flag_idle_pool_releases();
     ledger.flag_idle_pool_releases();
@@ -847,20 +735,12 @@ fn a_flag_already_queued_is_not_queued_again() {
 #[test]
 fn a_stopped_replica_whose_pool_returns_nothing_is_asked_once() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let resident = ledger
-        .register_worker("g/pinned", item_cost(4), &handle, None)
-        .unwrap();
     // `reserved == allocated`: `empty_cache` hands back nothing, while
     // `pool_growth_mb` reads 1000.
-    push_memory(&handle, 6000, 1000);
-    ledger.ingest_all_for_test();
+    let (handle, resident) = resident(&ledger, "g/pinned", 1000);
     clean_window(&resident);
 
-    ledger.age_trim_clocks_for_test(
-        resident.worker_id(),
-        IDLE_POOL_RELEASE + Duration::from_secs(1),
-    );
+    age_past(&ledger, &resident, IDLE_POOL_RELEASE);
     ledger.flag_idle_pool_releases();
     assert_eq!(ledger.take_pending_trims().len(), 1, "asked once");
     // The worker replies ok with an unchanged pool.
@@ -868,10 +748,7 @@ fn a_stopped_replica_whose_pool_returns_nothing_is_asked_once() {
     resident.note_trimmed(released(0));
 
     for round in 0..3 {
-        ledger.age_trim_clocks_for_test(
-            resident.worker_id(),
-            IDLE_POOL_RELEASE + Duration::from_secs(1),
-        );
+        age_past(&ledger, &resident, IDLE_POOL_RELEASE);
         ledger.flag_idle_pool_releases();
         assert!(
             ledger.take_pending_trims().is_empty(),
@@ -887,10 +764,7 @@ fn a_stopped_replica_whose_pool_returns_nothing_is_asked_once() {
 
     // A settled window makes the ask worth making again.
     clean_window(&resident);
-    ledger.age_trim_clocks_for_test(
-        resident.worker_id(),
-        IDLE_POOL_RELEASE + Duration::from_secs(1),
-    );
+    age_past(&ledger, &resident, IDLE_POOL_RELEASE);
     ledger.flag_idle_pool_releases();
     assert_eq!(ledger.take_pending_trims().len(), 1, "asked after a window");
 }
@@ -900,27 +774,17 @@ fn a_stopped_replica_whose_pool_returns_nothing_is_asked_once() {
 #[test]
 fn a_latched_resident_is_still_a_candidate_for_a_squeeze() {
     let ledger = ledger(10_000, no_margin());
-    let idle = loaded(Some(4000), Some(0));
-    let resident = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let hungry = loaded(Some(4800), Some(0));
-    let asking = ledger
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&idle, 200, 1000);
-    push_memory(&hungry, 200, 0);
-    ledger.ingest_all_for_test();
-    clean_window(&resident);
-    push_memory(&idle, 200, 1000);
-    resident.note_trimmed(released(0));
+    let s = squeeze(&ledger);
+    clean_window(&s.resident);
+    push_memory(&s.idle, 200, 1000);
+    s.resident.note_trimmed(released(0));
     ledger.take_pending_trims();
-    ledger.age_trim_clocks_for_test(resident.worker_id(), TRIM_DEBOUNCE + Duration::from_secs(1));
+    age_past(&ledger, &s.resident, TRIM_DEBOUNCE);
 
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&s.asking);
     let trims = ledger.take_pending_trims();
     assert_eq!(trims.len(), 1, "the squeeze reaches it anyway");
-    assert_eq!(trims[0].worker, resident.worker_id());
+    assert_eq!(trims[0].worker, s.resident.worker_id());
     drop(token);
 }
 
@@ -930,12 +794,7 @@ fn a_latched_resident_is_still_a_candidate_for_a_squeeze() {
 #[test]
 fn a_release_that_handed_nothing_back_is_not_counted_as_one() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let resident = ledger
-        .register_worker("g/pinned", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 6000, 1000);
-    ledger.ingest_all_for_test();
+    let (handle, resident) = resident(&ledger, "g/pinned", 1000);
 
     resident.note_trimmed(released(0));
     assert_eq!(
@@ -963,24 +822,22 @@ fn a_release_that_handed_nothing_back_is_not_counted_as_one() {
 #[test]
 fn a_reactive_shrinks_regrow_is_not_reported_as_a_trims() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let resident = ledger
-        .register_worker("g/self", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 6000, 1000);
-    ledger.ingest_all_for_test();
+    let (handle, resident) = resident(&ledger, "g/self", 1000);
+    let regrow_window = |regrow_mb: u64, after: &str, duration_ms: f64| {
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                regrow_mb: Some(regrow_mb),
+                regrow_after: Some(after.to_owned()),
+                duration_ms: Some(duration_ms),
+                ..measurement(4, 0, 900)
+            }]);
+        clean_window(&resident);
+    };
 
     // Released inside `maybe_shrink`: the host was never asked.
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            regrow_mb: Some(410),
-            regrow_after: Some("shrink".to_owned()),
-            duration_ms: Some(542.9),
-            ..measurement(4, 0, 900)
-        }]);
-    clean_window(&resident);
+    regrow_window(410, "shrink", 542.9);
     let worker = &ledger.health()[0].workers[0];
     assert_eq!(worker.last_regrow_mb, None, "nobody asked for that pool");
     assert_eq!(
@@ -989,16 +846,7 @@ fn a_reactive_shrinks_regrow_is_not_reported_as_a_trims() {
     );
 
     // The batch after a trim, which is what the fields are for.
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            regrow_mb: Some(866),
-            regrow_after: Some("trim".to_owned()),
-            duration_ms: Some(979.6),
-            ..measurement(4, 0, 900)
-        }]);
-    clean_window(&resident);
+    regrow_window(866, "trim", 979.6);
     let worker = &ledger.health()[0].workers[0];
     assert_eq!(worker.last_regrow_mb, Some(866));
     assert_eq!(
@@ -1012,23 +860,13 @@ fn a_reactive_shrinks_regrow_is_not_reported_as_a_trims() {
 #[test]
 fn a_replica_between_windows_is_not_yet_idle_enough_to_trim() {
     let ledger = ledger(10_000, no_margin());
-    let idle = loaded(Some(4000), Some(0));
-    let resident = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let hungry = loaded(Some(4800), Some(0));
-    let asking = ledger
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&idle, 200, 1000);
-    push_memory(&hungry, 200, 0);
-    ledger.ingest_all_for_test();
+    let s = squeeze(&ledger);
 
     // The resident just finished a window: grantless, but not idle.
-    clean_window(&resident);
+    clean_window(&s.resident);
     ledger.take_pending_trims();
 
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&s.asking);
     assert!(
         ledger.take_pending_trims().is_empty(),
         "a replica that settled a window a moment ago is between windows, \
@@ -1037,11 +875,8 @@ fn a_replica_between_windows_is_not_yet_idle_enough_to_trim() {
     drop(token);
 
     // Once the quiet period has passed, the same squeeze does flag it.
-    ledger.age_trim_clocks_for_test(
-        resident.worker_id(),
-        IDLE_BEFORE_TRIM + Duration::from_secs(1),
-    );
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    age_past(&ledger, &s.resident, IDLE_BEFORE_TRIM);
+    let token = window(&s.asking);
     let trims = ledger.take_pending_trims();
     assert_eq!(trims.len(), 1, "it has now genuinely stopped");
     assert_eq!(trims[0].inference_id, "g/idle");
@@ -1053,31 +888,21 @@ fn a_replica_between_windows_is_not_yet_idle_enough_to_trim() {
 #[test]
 fn the_trim_debounce_expires_and_the_resident_is_asked_again() {
     let ledger = ledger(10_000, no_margin());
-    let idle = loaded(Some(4000), Some(0));
-    let resident = ledger
-        .register_worker("g/idle", item_cost(4), &idle, None)
-        .unwrap();
-    let hungry = loaded(Some(4800), Some(0));
-    let asking = ledger
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
-    push_memory(&idle, 200, 1000);
-    push_memory(&hungry, 200, 0);
-    ledger.ingest_all_for_test();
+    let s = squeeze(&ledger);
 
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&s.asking);
     assert_eq!(ledger.take_pending_trims().len(), 1, "flagged once");
     drop(token);
-    resident.note_trimmed(released(0));
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    s.resident.note_trimmed(released(0));
+    let token = window(&s.asking);
     assert!(
         ledger.take_pending_trims().is_empty(),
         "and not again inside the debounce"
     );
     drop(token);
 
-    ledger.age_trim_clocks_for_test(resident.worker_id(), TRIM_DEBOUNCE + Duration::from_secs(1));
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    age_past(&ledger, &s.resident, TRIM_DEBOUNCE);
+    let token = window(&s.asking);
     assert_eq!(
         ledger.take_pending_trims().len(),
         1,
@@ -1098,15 +923,11 @@ fn the_pending_trim_queue_is_capped_and_the_rest_are_flagged_next_time() {
         .iter()
         .enumerate()
         .map(|(index, handle)| {
-            ledger
-                .register_worker(&format!("g/idle{index}"), item_cost(4), handle, None)
-                .unwrap()
+            register_item_worker(&ledger, &format!("g/idle{index}"), 4, handle).unwrap()
         })
         .collect();
     let hungry = loaded(Some(1), Some(0));
-    let asking = ledger
-        .register_worker("g/hungry", item_cost(4), &hungry, None)
-        .unwrap();
+    let asking = register_item_worker(&ledger, "g/hungry", 4, &hungry).unwrap();
     for handle in &handles {
         push_memory(handle, 159, 300);
     }
@@ -1114,7 +935,7 @@ fn the_pending_trim_queue_is_capped_and_the_rest_are_flagged_next_time() {
     ledger.ingest_all_for_test();
     assert_eq!(ledger.headroom_mb(GPU), 159, "the GPU is full");
 
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&asking);
     let flagged = ledger.take_pending_trims();
     assert_eq!(
         flagged.len(),
@@ -1127,7 +948,7 @@ fn the_pending_trim_queue_is_capped_and_the_rest_are_flagged_next_time() {
         let index: usize = trim.inference_id["g/idle".len()..].parse().unwrap();
         _residents[index].note_trimmed(released(0));
     }
-    let token = asking.request_grant(u64::MAX, None, 1, 0).expect("granted");
+    let token = window(&asking);
     assert_eq!(
         ledger.take_pending_trims().len(),
         RESIDENTS - MAX_PENDING_TRIMS,
@@ -1142,9 +963,7 @@ fn the_pending_trim_queue_is_capped_and_the_rest_are_flagged_next_time() {
 fn a_stale_sample_never_re_charges_a_trimmed_pool() {
     let ledger = ledger(10_000, no_margin());
     let handle = loaded(Some(4000), Some(0));
-    let admission = ledger
-        .register_worker("g/idle", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/idle", 4, &handle).unwrap();
     push_memory(&handle, 5000, 1000);
     let pre_trim = handle.lock().unwrap().memory.clone().expect("a sample");
     ledger.ingest_all_for_test();
@@ -1173,17 +992,9 @@ fn a_stale_sample_never_re_charges_a_trimmed_pool() {
 #[test]
 fn critical_memory_pressure_releases_a_stopped_pool_without_the_idle_timeout() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let resident = ledger
-        .register_worker("g/stopped", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 6000, 1000);
-    ledger.ingest_all_for_test();
+    let (_handle, resident) = resident(&ledger, "g/stopped", 1000);
     clean_window(&resident);
-    ledger.age_trim_clocks_for_test(
-        resident.worker_id(),
-        IDLE_BEFORE_TRIM + Duration::from_secs(1),
-    );
+    age_past(&ledger, &resident, IDLE_BEFORE_TRIM);
     use mps::MemoryPressure::{Normal, Paging, Warning};
     for pressure in [Normal, Warning, Paging] {
         ledger.set_memory_pressure_for_test(pressure);
@@ -1198,4 +1009,61 @@ fn critical_memory_pressure_releases_a_stopped_pool_without_the_idle_timeout() {
     let trims = ledger.take_pending_trims();
     assert_eq!(trims.len(), 1, "it has stopped and is holding 1000 MiB");
     assert_eq!(trims[0].trigger, TRIM_TRIGGER_PRESSURE);
+}
+
+/// An idle replica holding pool on a discrete card resumes after another
+/// program took the free memory while the reading went stale: the first
+/// window's pressure check runs on a fresh probe, not the stale budget.
+/// 16 000 MiB card; resident 1000 base + 6000 pool, 9000 free (stale);
+/// the probe reads 0 free, so the pool must go back.
+#[tokio::test]
+async fn an_idle_resume_reprobes_a_stale_reading_before_the_pressure_check() {
+    let ledger = ledger(16_000, user_margin(0.1));
+    let handle = loaded(Some(1_000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
+    push_memory(&handle, 9_000, 6_000);
+    ledger.ingest_all_for_test();
+    ledger.install_probe_stub(Some(vec![GpuMemory {
+        uuid: GPU.to_owned(),
+        total_mb: 16_000,
+        free_mb: 0,
+        gtt: None,
+    }]));
+    let age = |ledger: &VramLedger| {
+        let mut state = ledger.lock();
+        let sample = state.gpus.get_mut(GPU).unwrap().free.as_mut().unwrap();
+        // The Windows reproduction resumed after 9 s, inside the ordinary
+        // 10 s probe interval but already eligible for idle trims.
+        sample.at = Instant::now() - Duration::from_secs(9);
+    };
+
+    // A fresh reading is not re-probed.
+    admission.refresh_before_idle_resume().await;
+    assert_eq!(ledger.probe_calls(), 0);
+    age(&ledger);
+    assert!(!admission.take_pressure_trim(), "the stale budget hides it");
+
+    // A window out means a hot replica: no probe.
+    let token = window(&admission);
+    admission.refresh_before_idle_resume().await;
+    assert_eq!(ledger.probe_calls(), 0);
+    token.finish(WindowOutcome::Responded { oom: None });
+    // The window's end refreshed the reading; it then idles past the clock.
+    age(&ledger);
+
+    admission.refresh_before_idle_resume().await;
+    assert_eq!(ledger.probe_calls(), 1);
+    assert!(admission.take_pressure_trim());
+    admission.note_trim_declined();
+    // Fresh now, and the debounce still holds.
+    admission.refresh_before_idle_resume().await;
+    assert_eq!(ledger.probe_calls(), 1);
+    assert!(!admission.take_pressure_trim());
+
+    // A failed probe backs off instead of retrying every window.
+    age(&ledger);
+    ledger.install_probe_stub(None);
+    admission.refresh_before_idle_resume().await;
+    admission.refresh_before_idle_resume().await;
+    assert_eq!(ledger.probe_calls(), 1);
 }

@@ -9,10 +9,33 @@ fn design_mb_per_unit(entry: &WorkerEntry) -> f64 {
     SEED_BUDGET_MB as f64 / entry.seed_units.max(1) as f64
 }
 
+/// Metal grows its driver pool in steps. The ratio observed at a smaller
+/// batch can be far below the next step. Beyond the largest pool measurement
+/// keep the initial allowance, even if a noisy fit missed the last peak.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MetalGrowth {
+    measured: u64,
+    // A larger tensor may need a fresh heap even with a large pool.
+    // Cancel the share's free pool credit only for that extrapolation.
+    held_mb: u64,
+    mb_per_unit: f64,
+}
+
+impl MetalGrowth {
+    fn cost(self, units: u64) -> f64 {
+        if units > self.measured {
+            self.held_mb as f64 + units as f64 * self.mb_per_unit
+        } else {
+            0.0
+        }
+    }
+}
+
 /// How a batch is priced before the model's cost is fitted: by what its
 /// batches measured on this device, and until one measured growth, by what
 /// its seed was sized for.
 pub(super) struct PreFitPrice {
+    growth: Option<MetalGrowth>,
     /// Pool growth per MiB a batch allocates.
     margin: f64,
     /// `(units, allocated MiB)` of the batch sizes measured, smallest first.
@@ -32,6 +55,14 @@ impl PreFitPrice {
         self.measured.len() >= 2
     }
 
+    /// Only shrink a reservation within observed sizes. With one sample
+    /// there is no evidence about the fixed cost of a smaller batch.
+    pub(super) fn measured_cost_mb(&self, units: u64) -> Option<u64> {
+        let &(largest, _) = self.measured.last()?;
+        (units == largest || (units < largest && self.has_measured_rise()))
+            .then(|| self.cost_mb(units))
+    }
+
     /// The price of a batch of `units`, rounded up: the largest measured
     /// batch's cost, with [`Self::per_unit`] for each unit more or fewer;
     /// for a smaller batch at least its proportion of that cost; and never
@@ -47,7 +78,8 @@ impl PreFitPrice {
         };
         let at_or_below = self.measured.iter().filter(|(size, _)| *size <= units);
         let allocated = at_or_below.map(|(_, mb)| *mb).fold(line, f64::max);
-        (allocated * self.margin).ceil() as u64
+        let growth = self.growth.map_or(0.0, |g| g.cost(units));
+        (allocated * self.margin).max(growth).ceil() as u64
     }
 
     /// The largest batch of at most `units` that `mb` covers, at least one
@@ -73,6 +105,7 @@ impl PreFitPrice {
 /// pool margin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct FitPrice {
+    growth: Option<MetalGrowth>,
     /// The part every batch costs whatever its size: the fit's intercept,
     /// at least 0.
     pub(super) fixed_mb: f64,
@@ -81,7 +114,8 @@ pub(super) struct FitPrice {
 
 impl FitPrice {
     pub(super) fn cost(&self, units: u64) -> f64 {
-        self.fixed_mb + units as f64 * self.mb_per_unit
+        let fitted = self.fixed_mb + units as f64 * self.mb_per_unit;
+        self.growth.map_or(fitted, |g| fitted.max(g.cost(units)))
     }
 
     /// [`Self::cost`], rounded up.
@@ -91,9 +125,13 @@ impl FitPrice {
 
     /// The largest batch `mb` covers; 0 when it covers not even one unit.
     pub(super) fn units(&self, mb: u64) -> u64 {
-        ((mb as f64 - self.fixed_mb) / self.mb_per_unit)
+        let fitted = ((mb as f64 - self.fixed_mb) / self.mb_per_unit)
             .floor()
-            .max(0.0) as u64
+            .max(0.0) as u64;
+        self.growth.map_or(fitted, |g| {
+            let covered = (mb.saturating_sub(g.held_mb) as f64 / g.mb_per_unit).floor() as u64;
+            fitted.min(covered.max(g.measured))
+        })
     }
 }
 
@@ -115,14 +153,13 @@ impl Side {
     }
 }
 
-/// The ceiling on a learned pool margin for this device's allocator. Per
-/// device, not per host: on a Mac the CPU device uses the process heap, not
-/// Metal.
-fn pool_margin_max(state: &LedgerState, gpu: &str) -> f64 {
+/// Initial and maximum pool margins. Metal can reserve nearly four times
+/// its sampled tensor peak. The CPU allocator on the same Mac is separate.
+fn pool_margins(state: &LedgerState, gpu: &str) -> (f64, f64) {
     if state.metal_allocator && gpu != cpu::DEVICE_KEY {
-        POOL_MARGIN_MAX_MPS
+        (POOL_MARGIN_MAX_MPS, POOL_MARGIN_MAX_MPS)
     } else {
-        POOL_MARGIN_MAX_CUDA
+        (POOL_MARGIN_DEFAULT, POOL_MARGIN_MAX_CUDA)
     }
 }
 
@@ -245,14 +282,16 @@ impl VramLedger {
         let headroom = self.overdraft_with_margin_locked(state, cpu::DEVICE_KEY, margin);
         let credit = entry.ram_growth_mb().saturating_sub(entry.ram_booked_mb());
         let room = (headroom + i128::from(credit)).max(0) as f64;
-        let mut units = cost.units_within(room);
-        // A one-size cost prices no batch past twice the size it was
-        // measured at.
-        if !cost.fitted {
-            units = units.min(cost.fitted_reach());
-        }
+        // The first window reuses another worker's measurements. Let its
+        // variable cost miss high without spending the host reserve. Keep
+        // the booking itself at the observed price, including startup.
+        let spendable = if !entry.ram_started && cost.fitted {
+            cost.fixed_mb + (room - cost.fixed_mb).max(0.0) / (1.0 + UNCONFIRMED_MARGIN_BONUS)
+        } else {
+            room
+        };
         Some(RamCeiling {
-            units,
+            units: cost.units_within(spendable),
             cost: Some(cost),
         })
     }
@@ -260,14 +299,16 @@ impl VramLedger {
     /// Items per batch for a replica whose (model, GPU) RAM cost is unknown,
     /// unbooked, or measured at one size, booked at that size's estimate
     /// ([`WorkerEntry::item_cap`]): an estimate that is wrong for costlier
-    /// inputs then costs at most a capped batch. `None` once two sizes
-    /// measured it, so a reload with it known is not capped.
+    /// inputs then costs at most a capped batch. After two measured sizes
+    /// only a recent host allocation failure can keep the cap in force.
     pub(super) fn item_cap_locked(state: &LedgerState, entry: &WorkerEntry) -> Option<u32> {
-        entry.item_cap.filter(|_| {
-            cal_locked(state, entry)
-                .and_then(|cal| cal.ram_cost)
+        let cal = cal_locked(state, entry);
+        let cold = entry.item_cap.filter(|_| {
+            cal.and_then(|cal| cal.ram_cost)
                 .is_none_or(|cost| !cost.fitted)
-        })
+        });
+        let backoff = cal.and_then(|cal| cal.host_backoff).map(|(cap, _)| cap);
+        cold.into_iter().chain(backoff).min()
     }
 
     /// `external = max(0, total − free − Σ footprints)`; the clamp keeps
@@ -347,11 +388,48 @@ impl VramLedger {
     /// [`Self::shared_side_locked`] leaves less headroom; on any other device
     /// its only side.
     pub(super) fn side_locked(&self, state: &LedgerState, gpu: &str, margin: f64) -> Side {
-        let shared = self.shared_side_locked(state, gpu, margin);
-        match self.gtt_side_locked(state, gpu, margin) {
-            Some(gtt) if gtt.overdraft() < shared.overdraft() => gtt,
-            _ => shared,
+        let mut side = self.shared_side_locked(state, gpu, margin);
+        let mut gtt = self.gtt_side_locked(state, gpu, margin);
+        if let Some(cap) = self.partition_mb(state, gpu) {
+            // Reserve inside the partition as well as over physical memory.
+            // Keep the reserve of the tighter limit for health and logging.
+            let apply = |side: &mut Side, ram_floor: u64| {
+                let (mut reserve, mut rule) =
+                    self.gpu_reserve(state, gpu, side.external.unwrap_or(0), margin, cap);
+                if ram_floor > reserve {
+                    (reserve, rule) = (ram_floor, RESERVE_RULE_RAM_FLOOR);
+                }
+                let limit = cap.saturating_sub(reserve);
+                if limit < side.limit {
+                    side.limit = limit;
+                    side.reserve = reserve;
+                    side.rule = rule;
+                }
+            };
+            // The APU's carve-out is usable even when no RAM is free.
+            let floor = Self::host_ram_mb_locked(state, gpu).map_or(0, |ram| {
+                let carveout = state.gpus[gpu].vram_carveout_mb.unwrap_or(0);
+                cpu::ram_reserve_mb(ram.min(cap.saturating_sub(carveout)))
+            });
+            apply(&mut side, floor);
+            if let Some(gtt) = &mut gtt {
+                apply(gtt, 0);
+            }
         }
+        match gtt {
+            Some(gtt) if gtt.overdraft() < side.overdraft() => gtt,
+            _ => side,
+        }
+    }
+
+    fn partition_mb(&self, state: &LedgerState, gpu: &str) -> Option<u64> {
+        let total = state.gpus.get(gpu)?.total_mb;
+        let fraction = self
+            .budgets
+            .for_gpu(gpu)
+            .cap_fraction
+            .filter(|f| f.is_finite())?;
+        Some((total as f64 * fraction.clamp(0.0, 1.0)).floor() as u64)
     }
 
     /// An APU's VRAM and GTT: its total (carve-out plus GTT) over its VRAM
@@ -364,7 +442,7 @@ impl VramLedger {
             .total_mb
             .saturating_sub(gtt_free)
             .saturating_sub(Self::footprints_locked(state, gpu));
-        let (reserve, rule) = self.gpu_reserve_locked(state, gpu, external, margin);
+        let (reserve, rule) = self.gpu_reserve(state, gpu, external, margin, device.total_mb);
         Some(Side {
             external: Some(external),
             reserve,
@@ -413,7 +491,7 @@ impl VramLedger {
     }
 
     /// The reserve withheld on top of external usage, and its rule:
-    /// [`Self::gpu_reserve_locked`], and on a device whose memory is host RAM
+    /// [`Self::gpu_reserve`], and on a device whose memory is host RAM
     /// ([`Self::host_ram_mb_locked`]) never below [`cpu::ram_reserve_mb`] of
     /// that RAM, whatever the margin.
     pub(super) fn reserve_locked(
@@ -423,7 +501,13 @@ impl VramLedger {
         external: u64,
         margin: f64,
     ) -> (u64, &'static str) {
-        let (reserve, rule) = self.gpu_reserve_locked(state, gpu, external, margin);
+        let (reserve, rule) = self.gpu_reserve(
+            state,
+            gpu,
+            external,
+            margin,
+            state.gpus.get(gpu).map_or(0, |device| device.total_mb),
+        );
         let floor = Self::host_ram_mb_locked(state, gpu).map_or(0, cpu::ram_reserve_mb);
         if reserve < floor {
             (floor, RESERVE_RULE_RAM_FLOOR)
@@ -439,16 +523,16 @@ impl VramLedger {
     /// A margin of 0 reserves nothing. See docs/batch-calibration-design.md,
     /// "The reserve, and why an unset margin is not the same as
     /// `margin = 0.10`".
-    fn gpu_reserve_locked(
+    fn gpu_reserve(
         &self,
         state: &LedgerState,
         gpu: &str,
         external: u64,
         margin: f64,
+        total_mb: u64,
     ) -> (u64, &'static str) {
         let budget = self.budgets.for_gpu(gpu);
         let raw = ((external as f64) * margin.max(0.0)).ceil().max(0.0) as u64;
-        let total_mb = state.gpus.get(gpu).map_or(0, |device| device.total_mb);
         // Any GPU but Apple's: there the limit is in RAM, with its own rules.
         let floored = gpu != cpu::DEVICE_KEY && !state.metal_allocator;
         if !budget.reserve_is_capped() {
@@ -499,8 +583,8 @@ impl VramLedger {
 
     /// The limit over `room` (by default the device's own) less `taken`
     /// (external usage and the reserve) and `peers` (the RAM-domain peers'
-    /// charges in host RAM), at least 0. At most the device total and its
-    /// `cap_fraction` of that.
+    /// charges in host RAM), at least 0. At most the device total. An explicit
+    /// partition is checked separately.
     fn limit_over_locked(
         &self,
         state: &LedgerState,
@@ -518,19 +602,7 @@ impl VramLedger {
         let room = room
             .or_else(|| Self::ram_domain_locked(state, gpu_ledger))
             .unwrap_or(total);
-        let mut ceiling = total;
-        // A non-finite fraction counts as unset: a NaN cap would admit nothing.
-        if let Some(fraction) = self
-            .budgets
-            .for_gpu(gpu)
-            .cap_fraction
-            .filter(|fraction| fraction.is_finite())
-        {
-            ceiling = ceiling.min((total as f64 * fraction.clamp(0.0, 1.0)).floor() as u64);
-        }
-        room.saturating_sub(taken)
-            .saturating_sub(peers)
-            .min(ceiling)
+        room.saturating_sub(taken).saturating_sub(peers).min(total)
     }
 
     /// The room a load is refused against, with no margin reserve: what the
@@ -552,7 +624,9 @@ impl VramLedger {
             .zip(ram)
             .map(|(carveout, ram)| carveout.saturating_add(ram));
         let reserve = ram.map_or(0, cpu::ram_reserve_mb);
-        self.limit_over_locked(state, gpu, room, external.saturating_add(reserve), 0)
+        let limit = self.limit_over_locked(state, gpu, room, external.saturating_add(reserve), 0);
+        self.partition_mb(state, gpu)
+            .map_or(limit, |cap| limit.min(cap))
     }
 
     pub(super) fn headroom_locked(&self, state: &LedgerState, gpu: &str) -> u64 {
@@ -584,7 +658,13 @@ impl VramLedger {
     pub(super) fn effective_margin_locked(&self, state: &LedgerState, entry: &WorkerEntry) -> f64 {
         let base = self.budgets.for_gpu(&entry.gpu).margin_in_force();
         let cal = cal_locked(state, entry);
-        let confirmed = cal.is_some_and(|cal| cal.local_samples >= LOCAL_CONFIRMATION_SAMPLES);
+        let confirmed = cal.is_some_and(|cal| {
+            cal.local_samples >= LOCAL_CONFIRMATION_SAMPLES
+                && cal
+                    .samples
+                    .front()
+                    .is_some_and(|first| cal.samples.iter().any(|point| point.units != first.units))
+        });
         let mut increment = if entry.degraded || !confirmed {
             UNCONFIRMED_MARGIN_BONUS
         } else {
@@ -625,9 +705,10 @@ impl VramLedger {
     /// The reserved/allocated ratio this process observed for this (model,
     /// GPU) at its largest pool-growing batch, raised by [`OOM_MARGIN_STEP`]
     /// for each [`ModelCalibration::oom_margin_steps`] and clamped to
-    /// [`POOL_MARGIN_MIN`]..[`pool_margin_max`]. Runtime-only: the ratio does
+    /// the allocator's bounds ([`pool_margins`]). Runtime-only: the ratio does
     /// not reproduce across processes.
     pub(super) fn pool_margin_locked(state: &LedgerState, entry: &WorkerEntry) -> f64 {
+        let (initial, maximum) = pool_margins(state, &entry.gpu);
         let cal = cal_locked(state, entry);
         let observed = cal
             .and_then(|cal| {
@@ -637,10 +718,48 @@ impl VramLedger {
                     .map(|(_, ratio)| *ratio)
             })
             .filter(|ratio| ratio.is_finite())
-            .unwrap_or(POOL_MARGIN_DEFAULT);
+            .unwrap_or(initial);
         let steps = cal.map_or(0, |cal| cal.oom_margin_steps);
         (observed * OOM_MARGIN_STEP.powi(i32::try_from(steps).unwrap_or(i32::MAX)))
-            .clamp(POOL_MARGIN_MIN, pool_margin_max(state, &entry.gpu))
+            .clamp(POOL_MARGIN_MIN, maximum)
+    }
+
+    fn metal_growth_locked(
+        state: &LedgerState,
+        entry: &WorkerEntry,
+        slope: f64,
+    ) -> Option<MetalGrowth> {
+        if !state.metal_allocator || entry.gpu == cpu::DEVICE_KEY {
+            return None;
+        }
+        let cal = cal_locked(state, entry)?;
+        let largest = cal
+            .samples
+            .iter()
+            .filter(|s| s.units > 0 && s.delta_mb > 0)
+            .max_by_key(|s| s.units)?;
+        let peak = largest.delta_mb as f64 / largest.units as f64;
+        let held_mb = entry.free_pool_mb();
+        let measured = cal
+            .margin_ring
+            .iter()
+            .map(|(units, _)| *units)
+            .max()
+            .unwrap_or(0);
+        // A 12-item WD-ViT batch held 1144 MiB while tensor samples
+        // ranged from 193 to 600 MiB. Doubling needed 4196 MiB. Allow
+        // up to twice the observed driver cost per unit for growth
+        // even when a short-lived allocation escaped the sampler.
+        let driver = if measured > 0 {
+            2.0 * held_mb as f64 / measured as f64
+        } else {
+            0.0
+        };
+        Some(MetalGrowth {
+            held_mb,
+            measured,
+            mb_per_unit: (slope.max(peak) * POOL_MARGIN_MAX_MPS).max(driver),
+        })
     }
 
     /// What a grant is priced at: the fit's intercept (at least 0) plus its
@@ -652,6 +771,7 @@ impl VramLedger {
     pub(super) fn grant_price_locked(state: &LedgerState, entry: &WorkerEntry) -> Option<FitPrice> {
         let margin = Self::pool_margin_locked(state, entry);
         Self::pricing_fit_locked(state, entry).map(|fit| FitPrice {
+            growth: Self::metal_growth_locked(state, entry, fit.slope_mb_per_unit),
             fixed_mb: (fit.intercept_mb - entry.growth_in_use_mb() as f64).max(0.0) * margin,
             mb_per_unit: fit.slope_mb_per_unit * margin,
         })
@@ -731,12 +851,14 @@ impl VramLedger {
             .flat_map(|cal| &cal.samples)
             .filter(|sample| sample.units > 0 && sample.delta_mb > 0)
             .collect();
-        // The ring holds one sample per size, oldest first.
+        // The ring holds one peak per size, oldest first. A small drop
+        // per unit can be input variation or MiB rounding. Only discard
+        // a larger size as startup overhead after a drop beyond both.
         let undercut = |index: usize, sample: &FitSample| {
             samples[index + 1..].iter().any(|later| {
-                later.units < sample.units
-                    && u128::from(later.delta_mb) * u128::from(sample.units)
-                        < u128::from(sample.delta_mb) * u128::from(later.units)
+                let prior = sample.delta_mb as f64 / sample.units as f64;
+                let current = later.delta_mb as f64 / later.units as f64;
+                later.units < sample.units && prior - current > (0.05 * prior).max(1.0)
             })
         };
         let mut measured: Vec<(u64, f64)> = samples
@@ -753,6 +875,7 @@ impl VramLedger {
             _ => design_mb_per_unit(entry),
         };
         PreFitPrice {
+            growth: Self::metal_growth_locked(state, entry, per_unit),
             margin: Self::pool_margin_locked(state, entry),
             measured,
             per_unit,
@@ -837,7 +960,28 @@ impl VramLedger {
         let bounds = (pre_fit && replicas > 1).then(|| {
             let cost = Self::pre_fit_price_locked(state, requesting).cost_mb(units);
             let held = credit.saturating_add(requesting.growth_in_use_mb());
-            (headroom / replicas, cost.saturating_sub(held))
+            let part = headroom / replicas;
+            let growth = cost.saturating_sub(held);
+            // Without a competing reservation an unmeasured replica runs
+            // its seed regardless. Only split its price when it can shrink.
+            if growth <= part || !Self::neighbour_reserved_locked(state, worker) {
+                return (part, growth);
+            }
+            // One unit still runs on a zero-byte grant. Leave idle peers
+            // room for one seed-priced unit each, up to an equal share.
+            let peers = state
+                .workers
+                .iter()
+                .filter(|(id, entry)| {
+                    **id != worker && entry.gpu == requesting.gpu && entry.grants.is_empty()
+                })
+                .map(|(_, entry)| {
+                    let unit = (design_mb_per_unit(entry) * pool_margins(state, &entry.gpu).0)
+                        .ceil() as u64;
+                    unit.saturating_sub(entry.free_pool_mb()).min(part)
+                })
+                .sum::<u64>();
+            (part, growth.min(headroom.saturating_sub(peers)))
         });
         let reserved = |split: u64, floor: u64| -> u64 {
             let share = match bounds {

@@ -1,6 +1,47 @@
 //! Memory grants: the budget formula, contention, and the pricing margin.
 use super::*;
 
+#[test]
+fn an_indivisible_input_increases_the_reservation_but_not_the_packing_target() {
+    let ledger = ledger(100_000, no_margin());
+    let handle = loaded(Some(1_000), Some(0));
+    let cost = CostDimension {
+        unit: CostUnit::Token,
+        aggregation: Some(CostAggregation::MaxTimesCount),
+        ..item_cost(4)
+    };
+    let admission = ledger.register_worker("g/a", cost, &handle, None).unwrap();
+    push_memory(&handle, 90_000, 0);
+    for units in [4, 8, 16, 32] {
+        measured_window(&handle, &admission, units);
+    }
+    let reserve = |largest| {
+        admission
+            .request_grant_byte_bound(
+                WindowUnits {
+                    total: 1024,
+                    largest,
+                },
+                None,
+                1,
+                0,
+                false,
+            )
+            .unwrap()
+    };
+    let short = reserve(16);
+    let ordinary = *short.grant();
+    drop(short);
+    let before = ledger.headroom_mb(GPU);
+    let long = reserve(512);
+    assert_eq!(long.grant().unit_budget, ordinary.unit_budget);
+    assert!(ordinary.unit_budget < 512);
+    assert!(long.grant().mb > ordinary.mb);
+    assert_eq!(before - ledger.headroom_mb(GPU), long.grant().mb);
+    drop(long);
+    assert_eq!(ledger.headroom_mb(GPU), before);
+}
+
 /// Every grant states the model's per-item pixel canvas, from the cost
 /// dimension resolved at load.
 #[test]
@@ -11,6 +52,7 @@ fn a_grant_states_the_models_pixel_canvas() {
         aggregation: Some(CostAggregation::Sum),
         epoch: 1,
         seed_units: Some(2_000_000),
+        opening_units: None,
         degraded: false,
         canvas_pixels,
     };
@@ -77,41 +119,39 @@ fn formula_block_external_limit_headroom() {
     );
 }
 
-/// `cap_fraction` is the server lever: when set, the budget is the min of
-/// the two limits. Off (`None`) it never binds.
+/// The same reserve protects room inside an operator's partition. The
+/// default 3% floor scales with the partition when it binds.
 #[test]
 fn cap_fraction_composes_with_margin() {
-    let capped = ledger(
-        10_000,
-        VramBudget {
-            margin: Some(DEFAULT_MARGIN),
-            cap_fraction: Some(0.5),
-            knee_max_bucket_dispersion: None,
-        },
-    );
-    let handle = loaded(Some(1000), Some(0));
-    let _a = capped.register_worker("g/a", item_cost(4), &handle, None);
-    push_memory(&handle, 4000, 0);
-    capped.ingest_all_for_test();
-    // external = 10000 - 4000 - 1000 = 5000 -> margin limit 4500;
-    // cap limit 5000; min = 4500.
-    assert_eq!(capped.health()[0].limit_mb, 4500);
-
-    let tight = ledger(
-        10_000,
-        VramBudget {
-            margin: Some(0.0),
-            cap_fraction: Some(0.5),
-            knee_max_bucket_dispersion: None,
-        },
-    );
-    let handle = loaded(Some(1000), Some(0));
-    let _b = tight.register_worker("g/a", item_cost(4), &handle, None);
-    push_memory(&handle, 8000, 0);
-    tight.ingest_all_for_test();
-    // external = 10000 - 8000 - 1000 = 1000 -> margin-off limit 9000;
-    // cap limit 5000; min = 5000.
-    assert_eq!(tight.health()[0].limit_mb, 5000);
+    for (margin, free, reserve, limit) in [
+        (Some(DEFAULT_MARGIN), 4_000, 500, 4_500),
+        (Some(DEFAULT_MARGIN), 8_000, 100, 4_900),
+        (Some(0.0), 8_000, 0, 5_000),
+        (None, 9_000, 150, 4_850),
+        (None, 3_000, 600, 3_400),
+    ] {
+        let ledger = ledger(
+            10_000,
+            VramBudget {
+                margin,
+                cap_fraction: Some(0.5),
+                ..VramBudget::default()
+            },
+        );
+        let handle = loaded(Some(1_000), Some(0));
+        let _admission = ledger
+            .register_worker("g/a", item_cost(4), &handle, None)
+            .unwrap();
+        push_memory(&handle, free, 0);
+        ledger.ingest_all_for_test();
+        let gpu = &ledger.health()[0];
+        assert_eq!(
+            (gpu.reserve_mb, gpu.limit_mb),
+            (reserve, limit),
+            "{margin:?}, {free}"
+        );
+        assert_eq!(gpu.headroom_mb, limit - 1_000);
+    }
 }
 
 /// A grant is the min of the headroom share, the ramp step and the window's
@@ -317,12 +357,18 @@ fn an_unconfirmed_fit_is_priced_under_a_widened_margin() {
                 knee_units: None,
                 knee_trials: Default::default(),
                 knee_rates: Vec::new(),
+                ram: Default::default(),
                 local: true,
                 fit_is_local: false,
                 exact_torch: true,
                 max_units_measured: 0,
                 local_samples: LOCAL_CONFIRMATION_SAMPLES,
-                ring: Vec::new(),
+                ring: [1, 2]
+                    .map(|units| FitSample {
+                        units,
+                        delta_mb: units * 10,
+                    })
+                    .to_vec(),
             }),
             ..FakeProfiles::default()
         });
@@ -352,6 +398,23 @@ fn an_unconfirmed_fit_is_priced_under_a_widened_margin() {
         confirmed_mb > unconfirmed_mb,
         "the widened margin costs the unconfirmed model headroom: \
          {unconfirmed_mb} vs {confirmed_mb}"
+    );
+
+    // A long run at one size cannot confirm a slope.
+    let single = ledger(100_000, user_margin(DEFAULT_MARGIN));
+    let handle = loaded(Some(1000), Some(0));
+    let replica = single
+        .register_worker("g/a", item_cost(4), &handle, None)
+        .unwrap();
+    let token = replica.request_grant(64, None, 1, 0).unwrap();
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![measurement(1, 0, 110); 64]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    assert_eq!(
+        single.health()[0].workers[0].effective_margin,
+        unconfirmed_margin
     );
 
     // Five clean measured windows confirm the fit and drop the widening.

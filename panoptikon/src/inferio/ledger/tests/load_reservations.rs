@@ -1,6 +1,57 @@
 //! Load reservations, and the refusal of loads that cannot fit.
 use super::*;
 
+/// A stored profile row with this base.
+fn profiled(base_mb: u64) -> Arc<FakeProfiles> {
+    Arc::new(FakeProfiles {
+        base: Some(base_mb),
+        ..FakeProfiles::default()
+    })
+}
+
+/// The next probe of `uuid` reads `free_mb` of `total_mb` free.
+fn stub_free(ledger: &VramLedger, uuid: &str, total_mb: u64, free_mb: u64) {
+    ledger.install_probe_stub(Some(vec![GpuMemory {
+        uuid: uuid.to_owned(),
+        total_mb,
+        free_mb,
+        gtt: None,
+    }]));
+}
+
+/// A replica of `id` with `base_mb` loaded and no pool, whose reading of
+/// [`GPU`] has `free_mb` free, ingested.
+fn resident(
+    ledger: &Arc<VramLedger>,
+    id: &str,
+    base_mb: u64,
+    free_mb: u64,
+) -> (TelemetryHandle, Admission) {
+    let handle = loaded(Some(base_mb), Some(0));
+    let admission = register_item_worker(ledger, id, 4, &handle).expect("registers");
+    push_memory(&handle, free_mb, 0);
+    ledger.ingest_all_for_test();
+    (handle, admission)
+}
+
+/// [`OOM_WINDOWS_AT_FLOOR`] windows of `units`, each checked by `check` and
+/// each ending in an out-of-memory; the last one's verdict.
+fn oom_at_floor(
+    admission: &Admission,
+    units: u64,
+    check: impl Fn(&GrantToken),
+) -> Option<UnrunnableReplica> {
+    let mut verdict = None;
+    for _ in 0..OOM_WINDOWS_AT_FLOOR {
+        let token = admission.request_grant(units, None, 1, 0).expect("granted");
+        check(&token);
+        verdict = token.finish(WindowOutcome::Responded {
+            oom: Some(ErrorFrameOom::Prose),
+        });
+    }
+    verdict
+}
+
 /// A load reservation is charged from load-start and released on drop, at
 /// the base this run measured for the same (model, GPU) once there is one.
 #[tokio::test]
@@ -25,7 +76,7 @@ async fn load_reservations_charge_and_release() {
 
     // A measured load teaches the ledger the real base for next time.
     let handle = loaded(Some(1234), Some(0));
-    let _admission = ledger.register_worker("g/a", item_cost(4), &handle, None);
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle);
     let reservation = ledger
         .reserve_load_for_test("g/a", item_cost(4), GPU, None)
         .await
@@ -52,17 +103,9 @@ async fn load_reservations_charge_and_release() {
 async fn a_base_larger_than_the_cards_room_refuses_the_load() {
     // The shipped row for a model of this size, against a 32 GB card with
     // a desktop holding 6 GB of it.
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(31_752),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(31_752);
     let ledger = ledger_with(32_607, no_margin(), &profiles);
-    let handle = loaded(Some(1_000), Some(0));
-    let _resident = ledger
-        .register_worker("g/small", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 32_607 - 6_000 - 1_000, 0);
-    ledger.ingest_all_for_test();
+    let (_handle, _resident) = resident(&ledger, "g/small", 1_000, 32_607 - 6_000 - 1_000);
     let Err(refusal) = ledger
         .reserve_load("clip/qwen3-vl-embedding-8b", item_cost(4), GPU, None)
         .await
@@ -86,24 +129,76 @@ async fn a_base_larger_than_the_cards_room_refuses_the_load() {
     );
 }
 
+/// The M3 Max knows its profile key before the first worker starts.
+/// The model fits this machine, but cannot load beside a busy desktop.
+#[tokio::test]
+async fn a_mac_checks_the_stored_base_against_live_ram_before_the_first_load() {
+    use crate::inferio::registry::{Registry, RegistryConfig};
+    let root = tempfile::tempdir().unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../python/inferio/config");
+    let profiles = CalibrationStore::new(
+        StorePaths {
+            shipped_dirs: vec![dir.join("calibration")],
+            local_path: root.path().join("local.toml"),
+        },
+        StoreEnv {
+            platform: "macos".into(),
+            backend: "mps".into(),
+            generator: "test".into(),
+        },
+    );
+    let registry = Registry::load(&RegistryConfig {
+        config_dirs: vec![dir],
+    })
+    .unwrap();
+    let ledger = VramLedger::new(
+        &GpuInventory::known_mps(MAC_RAM_MB),
+        no_margin().into(),
+        Some(profiles),
+    );
+    let model = "clip/qwen3-vl-embedding-8b";
+    let cost = CostDimension::resolve(&registry, model);
+    let reserve = || ledger.reserve_load(model, cost, MPS_GPU, None);
+    let reading = |free_mb| {
+        vec![GpuMemory {
+            uuid: MPS_GPU.to_owned(),
+            total_mb: MAC_RAM_MB,
+            free_mb,
+            gtt: None,
+        }]
+    };
+    ledger.install_probe_stub(Some(reading(32_768)));
+    let Err(refusal) = reserve().await else {
+        panic!("no room for the model plus the RAM reserve")
+    };
+    assert!(refusal.host_ram);
+    assert_eq!(
+        (refusal.needs_mb, refusal.room_mb),
+        (32_110, 32_768 - cpu::ram_reserve_mb(MAC_RAM_MB))
+    );
+    assert!(ledger.lock().gpus[MPS_GPU].load_reservations.is_empty());
+
+    // A later reading admits a retry. A concurrent load must see the
+    // pending reservation even before the first worker reports memory.
+    ledger.install_probe_stub(Some(reading(60_000)));
+    ledger.lock().gpus.get_mut(MPS_GPU).unwrap().free = None;
+    let first = reserve().await.unwrap().unwrap();
+    assert!(matches!(reserve().await, Err(e) if e.host_ram));
+    drop(first);
+    assert!(reserve().await.unwrap().is_some());
+}
+
 /// The same refusal on a base this run **measured**: the next load of that
 /// (model, GPU) is priced against it.
 #[tokio::test]
 async fn a_measured_base_over_the_room_refuses_the_next_load() {
     let ledger = ledger(32_607, no_margin());
     let big = loaded(Some(31_595), Some(31_202));
-    let admission = ledger
-        .register_worker("clip/qwen3", item_cost(4), &big, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "clip/qwen3", 4, &big).expect("registers");
     // The storm ended and the replica went away; the card is measured
     // again with only the desktop's 6 GB on it.
     drop(admission);
-    let handle = loaded(Some(1_000), Some(0));
-    let _resident = ledger
-        .register_worker("g/small", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 32_607 - 6_000 - 1_000, 0);
-    ledger.ingest_all_for_test();
+    let (_handle, _resident) = resident(&ledger, "g/small", 1_000, 32_607 - 6_000 - 1_000);
     let Err(refusal) = ledger
         .reserve_load("clip/qwen3", item_cost(4), GPU, None)
         .await
@@ -119,19 +214,11 @@ async fn a_measured_base_over_the_room_refuses_the_next_load() {
 /// whole capped default reserve.
 #[tokio::test]
 async fn the_reserve_does_not_refuse_a_model_the_card_has_room_for() {
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(670),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(670);
     // The default budget: an unset margin, hence the capped default
     // reserve, which is larger than everything this card has left.
     let ledger = ledger_with(24_576, VramBudget::default(), &profiles);
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 24_576,
-        free_mb: 981,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, 24_576, 981);
     let reservation = ledger
         .reserve_load("tags/wd-vit-tagger-v3", item_cost(4), GPU, None)
         .await
@@ -149,17 +236,9 @@ async fn the_reserve_does_not_refuse_a_model_the_card_has_room_for() {
 /// What the card does not have free is still refused, reserve or no reserve.
 #[tokio::test]
 async fn a_base_over_what_the_card_has_free_is_refused() {
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(670),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(670);
     let ledger = ledger_with(24_576, VramBudget::default(), &profiles);
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 24_576,
-        free_mb: 500,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, 24_576, 500);
     let Err(refusal) = ledger
         .reserve_load("tags/wd-vit-tagger-v3", item_cost(4), GPU, None)
         .await
@@ -178,17 +257,9 @@ async fn a_base_over_what_the_card_has_free_is_refused() {
 /// desktop on it is over the room either way.
 #[tokio::test]
 async fn a_model_too_big_for_the_card_is_refused_without_the_reserve_too() {
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(31_752),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(31_752);
     let ledger = ledger_with(32_607, VramBudget::default(), &profiles);
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 32_607,
-        free_mb: 32_607 - 1_316,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, 32_607, 32_607 - 1_316);
     let Err(refusal) = ledger
         .reserve_load("clip/qwen3-vl-embedding-8b", item_cost(4), GPU, None)
         .await
@@ -219,18 +290,10 @@ async fn an_unmeasured_load_is_never_refused_for_size() {
 /// idle models is the evict-before-load *signal*, not a refusal.
 #[tokio::test]
 async fn our_own_residents_are_not_a_reason_to_refuse_a_load() {
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(25_000),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(25_000);
     let ledger = ledger_with(32_607, no_margin(), &profiles);
     // 20 GB of *our* idle model on an otherwise empty card.
-    let handle = loaded(Some(20_000), Some(0));
-    let _resident = ledger
-        .register_worker("g/resident", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 32_607 - 20_000, 0);
-    ledger.ingest_all_for_test();
+    let (_handle, _resident) = resident(&ledger, "g/resident", 20_000, 32_607 - 20_000);
     assert_eq!(ledger.health()[0].external_mb, 0, "nothing external");
     assert_eq!(ledger.health()[0].headroom_mb, 12_607, "ours, not theirs");
     let (_reservation, exceeds_headroom) = ledger
@@ -249,25 +312,17 @@ async fn our_own_residents_are_not_a_reason_to_refuse_a_load() {
 /// The reservation still takes the larger of the two.
 #[tokio::test]
 async fn this_runs_measurement_outranks_a_profile_row_for_the_refusal() {
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(31_752),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(31_752);
     let ledger = ledger_with(32_607, no_margin(), &profiles);
     // The model loaded here at 17 000 MiB and ran; then it was unloaded.
-    let handle = loaded(Some(17_000), Some(0));
-    let admission = ledger
-        .register_worker("clip/qwen3-vl-embedding-8b", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 32_607 - 6_000 - 17_000, 0);
-    ledger.ingest_all_for_test();
+    let (_handle, admission) = resident(
+        &ledger,
+        "clip/qwen3-vl-embedding-8b",
+        17_000,
+        32_607 - 6_000 - 17_000,
+    );
     drop(admission);
-    let handle = loaded(Some(1_000), Some(0));
-    let _other = ledger
-        .register_worker("g/small", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 32_607 - 6_000 - 1_000, 0);
-    ledger.ingest_all_for_test();
+    let (_handle, _other) = resident(&ledger, "g/small", 1_000, 32_607 - 6_000 - 1_000);
     let reservation = ledger
         .reserve_load("clip/qwen3-vl-embedding-8b", item_cost(4), GPU, None)
         .await
@@ -280,11 +335,10 @@ async fn this_runs_measurement_outranks_a_profile_row_for_the_refusal() {
     );
 }
 
-/// On a unified-memory device `external` is every other process's RAM, so a
-/// model this Mac measured at 40 GB is **attempted** under memory pressure;
-/// only a model larger than the machine is refused.
+/// Distinguish a known model whose weights would force swapping now
+/// from a model too large for the Mac even with no other apps running.
 #[tokio::test]
-async fn a_mac_under_ram_pressure_still_attempts_a_model_it_ran_before() {
+async fn a_mac_distinguishes_current_ram_pressure_from_an_oversized_model() {
     async fn after_the_ram_went(base_mb: u64) -> Result<Option<LoadReservation>, OversizedLoad> {
         let ledger = mps_ledger();
         let handle = loaded_mps(Some(MAC_RAM_MB / 10 * 9));
@@ -296,28 +350,23 @@ async fn a_mac_under_ram_pressure_still_attempts_a_model_it_ran_before() {
             .expect("a load report")
             .value
             .base_mb = Some(base_mb);
-        let admission = ledger
-            .register_worker("clip/big", item_cost(4), &handle, None)
-            .expect("registers");
+        let admission = register_item_worker(&ledger, "clip/big", 4, &handle).expect("registers");
         drop(admission);
         // Something else took the machine's RAM while the model was unloaded.
-        ledger.install_probe_stub(Some(vec![GpuMemory {
-            uuid: MPS_GPU.to_owned(),
-            total_mb: MAC_RAM_MB,
-            free_mb: 30_000,
-            gtt: None,
-        }]));
+        stub_free(&ledger, MPS_GPU, MAC_RAM_MB, 30_000);
         ledger
             .reserve_load("clip/big", item_cost(4), MPS_GPU, None)
             .await
     }
-    assert!(
-        after_the_ram_went(40_000).await.is_ok(),
-        "30 GB of free RAM is pressure, not a verdict on the model"
-    );
+    let Err(busy) = after_the_ram_went(40_000).await else {
+        panic!("40 GB cannot fit into 30 GB free")
+    };
+    assert!(busy.host_ram && busy.room_mb < 30_000);
+    assert!(after_the_ram_went(10_000).await.is_ok());
     let Err(refusal) = after_the_ram_went(MAC_RAM_MB + 10_000).await else {
         panic!("a model larger than the machine is refused whatever is free");
     };
+    assert!(!refusal.host_ram);
     assert_eq!(refusal.needs_mb, MAC_RAM_MB + 10_000);
     assert_eq!(
         refusal.room_mb,
@@ -332,22 +381,8 @@ async fn a_mac_under_ram_pressure_still_attempts_a_model_it_ran_before() {
 #[tokio::test]
 async fn a_condemned_replicas_working_set_refuses_the_reload() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(9_900), Some(0));
-    let admission = ledger
-        .register_worker("g/big", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 0, 0);
-    ledger.ingest_all_for_test();
-    let mut verdict = None;
-    for _ in 0..OOM_WINDOWS_AT_FLOOR {
-        let token = admission
-            .request_grant(u64::MAX, None, 1, 0)
-            .expect("granted");
-        verdict = token.finish(WindowOutcome::Responded {
-            oom: Some(ErrorFrameOom::Prose),
-        });
-    }
-    let verdict = verdict.expect("condemned");
+    let (handle, admission) = resident(&ledger, "g/big", 9_900, 0);
+    let verdict = oom_at_floor(&admission, u64::MAX, |_| {}).expect("condemned");
     assert_eq!(
         verdict.base_mb, verdict.room_mb,
         "the base is the whole card"
@@ -371,7 +406,9 @@ async fn a_condemned_replicas_working_set_refuses_the_reload() {
          alone reloaded the same worker"
     );
     // An out-of-memory verdict does not lapse with time.
-    assert!(!refusal.died && refusal.to_string().contains("needs about 9901 MiB"));
+    assert!(
+        refusal.refusal_duration.is_none() && refusal.to_string().contains("needs about 9901 MiB")
+    );
     ledger.age_death_verdicts_for_test(2 * DEATH_VERDICT_LAPSE);
     let later = ledger.reserve_load("g/big", item_cost(4), GPU, None).await;
     assert_eq!(later.err(), Some(refusal));
@@ -383,41 +420,25 @@ async fn a_condemned_replicas_working_set_refuses_the_reload() {
 /// still tries.
 #[tokio::test]
 async fn a_memory_blind_condemnation_refuses_the_reload_on_an_unchanged_card() {
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(670),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(670);
     let ledger = ledger_with(24_576, VramBudget::default(), &profiles);
     let handle = loaded(Some(670), Some(0));
-    let admission = ledger
-        .register_worker("tags/wd-vit-tagger-v3", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission =
+        register_item_worker(&ledger, "tags/wd-vit-tagger-v3", 4, &handle).expect("registers");
     // 981 MiB of reserve-less room, 670 of it this model's: the capped
     // reserve withholds more than the 311 left, so every window is blind.
     push_memory(&handle, 311, 0);
     ledger.ingest_all_for_test();
-    let mut verdict = None;
-    for _ in 0..OOM_WINDOWS_AT_FLOOR {
-        let token = admission
-            .request_grant(u64::MAX, None, 1, 0)
-            .expect("granted");
+    let verdict = oom_at_floor(&admission, u64::MAX, |token| {
         assert_eq!(token.grant().mb, 0, "memory-blind: no room priced");
-        verdict = token.finish(WindowOutcome::Responded {
-            oom: Some(ErrorFrameOom::Prose),
-        });
-    }
-    let verdict = verdict.expect("condemned");
+    })
+    .expect("condemned");
     assert_eq!(
         verdict.needs_mb, 982,
         "the reserve-less room and one more, not the base plus nothing"
     );
     drop(admission);
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 24_576,
-        free_mb: 981,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, 24_576, 981);
     let Err(refusal) = ledger
         .reserve_load("tags/wd-vit-tagger-v3", item_cost(4), GPU, None)
         .await
@@ -426,12 +447,7 @@ async fn a_memory_blind_condemnation_refuses_the_reload_on_an_unchanged_card() {
     };
     assert_eq!((refusal.needs_mb, refusal.room_mb), (982, 981));
     // A neighbour loads and its readings show the card with 1 500 MiB.
-    let neighbour = loaded(Some(0), Some(0));
-    let _neighbour = ledger
-        .register_worker("g/neighbour", item_cost(4), &neighbour, None)
-        .expect("registers");
-    push_memory(&neighbour, 1_500, 0);
-    ledger.ingest_all_for_test();
+    let (_neighbour_handle, _neighbour) = resident(&ledger, "g/neighbour", 0, 1_500);
     assert!(
         ledger
             .reserve_load("tags/wd-vit-tagger-v3", item_cost(4), GPU, None)
@@ -449,30 +465,15 @@ async fn a_memory_blind_condemnation_refuses_the_reload_on_an_unchanged_card() {
 async fn the_remembered_working_set_climbs_until_it_refuses() {
     let ledger = ledger(32_607, no_margin());
     let bound = 31_150 + 31_150 / PRE_FIT_ONE_UNIT_BASE_DIVISOR + 1;
-    let handle = loaded(Some(31_150), Some(0));
-    let admission = ledger
-        .register_worker("clip/qwen3-vl-embedding-8b", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 456, 0);
-    ledger.ingest_all_for_test();
-    let mut verdict = None;
-    for _ in 0..OOM_WINDOWS_AT_FLOOR {
-        let token = admission.request_grant(1, None, 1, 0).expect("granted");
+    let (_handle, admission) = resident(&ledger, "clip/qwen3-vl-embedding-8b", 31_150, 456);
+    let first = oom_at_floor(&admission, 1, |token| {
         assert_eq!(token.grant().unit_budget, 1, "one item in hand");
-        verdict = token.finish(WindowOutcome::Responded {
-            oom: Some(ErrorFrameOom::Prose),
-        });
-    }
-    let first = verdict.expect("condemned: 305 MiB does not run an item of it");
+    })
+    .expect("condemned: 305 MiB does not run an item of it");
     assert_eq!(first.needs_mb, 31_607);
     assert!(first.needs_mb <= bound, "bounded: {}", first.needs_mb);
     drop(admission);
-    ledger.install_probe_stub(Some(vec![GpuMemory {
-        uuid: GPU.to_owned(),
-        total_mb: 32_607,
-        free_mb: 32_607,
-        gtt: None,
-    }]));
+    stub_free(&ledger, GPU, 32_607, 32_607);
     // Cycle two: the card has more room than the figure that condemned it,
     // so the reload is admitted. An unchanged card would refuse it.
     let reservation = ledger
@@ -481,20 +482,8 @@ async fn the_remembered_working_set_climbs_until_it_refuses() {
         .expect("not refused: the working set is under the emptied card")
         .expect("a known GPU charges the load");
     drop(reservation);
-    let handle = loaded(Some(31_150), Some(0));
-    let admission = ledger
-        .register_worker("clip/qwen3-vl-embedding-8b", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 3_000, 0);
-    ledger.ingest_all_for_test();
-    let mut verdict = None;
-    for _ in 0..OOM_WINDOWS_AT_FLOOR {
-        let token = admission.request_grant(1, None, 1, 0).expect("granted");
-        verdict = token.finish(WindowOutcome::Responded {
-            oom: Some(ErrorFrameOom::Prose),
-        });
-    }
-    let second = verdict.expect("condemned again, on a roomier card");
+    let (handle, admission) = resident(&ledger, "clip/qwen3-vl-embedding-8b", 31_150, 3_000);
+    let second = oom_at_floor(&admission, 1, |_| {}).expect("condemned again, on a roomier card");
     assert!(
         second.needs_mb > first.needs_mb && second.needs_mb <= bound,
         "the climb is one item's price per cycle, not one base: {} then {}",
@@ -519,12 +508,7 @@ async fn the_remembered_working_set_climbs_until_it_refuses() {
 #[test]
 fn a_pre_fit_one_item_oom_with_room_under_the_base_condemns_nothing() {
     let ledger = ledger(100_000, no_margin());
-    let handle = loaded(Some(60_000), Some(0));
-    let admission = ledger
-        .register_worker("g/big", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 30_000, 0);
-    ledger.ingest_all_for_test();
+    let (_handle, admission) = resident(&ledger, "g/big", 60_000, 30_000);
     for _ in 0..(4 * OOM_WINDOWS_AT_FLOOR) {
         let token = admission.request_grant(1, None, 1, 0).expect("granted");
         assert_eq!(token.grant().unit_budget, 1, "one item in hand");
@@ -548,22 +532,8 @@ fn a_pre_fit_one_item_oom_with_room_under_the_base_condemns_nothing() {
 #[tokio::test]
 async fn a_clean_window_clears_the_remembered_working_set() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(9_900), Some(0));
-    let admission = ledger
-        .register_worker("g/big", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 0, 0);
-    ledger.ingest_all_for_test();
-    let mut verdict = None;
-    for _ in 0..OOM_WINDOWS_AT_FLOOR {
-        let token = admission
-            .request_grant(u64::MAX, None, 1, 0)
-            .expect("granted");
-        verdict = token.finish(WindowOutcome::Responded {
-            oom: Some(ErrorFrameOom::Prose),
-        });
-    }
-    verdict.expect("condemned");
+    let (handle, admission) = resident(&ledger, "g/big", 9_900, 0);
+    oom_at_floor(&admission, u64::MAX, |_| {}).expect("condemned");
     assert!(ledger.was_condemned("g/big", GPU));
     assert!(
         !ledger.was_condemned("g/big", "GPU-elsewhere"),
@@ -596,12 +566,7 @@ async fn a_clean_window_clears_the_remembered_working_set() {
 #[test]
 fn a_collapse_at_the_one_item_floor_condemns_nothing() {
     let ledger = ledger(10_000, no_margin());
-    let handle = loaded(Some(9_900), Some(0));
-    let admission = ledger
-        .register_worker("g/big", item_cost(4), &handle, None)
-        .expect("registers");
-    push_memory(&handle, 0, 0);
-    ledger.ingest_all_for_test();
+    let (handle, admission) = resident(&ledger, "g/big", 9_900, 0);
     for _ in 0..(4 * OOM_WINDOWS_AT_FLOOR) {
         let token = admission
             .request_grant(u64::MAX, None, 1, 0)
@@ -626,10 +591,7 @@ fn a_collapse_at_the_one_item_floor_condemns_nothing() {
 /// most conservative figure.
 #[tokio::test]
 async fn profile_lookup_supplies_the_expected_base() {
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(777),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(777);
     let ledger = ledger_with(10_000, no_margin(), &profiles);
     let _reservation = ledger
         .reserve_load_for_test("g/a", item_cost(4), GPU, None)
@@ -658,13 +620,10 @@ async fn profile_lookup_supplies_the_expected_base() {
 /// profile's — so the reservation takes the larger.
 #[tokio::test]
 async fn the_load_reservation_takes_the_more_conservative_base() {
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(5000),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(5000);
     let ledger = ledger_with(20_000, no_margin(), &profiles);
     let handle = loaded(Some(1234), Some(0));
-    let _admission = ledger.register_worker("g/a", item_cost(4), &handle, None);
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle);
     let reservation = ledger
         .reserve_load_for_test("g/a", item_cost(4), GPU, None)
         .await
@@ -676,13 +635,10 @@ async fn the_load_reservation_takes_the_more_conservative_base() {
     );
     drop(reservation);
 
-    let profiles = Arc::new(FakeProfiles {
-        base: Some(100),
-        ..FakeProfiles::default()
-    });
+    let profiles = profiled(100);
     let ledger = ledger_with(20_000, no_margin(), &profiles);
     let handle = loaded(Some(1234), Some(0));
-    let _admission = ledger.register_worker("g/a", item_cost(4), &handle, None);
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle);
     let _reservation = ledger
         .reserve_load_for_test("g/a", item_cost(4), GPU, None)
         .await
@@ -704,17 +660,13 @@ async fn a_none_class_load_reserves_nothing() {
         aggregation: None,
         epoch: 1,
         seed_units: None,
+        opening_units: None,
         degraded: false,
         canvas_pixels: None,
         max_tokens: None,
     };
     // A neighbour is resident and hungry while the none-class model loads.
-    let handle = loaded(Some(1000), Some(0));
-    let neighbour = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 9000, 0);
-    ledger.ingest_all_for_test();
+    let (_handle, neighbour) = resident(&ledger, "g/a", 1000, 9000);
     let undisturbed = neighbour.request_grant(u64::MAX, None, 1, 0).unwrap();
     let baseline = undisturbed.grant().mb;
     drop(undisturbed);
@@ -771,9 +723,7 @@ async fn a_footprintless_model_reserves_nothing_on_reload() {
     drop(first);
     // The load lands and reports no base at all.
     let handle = loaded(None, Some(0));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     assert!(
         ledger
             .reserve_load_for_test("g/a", item_cost(4), GPU, None)

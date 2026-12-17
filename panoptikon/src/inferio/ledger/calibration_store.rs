@@ -2,6 +2,7 @@
 //! docs/batch-calibration-design.md, "Calibration store".
 
 use super::*;
+use crate::inferio::calibration::RamEvidence;
 
 /// The anchor this entry may write into the local store: what a clean batch
 /// on this GPU ran, never a seeded anchor. Zero means nothing to write.
@@ -38,11 +39,25 @@ impl VramLedger {
         if !attempted || state.calibration.get(key).is_some_and(|cal| cal.seeded) {
             return;
         }
-        let Some(seed) = seed else {
+        let Some(mut seed) = seed else {
             state.calibration.entry(key.clone()).or_default().seeded = true;
             return;
         };
+        // Old Metal profiles can contain missed sampler ticks fitted as
+        // zero-cost batches. Rebuild that fit from positive evidence only.
+        if state.metal_allocator
+            && gpu != cpu::DEVICE_KEY
+            && seed.ring.iter().any(|point| point.delta_mb == 0)
+        {
+            seed.ring.retain(|point| point.delta_mb > 0);
+            seed.local_samples = seed.ring.len() as u32;
+            seed.slope_mb_per_unit = 0.0;
+        }
         let confirms = seed.local && seed.exact_torch;
+        let private_gpu = state
+            .gpus
+            .get(gpu)
+            .is_some_and(|device| device.unified_ram_mb.is_none());
         let adopt_fit = state
             .calibration
             .get(key)
@@ -71,6 +86,18 @@ impl VramLedger {
                 // of the run, cut the climb at this one.
                 cal.room_cut = seed.max_units_measured as f64 * SAME_SIZE_RATIO <= knee as f64;
             }
+        }
+        // Recompute the price using the live estimator. One size still
+        // requires item caps. The new worker supplies its own RSS baseline.
+        if confirms && private_gpu && cal.ram_samples.is_empty() {
+            cal.ram_samples = seed.ram.ring;
+            cal.ram_first_units = cal.ram_first_units.max(seed.ram.first_units);
+            cal.ram_startup_mb = cal.ram_startup_mb.max(seed.ram.startup_mb);
+            cal.ram_cost = measurements::ram_cost(
+                cal.ram_samples.make_contiguous(),
+                cal.ram_first_units,
+                cal.ram_startup_mb,
+            );
         }
         if adopt_fit {
             cal.fit = Some(FitSnapshot {
@@ -127,7 +154,7 @@ impl VramLedger {
 
     /// The write policy, once per settled window and when the queue runs dry:
     /// an update when the anchor advanced, or the fit, the working size, the
-    /// trial cadence or an unfinished trial's observations changed.
+    /// trial cadence, unfinished trial observations or host RAM peaks changed.
     /// Requires known `arch`, `torch`, `dtype` and `base_mb`, and
     /// `local_samples > 0`. The fit fields are empty until a local fit exists.
     pub(super) fn pending_update_locked(
@@ -187,12 +214,14 @@ impl VramLedger {
         let cadence = stored_cadence(cal);
         let anchor = persistable_anchor(cal);
         let unfinished = std::mem::take(&mut cal.store_due);
+        let ram_changed = std::mem::take(&mut cal.ram_store_due);
         if before.is_some_and(|before| {
             before.fit_version == fit_version
                 && before.anchor >= anchor
                 && (knee.is_none() || before.knee == knee)
                 && before.cadence == cadence
         }) && !unfinished
+            && !ram_changed
         {
             return None;
         }
@@ -209,6 +238,7 @@ impl VramLedger {
             Some(before) if before.fit_version != fit_version => "fit_changed",
             Some(before) if knee.is_some() && before.knee != knee => "knee_changed",
             Some(before) if before.cadence != cadence => "trial_cadence",
+            Some(_) if ram_changed => "host_ram",
             Some(before) if before.anchor >= anchor => "trial_unfinished",
             Some(_) => "anchor_advanced",
             None if fit_version > 0 => "fit_changed",
@@ -243,6 +273,11 @@ impl VramLedger {
                 retest_after: cadence.1,
             },
             knee_rates: cal.unfinished.clone(),
+            ram: RamEvidence {
+                ring: cal.ram_samples.clone(),
+                startup_mb: cal.ram_startup_mb,
+                first_units: cal.ram_first_units,
+            },
             max_units_measured,
             local_samples: cal.local_samples,
             ring: cal.samples.iter().copied().collect(),

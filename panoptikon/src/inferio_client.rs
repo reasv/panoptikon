@@ -109,6 +109,16 @@ pub(crate) const BODY_BUDGET_KIND: &str = "body_budget_exhausted";
 /// (413). Split the batch; re-sending gets the same answer.
 pub(crate) const REQUEST_TOO_LARGE_KIND: &str = "request_too_large";
 
+/// `detail.kind` this client writes for a 504 Gateway Timeout (typically a
+/// reverse proxy's read timeout); never trusted from a non-504 body.
+pub(crate) const GATEWAY_TIMEOUT_KIND: &str = "gateway_timeout";
+
+/// Actionable reason attached to a 504 response instead of echoing a proxy's
+/// raw HTML error page.
+const GATEWAY_TIMEOUT_REASON: &str = "The gateway timed out while the inference server may still be \
+    processing the upload. Check the proxy read timeout (proxy_read_timeout in nginx) and set it \
+    above the longest expected prediction time.";
+
 /// `detail.kind` this client writes for its own transport failures; never on
 /// the wire.
 pub(crate) const TRANSPORT_KIND: &str = "transport";
@@ -175,7 +185,7 @@ impl InferenceFailure {
         let mut failure = Self {
             status: status.as_u16(),
             kind: None,
-            message: body.trim().to_owned(),
+            message: String::new(),
             model: None,
             last_error: None,
             retry_at: None,
@@ -183,6 +193,12 @@ impl InferenceFailure {
             retry_after_secs: retry_after,
             transport: None,
         };
+        if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
+            failure.kind = Some(GATEWAY_TIMEOUT_KIND.to_owned());
+            failure.message = GATEWAY_TIMEOUT_REASON.to_owned();
+            return failure;
+        }
+        failure.message = body.trim().to_owned();
         let Ok(parsed) = serde_json::from_str::<Value>(body) else {
             return failure;
         };
@@ -253,6 +269,14 @@ impl InferenceFailure {
     /// (`jobs::extraction::run_chunked_inference`).
     pub fn is_request_too_large(&self) -> bool {
         self.kind.as_deref() == Some(REQUEST_TOO_LARGE_KIND)
+    }
+
+    /// Not part of [`Self::is_unattempted`] or [`Self::warrants_resubmission`]:
+    /// a proxy timed out waiting on the upstream, which may still be running
+    /// the request, so re-sending risks duplicate work.
+    pub fn is_gateway_timeout(&self) -> bool {
+        self.status == reqwest::StatusCode::GATEWAY_TIMEOUT.as_u16()
+            && self.kind.as_deref() == Some(GATEWAY_TIMEOUT_KIND)
     }
 
     pub fn transport_phase(&self) -> Option<TransportPhase> {
@@ -1432,6 +1456,7 @@ impl InferenceApiClient {
         ttl_seconds: i64,
         max_batch: Option<u32>,
         prewarm: Option<bool>,
+        remaining_items: Option<u64>,
         inputs: &[InferenceInput],
     ) -> Result<PredictResponse> {
         let url = format!("{}/predict/{}", self.api_url, inference_id);
@@ -1447,6 +1472,10 @@ impl InferenceApiClient {
         // Lazy prewarm hint (design doc §8); absent means true.
         if let Some(prewarm) = prewarm {
             query.push(("prewarm", prewarm.to_string()));
+        }
+        // The items the caller's job has not finished, this request's included.
+        if let Some(items) = remaining_items {
+            query.push(("remaining_items", items.to_string()));
         }
         let mut attempts: u32 = 0;
         loop {
@@ -1530,8 +1559,13 @@ impl InferenceApiClient {
 
                     let status = response.status();
                     let retry_after = retry_after_secs(response.headers());
-                    // The body says whether a 503 is the cooldown.
-                    let body = response.text().await.unwrap_or_default();
+                    // A 504 body is typically a proxy error page; never echo or
+                    // buffer it. The body of a 503 says whether it is the cooldown.
+                    let body = if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
+                        String::new()
+                    } else {
+                        response.text().await.unwrap_or_default()
+                    };
                     let failure = InferenceFailure::parse(status, retry_after, &body);
                     if failure.is_load_cooldown() {
                         if self
@@ -1546,6 +1580,22 @@ impl InferenceApiClient {
                                 retry_at = failure.retry_at.as_deref().unwrap_or("?"),
                                 "inference predict refused: the model is in its load-failure \
                                  cooldown"
+                            );
+                        }
+                        return Err(anyhow::Error::new(failure));
+                    }
+                    if failure.is_gateway_timeout() {
+                        if self
+                            .endpoint
+                            .predict_log
+                            .admit_for(&format!("{inference_id} gateway_timeout"))
+                        {
+                            warn!(
+                                %url,
+                                %status,
+                                reason = %failure.message,
+                                "inference predict timed out at reverse proxy or gateway (504); \
+                                 not replaying to avoid duplicating in-flight server work"
                             );
                         }
                         return Err(anyhow::Error::new(failure));
@@ -1768,12 +1818,16 @@ async fn build_predict_form(inputs: &[InferenceInput]) -> Result<Form> {
     Ok(form)
 }
 
+/// Statuses `predict` retries in place. 504 (Gateway Timeout) is excluded:
+/// the proxy timed out waiting on the inference server, which may still be
+/// running the request, so replaying a full multipart body risks duplicate
+/// work.
 fn should_retry_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+    matches!(status.as_u16(), 429 | 502 | 503)
 }
 
-/// [`should_retry_status`] without the body: 500 and 503 are not retried
-/// ([`InferenceRetryStrategy`]).
+/// Non-predict retry rule without reading the body: 500 and 503 are not
+/// retried ([`InferenceRetryStrategy`]).
 fn should_retry_status_unread(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 502 | 504)
 }
@@ -2321,7 +2375,16 @@ pub(crate) mod tests {
             // One round trip first, so first-contact allocations are paid.
             probe.release(true);
             client
-                .predict("g/model", "k", 1, 60, None, None, &[text_input("warm")])
+                .predict(
+                    "g/model",
+                    "k",
+                    1,
+                    60,
+                    None,
+                    None,
+                    None,
+                    &[text_input("warm")],
+                )
                 .await
                 .expect("the stub answers");
             probe.release(false);
@@ -2340,7 +2403,7 @@ pub(crate) mod tests {
                 // below what we offer is a *wait*, not an error.
                 inflight.spawn(async move {
                     client
-                        .predict("g/model", "k", 1, 60, None, None, &[text_input("x")])
+                        .predict("g/model", "k", 1, 60, None, None, None, &[text_input("x")])
                         .await
                         .expect("the stub answers");
                 });
@@ -2525,7 +2588,7 @@ pub(crate) mod tests {
                 let client = client.clone();
                 inflight.spawn(async move {
                     client
-                        .predict("g/model", "k", 1, 60, None, None, &[text_input("x")])
+                        .predict("g/model", "k", 1, 60, None, None, None, &[text_input("x")])
                         .await
                         .expect("the stub answers");
                 });
@@ -2683,7 +2746,7 @@ pub(crate) mod tests {
 
     async fn predict_one(client: InferenceApiClient) -> Result<PredictResponse> {
         client
-            .predict("g/model", "k", 1, 60, None, None, &[text_input("x")])
+            .predict("g/model", "k", 1, 60, None, None, None, &[text_input("x")])
             .await
     }
 
@@ -3654,7 +3717,7 @@ pub(crate) mod tests {
         let runtime = Arc::clone(&client.endpoint);
         let predicting = tokio::spawn(async move {
             client
-                .predict("g/model", "k", 1, 60, None, None, &[text_input("x")])
+                .predict("g/model", "k", 1, 60, None, None, None, &[text_input("x")])
                 .await
         });
 
@@ -3818,7 +3881,7 @@ pub(crate) mod tests {
 
         let started = std::time::Instant::now();
         let err = client
-            .predict("g/model", "k", 1, 60, None, None, &[text_input("x")])
+            .predict("g/model", "k", 1, 60, None, None, None, &[text_input("x")])
             .await
             .expect_err("nothing is listening");
         let elapsed = started.elapsed();
@@ -3878,7 +3941,7 @@ pub(crate) mod tests {
 
         let client = InferenceApiClient::new_with_metadata_cache(base_url, false).unwrap();
         let err = client
-            .predict("g/model", "k", 1, 60, None, None, &[text_input("x")])
+            .predict("g/model", "k", 1, 60, None, None, None, &[text_input("x")])
             .await
             .expect_err("the answer never arrives whole");
 
@@ -3971,11 +4034,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// `max_batch` and `prewarm` appear as query params exactly when the
-    /// caller passes `Some`, on both predict and load, never as empty values.
-    /// Captured off a stub because the client builds the URLs internally.
+    /// Predict sends `max_batch`, `prewarm` and `remaining_items` only when
+    /// supplied. Load follows the same rule for `prewarm`.
     #[tokio::test]
-    async fn urls_carry_max_batch_and_prewarm_only_when_some() {
+    async fn urls_carry_the_optional_params_only_when_some() {
         let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let sink = |captured: &Arc<StdMutex<Vec<String>>>, body: Value| {
             let captured = Arc::clone(captured);
@@ -4006,9 +4068,18 @@ pub(crate) mod tests {
         let client = InferenceApiClient::new_with_metadata_cache(format!("http://{addr}"), false)
             .expect("client builds");
         let inputs = [InferenceInput::new(json!({"text": "x"}), None)];
-        for (max_batch, prewarm) in [(Some(7), Some(false)), (None, None)] {
+        for (max_batch, prewarm, left) in [(Some(7), Some(false), Some(30)), (None, None, None)] {
             client
-                .predict("group/model", "key", 10, -1, max_batch, prewarm, &inputs)
+                .predict(
+                    "group/model",
+                    "key",
+                    10,
+                    -1,
+                    max_batch,
+                    prewarm,
+                    left,
+                    &inputs,
+                )
                 .await
                 .expect("predict");
         }
@@ -4027,11 +4098,13 @@ pub(crate) mod tests {
         for (index, fragment, present) in [
             (0usize, "max_batch=7", true),
             (0, "prewarm=false", true),
+            (0, "remaining_items=30", true),
             (0, "cache_key=key", true),
             (0, "lru_size=10", true),
             (0, "ttl_seconds=-1", true),
             (1, "max_batch", false),
             (1, "prewarm", false),
+            (1, "remaining_items", false),
             (2, "prewarm=false", true),
             (3, "prewarm", false),
         ] {
@@ -4129,5 +4202,140 @@ pub(crate) mod tests {
             PredictOutput::Json(parsed) => assert_eq!(parsed, legacy),
             other => panic!("client parsed {other:?}"),
         }
+    }
+
+    async fn predict_stub(app: Router, transport: Transport) -> InferenceApiClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(crate::serve_with_stream_limit(
+            listener,
+            app,
+            std::future::pending(),
+        ));
+        health_checked_client(&url, transport).await
+    }
+
+    /// The proxy can time out while the server is still processing the upload.
+    #[tokio::test]
+    async fn a_gateway_timeout_is_not_replayed_and_names_proxy_read_timeout() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PAYLOAD: usize = 262_144;
+        for transport in [Transport::H2c, Transport::Http11] {
+            let uploads = Arc::new(AtomicUsize::new(0));
+            let count = uploads.clone();
+            let app = Router::new().route(
+                "/api/inference/predict/{group}/{model}",
+                post(move |body: axum::body::Bytes| async move {
+                    assert!(body.len() >= PAYLOAD);
+                    count.fetch_add(1, SeqCst);
+                    (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        axum::response::Html("<html><script>leaked()</script></html>"),
+                    )
+                }),
+            );
+            let client = predict_stub(app, transport).await;
+            let inputs = [InferenceInput::new(
+                json!({"text":"long"}),
+                Some(InferenceFile::Bytes(vec![b'a'; PAYLOAD])),
+            )];
+            let (_, log) = logs_during(async {
+                for attempt in 1..=2 {
+                    let err = client
+                        .predict("g/model", "k", 1, 60, None, None, None, &inputs)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        uploads.load(SeqCst),
+                        attempt,
+                        "{transport:?}: one upload per call"
+                    );
+                    let failure = inference_failure(&err).unwrap();
+                    assert!(failure.is_gateway_timeout());
+                    assert!(
+                        !failure.is_unattempted()
+                            && !failure.warrants_resubmission()
+                            && !failure.is_load_cooldown()
+                    );
+                    let reason = format!("{err:#}");
+                    assert!(
+                        reason.contains("[gateway_timeout]")
+                            && reason.contains("proxy_read_timeout"),
+                        "{reason}"
+                    );
+                    assert!(!reason.contains("<html") && !reason.contains("leaked"));
+                }
+            })
+            .await;
+            assert_eq!(client.known_transport(), Some(transport));
+            let mut warnings = log
+                .lines()
+                .filter(|line| line.contains("timed out at reverse proxy or gateway (504)"));
+            assert!(
+                warnings
+                    .next()
+                    .is_some_and(|line| line.contains("proxy_read_timeout")),
+                "{log}"
+            );
+            assert!(warnings.next().is_none(), "expected throttling: {log}");
+            assert!(!log.contains("<html") && !log.contains("leaked"));
+        }
+    }
+
+    /// 504 classification cannot be spoofed by another status, strips raw HTML
+    /// even when parsed directly, and leaves 502/cooldown predict behavior intact.
+    #[tokio::test]
+    async fn gateway_timeout_preserves_other_retries_and_rejects_spoofing() {
+        let spoof = InferenceFailure::parse(
+            StatusCode::BAD_REQUEST,
+            None,
+            r#"{"detail":{"kind":"gateway_timeout","message":"spoof"}}"#,
+        );
+        assert!(!spoof.is_gateway_timeout());
+        assert_eq!(spoof.message, "spoof");
+
+        let direct = InferenceFailure::parse(
+            StatusCode::GATEWAY_TIMEOUT,
+            Some(30),
+            "<html><script>evil()</script></html>",
+        );
+        assert!(direct.is_gateway_timeout());
+        assert_eq!(direct.retry_after_secs, Some(30));
+        assert!(direct.message.contains("proxy_read_timeout"));
+        assert!(!direct.message.contains("<html") && !direct.message.contains("<script"));
+
+        assert!(should_retry_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(should_retry_status(StatusCode::BAD_GATEWAY));
+        assert!(should_retry_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!should_retry_status(StatusCode::GATEWAY_TIMEOUT));
+        assert!(should_retry_status_unread(StatusCode::GATEWAY_TIMEOUT));
+
+        use std::sync::atomic::Ordering::SeqCst;
+        let posts = Arc::new(AtomicUsize::new(0));
+        let counter = posts.clone();
+        let app = Router::new().route(
+            "/api/inference/predict/{group}/{model}",
+            post(move || async move {
+                match counter.fetch_add(1, SeqCst) {
+                    0 => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"detail":"bad gateway"})),
+                    ),
+                    1 => (StatusCode::OK, Json(json!({"outputs":[{"ok": true}]}))),
+                    _ => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"detail":{"kind":"load_cooldown","model":"g/cooldown"}})),
+                    ),
+                }
+            }),
+        );
+        let client = predict_stub(app, Transport::Http11).await;
+        let inputs = [text_input("x")];
+        let predict = |model| client.predict(model, "k", 1, 60, None, None, None, &inputs);
+        predict("g/retry").await.expect("502 still retries");
+        assert_eq!(posts.load(SeqCst), 2);
+        let err = predict("g/cooldown").await.unwrap_err();
+        assert_eq!(posts.load(SeqCst), 3, "cooldown does not retry");
+        assert!(inference_failure(&err).is_some_and(InferenceFailure::is_load_cooldown));
     }
 }

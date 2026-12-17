@@ -15,24 +15,19 @@ from __future__ import annotations
 import argparse
 import email
 import email.policy
-import importlib.util
 import json
 import shutil
-import sys
 from pathlib import Path
 
 import pytest
+
+from calibration_test_support import load_script
 
 HERE = Path(__file__).resolve().parents[1]
 
 
 def _load(name):
-    spec = importlib.util.spec_from_file_location(f"_calib_loadgen_{name}",
-                                                  HERE / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_script(f"_calib_loadgen_{name}", HERE / f"{name}.py")
 
 
 loadgen = _load("loadgen")

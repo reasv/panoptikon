@@ -97,7 +97,7 @@ fn a_tiny_pool_growth_teaches_no_margin() {
 
 /// The margin is the reserved/allocated ratio of the pool-growing batch
 /// with the **most** units — the regime grants are issued in — clamped to
-/// [`POOL_MARGIN_MIN`]..[`pool_margin_max`], here CUDA's.
+/// [`POOL_MARGIN_MIN`]..[`pool_margins`], here CUDA's.
 #[test]
 fn the_pool_margin_is_learned_from_the_largest_batch_and_clamped() {
     let ledger = ledger(1_000_000, no_margin());

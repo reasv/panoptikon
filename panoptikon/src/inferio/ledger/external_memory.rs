@@ -16,15 +16,16 @@ fn may_probe(gpu: &GpuLedger) -> bool {
 /// [`may_probe`], and the reading is stale, missing, or adjusted for a
 /// departed resident.
 pub(super) fn refresh_due(gpu: &GpuLedger) -> bool {
-    if !may_probe(gpu) {
-        return false;
-    }
-    if gpu.free_adjusted_at.is_some() {
-        return true;
-    }
-    gpu.free
-        .as_ref()
-        .is_none_or(|sample| sample.at.elapsed() > EXTERNAL_SAMPLE_MAX_AGE)
+    refresh_due_after(gpu, EXTERNAL_SAMPLE_MAX_AGE)
+}
+
+fn refresh_due_after(gpu: &GpuLedger, max_age: Duration) -> bool {
+    may_probe(gpu)
+        && (gpu.free_adjusted_at.is_some()
+            || gpu
+                .free
+                .as_ref()
+                .is_none_or(|sample| sample.at.elapsed() > max_age))
 }
 
 /// Clears a GPU's `refreshing` flag and stamps the failure backoff if a
@@ -207,7 +208,8 @@ impl VramLedger {
     ) {
         // Every device of a Mac is its RAM, and while macOS pages none is
         // available, whatever a formula reading counts as file cache.
-        let (free_mb, ram) = if state.metal_allocator && Self::paging_locked(state) {
+        let paged = Self::paging_locked(state);
+        let (free_mb, ram) = if paged {
             let ram = ram.map(|ram| RamBasis {
                 available_mb: 0,
                 ..ram
@@ -275,6 +277,7 @@ impl VramLedger {
         gpu_ledger.free_adjusted_at = None;
         gpu_ledger.free = Some(FreeSample {
             free_mb,
+            paged,
             source,
             at,
             ram,
@@ -431,7 +434,7 @@ impl VramLedger {
     /// in flight or backing off) never prices from a reading taken before
     /// the paging.
     fn record_paging_free_locked(state: &mut LedgerState, device: &str) {
-        if !state.metal_allocator || !Self::paging_locked(state) {
+        if !Self::paging_locked(state) {
             return;
         }
         let Some((source, ram, gtt)) = state
@@ -495,7 +498,8 @@ impl VramLedger {
 
     /// Probe the host for this GPU's free memory before a load is priced,
     /// when [`refresh_due`] (a GPU with no resident has no other trigger) or
-    /// while a Mac pages, as a grant does.
+    /// while a Mac pages or still has a zero from paging. A grant can
+    /// conservatively use that zero until the next sample arrives.
     /// Awaited, since the load needs the answer. Runs on the blocking pool,
     /// not `block_in_place`: the pool retires a blocking thread after 10 s,
     /// and any worker forked from it would die with it.
@@ -511,11 +515,14 @@ impl VramLedger {
                 return;
             };
             let due = refresh_due(gpu_ledger);
-            if !due && !(paging && may_probe(gpu_ledger)) {
+            let paged = gpu_ledger.free.as_ref().is_some_and(|sample| sample.paged);
+            if !due && !((paging || paged) && may_probe(gpu_ledger)) {
                 Self::record_paging_free_locked(&mut state, gpu);
                 return;
             }
-            let reason = if !due {
+            let reason = if paged {
+                "the last reading was zeroed while macOS was paging"
+            } else if !due {
                 "macOS is paging: the last reading may count RAM that is gone"
             } else if gpu_ledger.free.is_none() {
                 "no free sample: this GPU has never had a resident"
@@ -539,6 +546,56 @@ impl VramLedger {
             "probing the host for this GPU's free memory before pricing a \
              load against it"
         );
+        self.await_probe(gpu).await;
+    }
+
+    /// Recheck a retained pool at the idle trim threshold. A desktop app
+    /// can claim several GiB before the normal 10 s probe interval elapses.
+    pub(super) async fn refresh_external_for_idle_resume(self: &Arc<Self>, worker: WorkerId) {
+        if !self.probes_the_host() {
+            return;
+        }
+        let (gpu, age_ms) = {
+            let mut state = self.lock();
+            if state.metal_allocator {
+                return;
+            }
+            Self::refresh_pools_locked(&mut state);
+            let Some(entry) = state.workers.get(&worker) else {
+                return;
+            };
+            if !entry.grants.is_empty() || entry.reusable_pool_mb() < TRIM_SLACK_MB {
+                return;
+            }
+            let gpu = entry.gpu.clone(); // CPU workers have no reusable pool.
+            let Some(gpu_ledger) = state.gpus.get_mut(&gpu) else {
+                return;
+            };
+            if gpu_ledger.unified_ram_mb.is_some()
+                || !refresh_due_after(gpu_ledger, IDLE_BEFORE_TRIM)
+            {
+                return;
+            }
+            let age_ms = gpu_ledger
+                .free
+                .as_ref()
+                .map(|sample| sample.at.elapsed().as_millis() as u64);
+            gpu_ledger.refreshing = true;
+            (gpu, age_ms)
+        };
+        tracing::debug!(
+            worker,
+            gpu = %gpu,
+            sample_age_ms = ?age_ms,
+            "probing the host for this GPU's free memory before an idle \
+             replica holding pool resumes"
+        );
+        self.await_probe(&gpu).await;
+    }
+
+    /// Run the host probe for `gpu`, whose `refreshing` flag the caller set,
+    /// and wait for its answer.
+    async fn await_probe(self: &Arc<Self>, gpu: &str) {
         let ledger = Arc::clone(self);
         let probed = gpu.to_owned();
         let probe = move || {

@@ -170,7 +170,7 @@ pub struct InferioState {
     pub calibration: Option<Arc<super::calibration::CalibrationStore>>,
     /// Model name of the default GPU; `None` (no overlay) without inventory.
     pub default_gpu_name: Option<String>,
-    /// Its architecture per the host probe; `None` on MPS and CPU.
+    /// Its architecture per the host probe, when available.
     pub default_gpu_arch: Option<String>,
 }
 
@@ -419,6 +419,9 @@ struct PredictParams {
     max_batch: Option<u32>,
     /// Additive: lazy prewarm hint, as on load (absent = true).
     prewarm: Option<bool>,
+    /// Unfinished items in the caller's job, including this request's items.
+    /// Used to estimate whether a batch size probe will pay off.
+    remaining_items: Option<u64>,
 }
 
 // Doc-only OpenAPI shapes; the handlers do not (de)serialize them.
@@ -876,6 +879,7 @@ async fn predict(
             params.ttl_seconds,
             params.max_batch,
             params.prewarm,
+            params.remaining_items,
             inputs,
         )
         .await
@@ -899,7 +903,7 @@ fn predict_failure_response(err: anyhow::Error, full_id: &str) -> Result<Respons
     let chain = format!("{err:#}");
     tracing::error!(model = %full_id, error = %chain, "prediction failed");
     match classify_predict_failure(&err, &chain, full_id) {
-        PredictFailure::LoadFailed => Err(load_failure_error(&chain)),
+        PredictFailure::LoadFailed => Err(load_failure_error(&err, &chain)),
         PredictFailure::Unattempted => Ok(structured_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             InferenceErrorFields {
@@ -915,8 +919,14 @@ fn predict_failure_response(err: anyhow::Error, full_id: &str) -> Result<Respons
 }
 
 /// The 500 of a failed load, with the cause (the job's `failure_reason`).
-fn load_failure_error(chain: &str) -> ApiError {
-    ApiError::internal(format!("Failed to load model: {}", truncate_error(chain)))
+fn load_failure_error(err: &anyhow::Error, chain: &str) -> ApiError {
+    // The memory refusal already names the model. The manager adds
+    // another load-failure prefix for classification and logging.
+    let refusal = err
+        .downcast_ref::<super::ledger::OversizedLoad>()
+        .map(ToString::to_string);
+    let cause = refusal.as_deref().unwrap_or(chain);
+    ApiError::internal(format!("Failed to load model: {}", truncate_error(cause)))
 }
 
 /// The 503 with `Retry-After` and a `load_cooldown` detail, when the error
@@ -1010,7 +1020,7 @@ async fn load_model(
         }
         let chain = format!("{err:#}");
         tracing::error!(model = %full_id, error = %chain, "failed to load model");
-        return Err(load_failure_error(&chain));
+        return Err(load_failure_error(&err, &chain));
     }
     Ok(Json(json!({"status": "loaded"})).into_response())
 }
@@ -1681,7 +1691,7 @@ metadata.description = "echo fixture"
             .expect("client builds");
         let predict = async |inputs: &[InferenceInput]| {
             client
-                .predict("echo/test", "key", 10, -1, None, None, inputs)
+                .predict("echo/test", "key", 10, -1, None, None, None, inputs)
                 .await
                 .expect("predict")
         };
@@ -1767,6 +1777,42 @@ metadata.description = "echo fixture"
         assert_eq!(cached().await, json!({"cache": {}}));
 
         state.manager.shutdown().await;
+    }
+
+    /// The count reaches the dispatcher over HTTP and survives a retry
+    /// when the dispatcher returns the inputs unsent.
+    #[tokio::test]
+    async fn predict_hands_the_dispatcher_the_callers_count_of_items_left() {
+        use super::super::dispatch::{DispatchMsg, Unsent};
+        let (state, base_url, _registry_dir) = spawn_test_server().await;
+        let fallback = super::super::cost::CostDimension::fallback();
+        let mut rx = state
+            .manager
+            .install_dispatcher_for_test("echo/test", fallback, Vec::new());
+        let client = InferenceApiClient::new_with_metadata_cache(base_url, false).unwrap();
+        let inputs = [InferenceInput::new(json!({"text": "hi"}), None)];
+        let predict = client.predict("echo/test", "k", 10, -1, None, None, Some(7), &inputs);
+        let dispatcher = async {
+            for retry in [false, true] {
+                let request = loop {
+                    // The sweeper's liveness check may come first.
+                    if let DispatchMsg::Predict(request) = rx.recv().await.expect("mailbox open") {
+                        break request;
+                    }
+                };
+                assert_eq!(request.remaining_items, Some(7));
+                let result = if retry {
+                    Ok(Vec::new())
+                } else {
+                    Err(anyhow::Error::new(Unsent(request.inputs)))
+                };
+                request.reply.send(result).expect("the caller waits");
+            }
+        };
+        let both = async { tokio::join!(predict, dispatcher) };
+        let joined = tokio::time::timeout(Duration::from_secs(10), both).await;
+        let (answer, ()) = joined.expect("predict reached the dispatcher");
+        answer.expect("answered");
     }
 
     /// The six renderings that mean the request never reached a model, in the
@@ -1916,10 +1962,14 @@ metadata.description = "echo fixture"
     #[tokio::test]
     async fn a_failed_loads_500_carries_the_load_error() {
         let model = "clip/qwen3-vl-embedding-8b";
-        let err = anyhow!(
-            "model {model} needs about 31752 MiB on GPU GPU-c77d, which has \
-             room for 31159 MiB; not loading it"
-        )
+        let err = anyhow::Error::new(crate::inferio::ledger::OversizedLoad {
+            inference_id: model.into(),
+            gpu: "GPU-c77d".into(),
+            needs_mb: 31_752,
+            room_mb: 31_159,
+            refusal_duration: None,
+            host_ram: false,
+        })
         .context(format!("failed to load model {model}"));
         let api = predict_failure_response(err, model).expect_err("a load failure is a plain 500");
         let response = api.into_response();
@@ -1929,6 +1979,7 @@ metadata.description = "echo fixture"
             .expect("body");
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("Failed to load model"), "{body}");
+        assert_eq!(body.matches(model).count(), 1, "{body}");
         assert!(
             body.contains("31752") && body.contains("31159"),
             "both numbers reach the job: {body}"
@@ -1960,6 +2011,7 @@ metadata.description = "kills its worker on predict"
                 60,
                 None,
                 Some(false),
+                None,
                 &[InferenceInput::new(json!({"text": "hi"}), None)],
             )
             .await
@@ -2037,6 +2089,7 @@ metadata.description = "batch size reporter"
                         10,
                         -1,
                         max_batch,
+                        None,
                         None,
                         &[InferenceInput::new(json!(index), None)],
                     )
@@ -2226,6 +2279,7 @@ config.impl_class = "echo_test"
                 -1,
                 None,
                 Some(false),
+                None,
                 &[InferenceInput::new(json!(1), None)],
             )
             .await
@@ -2343,6 +2397,7 @@ metadata.cost.unit = "none"
             knee_units: Some(512),
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             max_units_measured: 1024,
             local_samples: 12,
             ring: Vec::new(),
@@ -2510,6 +2565,7 @@ metadata.cost.unit = "none"
             aggregation: Some(CostAggregation::Count),
             epoch: 1,
             seed_units: Some(8),
+            opening_units: None,
             degraded: false,
             canvas_pixels: None,
             max_tokens: None,

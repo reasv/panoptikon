@@ -219,7 +219,7 @@ pub fn run() {
             choose_relay_folder, choose_relay_mapping_folder, close_relay_mapping_window,
             file_action_commands, set_file_action_commands,
             choose_file_action_application, choose_file_action_test_file, test_file_action,
-            get_server_configuration, set_server_configuration,
+            get_server_configuration, set_server_configuration, setup_accelerator,
             get_search_cache_stats, clear_search_result_cache, set_search_cache_size,
             set_relay_enabled, set_share_cache_max_bytes, clear_share_cache,
             updates::get_update_state, updates::check_for_updates,
@@ -436,7 +436,12 @@ fn on_exit(app: &AppHandle) {
     runtime.shutdown.park_main_thread();
     tauri::async_runtime::block_on(supervised_shutdown(app, "the host"));
     tracing::info!(target: "panoptikon_desktop", "Desktop shell exiting");
-    if let Some(guard) = runtime.log_guard.lock().ok().and_then(|mut guard| guard.take()) {
+    if let Some(guard) = runtime
+        .log_guard
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+    {
         drop(guard);
     }
 }
@@ -908,7 +913,8 @@ pub(crate) async fn open_pending_action(app: &AppHandle) {
     }
 }
 
-/// The control window's anchor for the GPU memory setting (`dist/index.html`).
+/// Anchors in the bundled control window.
+pub(crate) const ACCELERATOR_SETTING: &str = "accelerator";
 pub(crate) const GPU_MEMORY_SETTING: &str = "gpu-memory";
 
 pub(crate) fn show_control_window(app: &AppHandle, focus: bool) -> tauri::Result<()> {
@@ -1111,7 +1117,7 @@ pub(crate) async fn observe_server_progress(app: &AppHandle, line: &str) {
             send_clickable_notification(
                 app,
                 "Panoptikon preparation has started",
-                "First-time preparation is running in the background and may take a while. Click to view progress.",
+                "Python setup is running in the background and may take a while. Click to view progress.",
             );
         }
         Some("Checking the local AI environment…")
@@ -1846,6 +1852,46 @@ async fn set_server_configuration(
     Ok(saved)
 }
 
+/// Only the bundled control window may persist settings and request setup.
+#[tauri::command]
+async fn setup_accelerator(
+    window: WebviewWindow,
+    app: AppHandle,
+    revision: String,
+    accelerator: String,
+    gfx_override: String,
+) -> Result<server_config::ServerConfigurationView, String> {
+    validate_control(&window)?;
+    let supervisor = app.state::<Arc<Supervisor>>();
+    let _guard = supervisor.config_write.lock().await;
+    let snapshot = supervisor.snapshot().await;
+    if !snapshot.local_server_enabled
+        || !matches!(
+            snapshot.state,
+            LifecycleState::Ready
+                | LifecycleState::Degraded(_)
+                | LifecycleState::Failed(_)
+                | LifecycleState::Exited
+        )
+    {
+        return Err("Enable the local Server and wait for startup to finish before setup.".into());
+    }
+    let saved = server_config::save_accelerator(
+        &supervisor.paths.server_root,
+        &supervisor.server_config_path(),
+        &revision,
+        &accelerator,
+        &gfx_override,
+    )
+    .map_err(|error| error.to_string())?;
+    Supervisor::restart_for_setup(app.clone(), &saved.accelerator.value)
+        .await
+        .map_err(|error| {
+            format!("Settings saved, but setup could not start. Reload settings and retry. {error}")
+        })?;
+    Ok(saved)
+}
+
 fn search_cache_http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
@@ -2449,7 +2495,9 @@ pub(crate) async fn supervised_shutdown(app: &AppHandle, origin: &'static str) {
     }
     let supervisor = app.state::<Arc<Supervisor>>().inner().clone();
     supervisor
-        .record(format!("quit requested by {origin}; stopping Relay and Server sidecar"))
+        .record(format!(
+            "quit requested by {origin}; stopping Relay and Server sidecar"
+        ))
         .await;
     if let Some(handle) = runtime.relay_handle.lock().await.take() {
         handle.shutdown().await;
@@ -2803,6 +2851,7 @@ mod tests {
             "test_file_action",
             "get_server_configuration",
             "set_server_configuration",
+            "setup_accelerator",
             "get_search_cache_stats",
             "clear_search_result_cache",
             "set_search_cache_size",

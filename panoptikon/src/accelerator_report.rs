@@ -248,6 +248,14 @@ pub fn assemble_report(
     }
 }
 
+// Read by the Desktop-only status endpoint. The web UI can open the
+// native control window but never supply setup arguments.
+static DESKTOP_NOTICE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub(crate) fn desktop_notice() -> Option<&'static str> {
+    DESKTOP_NOTICE.get().copied()
+}
+
 /// Log via tracing (server / inferio startup).
 pub fn log_report(settings: &Settings) {
     let report = build_report(settings);
@@ -288,6 +296,28 @@ pub fn log_report(settings: &Settings) {
         return;
     }
     let configured = settings.inference_local.python_env.accelerator;
+    if crate::desktop::is_managed() {
+        let local = &settings.inference_local;
+        if local.enabled
+            && local.python.is_none()
+            && local.python_env.auto_setup
+            && let Ok((target, _)) = resolve_accelerator(configured)
+        {
+            if cpu_venv_beside(&report, target) {
+                let _ = DESKTOP_NOTICE.set(accelerator_slug(target));
+                tracing::info!(
+                    "CPU build installed. Open Desktop → Server → Accelerator setup to install {}",
+                    accelerator_slug(target)
+                );
+            } else if configured == Accelerator::Auto && crate::setup::unsupported_rocm_gpu() {
+                let _ = DESKTOP_NOTICE.set("unsupported_rocm");
+                tracing::info!(
+                    "Unsupported AMD GPU. Desktop → Server → Accelerator setup has an advanced HSA_OVERRIDE_GFX_VERSION setting. CPU is the safe default."
+                );
+            }
+        }
+        return;
+    }
     if let Ok((target, evidence)) = resolve_accelerator(configured)
         && cpu_venv_beside(&report, target)
     {

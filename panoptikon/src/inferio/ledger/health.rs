@@ -144,13 +144,11 @@ pub struct GpuBudgetHealth {
     /// `"nvidia-smi"` or `"amdgpu-sysfs"`.
     pub external_source: Option<String>,
     pub external_sample_age_ms: Option<u64>,
-    /// The admission budget: `min(total × cap_fraction, room − external −
-    /// reserve_mb − the charges and load reservations of the other devices
-    /// sharing the RAM)`, an APU's only beyond the carve-out it can still
-    /// use. The room is `total`; on an APU's RAM side carve-out plus host
-    /// RAM, of which the reserve withholds at most the deliverable RAM.
+    /// Admission budget after reserving space within both the configured
+    /// partition and physical memory. External usage and RAM-domain peers
+    /// reduce physical room. An APU can still use its dedicated carve-out.
     pub limit_mb: u64,
-    /// The reserve applied to this GPU on top of `external_mb`.
+    /// Reserve for whichever limit binds, in MiB.
     pub reserve_mb: u64,
     /// `"user_margin"` (configured, uncapped), `"capped_default"` (default
     /// fraction, clamped), `"gpu_floor"` (3 % of the card, at most 1 GiB,
@@ -241,8 +239,8 @@ pub struct LedgerWorkerHealth {
     pub retest_after_windows: u32,
     /// Shape ceiling from `index_limit` clamps: caps `unit_budget`; runtime-only.
     pub shape_ceiling_units: Option<u64>,
-    /// Half the batch a replica of this model was running here when its
-    /// process died mid-window: caps `unit_budget` until the server restarts.
+    /// Temporary limit after a likely memory kill. Starts at half the lost
+    /// budget, then doubles for two clean windows before it is removed.
     pub death_cap_units: Option<u64>,
     /// The batch a macOS paging episode left: caps `unit_budget` until clean
     /// full windows double it back to the batch size admitted at normal

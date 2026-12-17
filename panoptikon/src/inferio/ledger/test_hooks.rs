@@ -3,6 +3,10 @@
 use super::*;
 
 impl VramLedger {
+    pub(in crate::inferio) fn remaining_items_for_test(&self, worker: u64) -> Option<u64> {
+        self.lock().workers.get(&worker)?.remaining_items
+    }
+
     /// One (model, GPU)'s anchor, fit samples and fit, for assertions.
     #[cfg(test)]
     pub(crate) fn calibration_state(
@@ -81,6 +85,7 @@ impl VramLedger {
             .collect();
         Arc::new(Self {
             budgets: budgets.into(),
+            death_verdict_lapse: DEATH_VERDICT_LAPSE,
             profiles,
             state: StdMutex::new(LedgerState {
                 // On for the MPS fixtures; inert on other test GPUs.
@@ -290,6 +295,7 @@ impl VramLedger {
         let back = |at: Option<Instant>| at.and_then(|at| at.checked_sub(by));
         entry.last_grant_settled_at = back(entry.last_grant_settled_at);
         entry.last_trim_at = back(entry.last_trim_at);
+        entry.last_pressure_trim_at = back(entry.last_pressure_trim_at);
     }
 
     /// Age every death verdict by `by`.

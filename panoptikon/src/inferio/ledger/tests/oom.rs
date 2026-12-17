@@ -89,9 +89,35 @@ fn death_cap(ledger: &Arc<VramLedger>) -> Option<u64> {
     ledger.health()[0].workers[0].death_cap_units
 }
 
-/// A worker that dies whenever its batch reaches 32 units dies once: the
-/// model is then held at half that batch, where without the cap the next
-/// replica runs 32 again and dies again, window after window.
+#[test]
+fn a_retry_after_a_kill_needs_two_full_clean_windows_before_growing_again() {
+    let ledger = cpu_ledger(no_margin());
+    let (_, first) = cpu_replica(&ledger);
+    let lost = first.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(lost.grant().unit_budget, 4);
+    lost.finish(WindowOutcome::WorkerDied);
+    drop(first);
+
+    let (handle, admission) = cpu_replica(&ledger);
+    for _ in 0..RETEST_WINDOWS {
+        assert_eq!(measured_window(&handle, &admission, 2), 2);
+    }
+    assert_eq!(death_cap(&ledger), Some(4));
+    assert_eq!(measured_window(&handle, &admission, 4), 4);
+    assert_eq!(death_cap(&ledger), Some(4));
+    // The ordinary ratchet now permits eight. A short queue cannot
+    // authorize an intermediate retry or count as a second confirmation.
+    assert_eq!(
+        queued_window_at_the_rate(&handle, &admission, 3, |_| 1.0),
+        2
+    );
+    assert_eq!(death_cap(&ledger), Some(4));
+    assert_eq!(measured_window(&handle, &admission, 4), 4);
+    assert_eq!(death_cap(&ledger), None);
+    assert_eq!(measured_window(&handle, &admission, 8), 8);
+}
+
+/// A repeated kill at 32 units doubles the wait for the next retry.
 #[test]
 fn a_death_mid_window_caps_the_model_at_half_the_batch_that_died() {
     const FATAL: u64 = 32;
@@ -121,9 +147,18 @@ fn a_death_mid_window_caps_the_model_at_half_the_batch_that_died() {
         // The model is reloaded: a new replica, the same calibration.
         replica = cpu_replica(&ledger);
     }
-    assert_eq!(deaths, 1, "{sizes:?}");
+    assert_eq!(deaths, 2, "{sizes:?}");
     assert_eq!(sizes[..4], [4, 8, 16, 32], "{sizes:?}");
-    assert!(sizes[4..].iter().all(|units| *units == 16), "{sizes:?}");
+    let retry = 4 + RETEST_WINDOWS as usize;
+    assert!(
+        sizes[4..retry].iter().all(|units| *units == 16),
+        "{sizes:?}"
+    );
+    assert_eq!(sizes[retry], 32);
+    assert!(
+        sizes[retry + 1..].iter().all(|units| *units == 16),
+        "retry wait doubles: {sizes:?}"
+    );
     assert_eq!(ledger.health()[0].workers[0].unit_budget, 16);
 
     // A shape ceiling under the cap binds in its place: the smaller rules.
@@ -195,11 +230,9 @@ fn repeated_deaths_halve_the_cap_down_to_one_unit() {
     assert_eq!(caps, [32, 16, 8, 4, 2, 1, 1]);
 }
 
-/// A window the queue sized says nothing about the batch the model can run:
-/// its death sets no cap, whether the unit is an item or a pixel. A full
-/// window that dies still caps at half.
+/// A possible memory kill also limits a batch shortened by the queue.
 #[test]
-fn a_death_in_a_window_the_queue_sized_sets_no_cap() {
+fn a_memory_kill_caps_the_window_that_ran_even_on_a_short_queue() {
     let megapixel = CostDimension {
         unit: CostUnit::Pixel,
         aggregation: Some(CostAggregation::Sum),
@@ -238,7 +271,17 @@ fn a_death_in_a_window_the_queue_sized_sets_no_cap() {
         let token = admission.request_grant(short, None, 1, 0).expect("granted");
         assert_eq!(token.grant().unit_budget, short, "the request's own size");
         token.finish(WindowOutcome::WorkerDied);
-        assert_eq!(death_cap(&ledger), None, "{short} units");
+        assert_eq!(
+            death_cap(&ledger),
+            Some((short / 2).max(1)),
+            "{short} units"
+        );
+        // Exercise the independent memory-cut and full-window cases below.
+        ledger
+            .lock()
+            .calibration
+            .values_mut()
+            .for_each(|cal| cal.death_cap_units = None);
         drop(admission);
         if per_mb > 1 {
             continue;
@@ -322,21 +365,34 @@ fn three_deaths_in_a_row_at_one_unit_condemn_the_model() {
         ("g/a", "CPU")
     );
     assert!(cpu.was_condemned("g/a", "CPU"));
+}
 
-    // On private memory with no host RAM booked a death teaches nothing.
+/// Even a model without a reported device footprint must respect the
+/// crash cooldown. It should need no reservation once the cooldown lapses.
+#[tokio::test]
+async fn crashes_stop_reloads_even_without_a_reported_footprint() {
     let ledger = ledger(100_000, no_margin());
-    for _ in 0..(2 * OOM_WINDOWS_AT_FLOOR) {
-        let handle = loaded(Some(1000), Some(0));
+    for strike in 1..=OOM_WINDOWS_AT_FLOOR {
+        let handle = loaded(None, Some(0));
         let admission = ledger
-            .register_worker("g/a", item_cost(1), &handle, None)
-            .expect("admitted");
+            .register_worker("g/a", item_cost(16), &handle, None)
+            .unwrap();
         push_memory(&handle, 60_000, 0);
-        let token = admission
-            .request_grant(u64::MAX, None, 1, 0)
-            .expect("granted");
-        assert!(token.finish(WindowOutcome::WorkerDied).is_none());
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert_eq!(token.grant().unit_budget, 16);
+        let verdict = token.finish(WindowOutcome::WorkerCrashed);
+        assert_eq!(verdict.is_some(), strike == OOM_WINDOWS_AT_FLOOR);
+        assert_eq!(ledger.health()[0].workers[0].deflation, 0);
     }
-    assert!(!ledger.was_condemned("g/a", GPU));
+    assert!(ledger.was_condemned("g/a", GPU));
+    let load = || ledger.reserve_load("g/a", item_cost(16), GPU, None);
+    assert!(
+        load()
+            .await
+            .is_err_and(|failure| failure.refusal_duration.is_some())
+    );
+    ledger.age_death_verdicts_for_test(DEATH_VERDICT_LAPSE);
+    assert!(load().await.unwrap().is_none());
 }
 
 /// A fresh CPU replica of `g/a` with RAM to spare whose one window of
@@ -357,40 +413,43 @@ fn seed_window(
         .finish(outcome)
 }
 
-/// A verdict reached by deaths says the worker died, with no memory figure,
+/// A verdict reached by deaths gives no memory figure
 /// and refuses loads for [`DEATH_VERDICT_LAPSE`] only. The strike count
 /// outlives it: the next death at one unit refuses the model again at once,
 /// and a clean window clears everything.
 #[tokio::test]
-async fn a_verdict_reached_by_deaths_says_so_and_lapses() {
+async fn a_verdict_reached_by_deaths_lapses() {
     let mut ledger = cpu_ledger(no_margin());
     Arc::get_mut(&mut ledger).unwrap().probe_external = false;
+    let lapse = Duration::from_secs(60);
+    Arc::get_mut(&mut ledger).unwrap().death_verdict_lapse = lapse;
     let died = || seed_window(&ledger, 1, WindowOutcome::WorkerDied);
     let load = || ledger.reserve_load("g/a", item_cost(1), "CPU", None);
     assert!(died().is_none() && died().is_none());
     let verdict = died().expect("the third death in a row");
-    assert!(verdict.died);
+    assert!(verdict.refusal_duration.is_some());
     assert_eq!(verdict.needs_mb, 0);
 
     let refusal = load().await.err().expect("refused");
-    assert!(refusal.died);
+    assert!(refusal.refusal_duration.is_some());
     assert_eq!(refusal.needs_mb, 0);
     for text in [verdict.to_string(), refusal.to_string()] {
+        assert!(text.contains("60 s"), "{text}");
         assert!(
-            text.contains("died 3 times in a row running a single item on GPU CPU"),
+            text.contains("failed 3 times in a row on device CPU"),
             "{text}"
         );
         assert!(!text.contains("MiB") && !text.contains("memory"), "{text}");
     }
 
-    ledger.age_death_verdicts_for_test(DEATH_VERDICT_LAPSE - Duration::from_secs(1));
+    ledger.age_death_verdicts_for_test(lapse - Duration::from_secs(1));
     assert!(load().await.is_err(), "one second short");
     ledger.age_death_verdicts_for_test(Duration::from_secs(1));
     assert!(load().await.is_ok(), "one attempt");
     assert!(!ledger.was_condemned("g/a", "CPU"));
 
     // Still at three strikes: one more death refuses it for another term.
-    assert!(died().is_some_and(|verdict| verdict.died));
+    assert!(died().is_some_and(|verdict| verdict.refusal_duration.is_some()));
     assert!(load().await.is_err());
 
     // A clean window clears the verdict and the count.
@@ -401,17 +460,19 @@ async fn a_verdict_reached_by_deaths_says_so_and_lapses() {
     assert!(load().await.is_ok());
 }
 
-/// Only a death at one unit is a strike, and only a death passes the count
-/// to the next replica: a replica that struck out-of-memory errors and was
+/// Any fatal window counts toward a crash loop. Ordinary device errors stay local
+/// to a replica. A replica that struck out-of-memory errors and was
 /// then replaced leaves none behind.
 #[test]
-fn a_death_at_two_units_and_a_replaced_replicas_errors_leave_no_strike() {
+fn repeated_deaths_count_across_sizes_but_device_errors_stay_local() {
     let died = WindowOutcome::WorkerDied;
     let cpu = cpu_ledger(no_margin());
-    assert!(seed_window(&cpu, 2, died).is_none(), "two units: no strike");
+    assert!(
+        seed_window(&cpu, 2, died).is_none(),
+        "first death at two units"
+    );
     let key = ("g/a".to_owned(), "CPU".to_owned());
     assert_eq!(cpu.lock().calibration[&key].death_cap_units, Some(1));
-    assert!(seed_window(&cpu, 2, died).is_none(), "the first strike");
     assert!(seed_window(&cpu, 2, died).is_none(), "the second");
     assert!(seed_window(&cpu, 2, died).is_some(), "the third");
 
@@ -981,6 +1042,7 @@ fn a_typed_out_of_memory_class_deflates_without_corroboration() {
         .record_measurements(vec![BatchMeasurement {
             oom: true,
             oom_class: Some(OomClass {
+                host_ram: false,
                 source: OOM_SOURCE_TYPED.to_owned(),
                 exception: "torch.OutOfMemoryError".to_owned(),
                 free_mb_at_failure: Some(granted_mb * 10),
@@ -1012,6 +1074,7 @@ fn a_message_pattern_class_deflates_only_when_the_gpu_was_tight() {
         .record_measurements(vec![BatchMeasurement {
             oom: true,
             oom_class: Some(OomClass {
+                host_ram: false,
                 source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
                 exception: "RuntimeError".to_owned(),
                 free_mb_at_failure: Some(granted_mb.saturating_mul(20)),
@@ -1037,6 +1100,7 @@ fn a_message_pattern_class_deflates_only_when_the_gpu_was_tight() {
         .record_measurements(vec![BatchMeasurement {
             oom: true,
             oom_class: Some(OomClass {
+                host_ram: false,
                 source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
                 exception: "RuntimeError".to_owned(),
                 free_mb_at_failure: Some(granted_mb / 2),
@@ -1069,6 +1133,7 @@ fn a_measurement_with_no_class_is_trusted_as_it_always_was() {
         room_bound: false,
         peak_occupants: 0,
         queue_bound: false,
+        user_bound: false,
         byte_bound: false,
         ram_mb: 0,
         ram_bound: false,
@@ -1085,6 +1150,7 @@ fn a_measurement_with_no_class_is_trusted_as_it_always_was() {
             oom_verdict(
                 &BatchMeasurement {
                     oom_class: Some(OomClass {
+                        host_ram: false,
                         source: source.to_owned(),
                         exception: "torch.OutOfMemoryError".to_owned(),
                         free_mb_at_failure: Some(90_000),
@@ -1102,6 +1168,7 @@ fn a_measurement_with_no_class_is_trusted_as_it_always_was() {
         oom_verdict(
             &BatchMeasurement {
                 oom_class: Some(OomClass {
+                    host_ram: false,
                     source: "some_future_tier".to_owned(),
                     exception: "X".to_owned(),
                     free_mb_at_failure: Some(90_000),
@@ -1116,6 +1183,7 @@ fn a_measurement_with_no_class_is_trusted_as_it_always_was() {
     );
     let pattern = BatchMeasurement {
         oom_class: Some(OomClass {
+            host_ram: false,
             source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
             exception: "RuntimeError".to_owned(),
             free_mb_at_failure: None,
@@ -1165,6 +1233,7 @@ fn an_mps_ceiling_failure_is_not_vetoed_by_the_ram_beside_it() {
         room_bound: false,
         peak_occupants: 0,
         queue_bound: false,
+        user_bound: false,
         byte_bound: false,
         ram_mb: 0,
         ram_bound: false,
@@ -1174,6 +1243,7 @@ fn an_mps_ceiling_failure_is_not_vetoed_by_the_ram_beside_it() {
     let refused = |free_mb_at_failure: u64| BatchMeasurement {
         oom: true,
         oom_class: Some(OomClass {
+            host_ram: false,
             source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
             exception: "RuntimeError".to_owned(),
             free_mb_at_failure: Some(free_mb_at_failure),
@@ -1214,6 +1284,7 @@ fn an_out_of_memory_negative_names_the_tier_that_classified_it() {
         .record_measurements(vec![BatchMeasurement {
             oom: true,
             oom_class: Some(OomClass {
+                host_ram: false,
                 source: OOM_SOURCE_TYPED.to_owned(),
                 exception: "torch.OutOfMemoryError".to_owned(),
                 free_mb_at_failure: Some(512),
@@ -1256,6 +1327,7 @@ fn a_message_pattern_negative_says_whether_the_gpu_corroborated_it() {
     let pattern = |free_mb_at_failure: Option<u64>| BatchMeasurement {
         oom: true,
         oom_class: Some(OomClass {
+            host_ram: false,
             source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
             exception: "RuntimeError".to_owned(),
             free_mb_at_failure,
@@ -1403,6 +1475,7 @@ fn a_tier_stated_as_an_empty_string_still_names_something() {
         .record_measurements(vec![BatchMeasurement {
             oom: true,
             oom_class: Some(OomClass {
+                host_ram: false,
                 source: String::new(),
                 exception: String::new(),
                 free_mb_at_failure: None,

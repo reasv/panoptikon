@@ -206,12 +206,11 @@ class EasyOCRModel(InferenceModel):
         use_gpu = self.gpu and self.devices[0].type == "cuda"
         # ROCm/HIP: EasyOCR's CRAFT detector hits MIOpen GEMM paths that warn
         # IsEnoughWorkspace (ptr=0) and can stall for tens of seconds per unique
-        # shape under default HYBRID find. Prefer a single device string over
-        # bool True so DataParallel still gets one GPU; quantize only applies
-        # on CPU in EasyOCR so leave it as configured.
+        # shape under default HYBRID find. EasyOCR uses DataParallel even
+        # with a device string. The worker's visibility mask limits it to
+        # the assigned GPU, which appears as device 0 inside the worker.
         hip = bool(getattr(torch.version, "hip", None))
         if use_gpu and hip:
-            # Single-device string avoids multi-GPU DataParallel fan-out.
             gpu_arg: bool | str = "cuda:0"
             if self.verbose:
                 logger.info(

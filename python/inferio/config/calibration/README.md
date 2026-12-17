@@ -130,11 +130,34 @@ them the same way by construction:
 | `apple-m3` | MPS: the chip family from the CPU brand string (`Apple M3 Max` → `apple-m3`) |
 | `cpu` | A RAM-priced host |
 
-On CUDA and ROCm the host can name the architecture from facts the inventory
-already holds, so a stored profile prices even the first load of a run. On MPS
-and CPU only a loaded worker can answer, so those hosts learn it from the
-first load report on the card, and the load before it is priced from the
-conservative constant.
+On CUDA, ROCm and recognized Apple chips, the inventory can name the
+architecture before the first load. The CPU and unknown devices rely on
+the first worker report.
+
+Qwen3-VL image epoch 4 and text epoch 5 enable sliced SDPA on Metal.
+The bundled CUDA rows carry forward unchanged measurements because that
+backend still runs the original attention code.
+
+The M3 weight footprints in `apple-m3-macos-mps.toml` come from the
+October 3, 2026 M3 Max image and text runs at `74276dc7` with Qwen3-VL
+Embedding 2B and 8B in fp32. Those runs predated slicing. Do not copy
+their slopes. A short-text fit underpriced one 8,192-token request by
+a factor of eleven.
+
+The 2B text row comes from the December 17 M3 Max run with sliced
+attention at text epoch 5. The gateway measured ten distinct sizes
+from 152 to 8,192 units. The largest allocated peak above load was
+898 MiB. The profile includes the measured anchor and allocated-memory
+fit so the first long request can be checked against room. It omits
+the local sample ring and working size.
+
+The same day, the gateway measured 13 distinct text sizes up to
+8,192 tokens on the 8B model and seven image sizes from 65,536 to
+1,841,449 pixels on each model. These runs used the M3 Max, fp32,
+torch 2.7.1 and sliced attention. The largest sampled tensor growth
+was 1,675 MiB for 8B text, 806 MiB for 2B images and 962 MiB for
+8B images. The rows retain the fitted slope, residual and measured
+reach. The worker pads text-only inputs on Metal in 64-token steps.
 
 `gpu` is the SKU name, kept as **provenance** and ignored by matching. It is
 the display name too, so `GET /api/inference/health` prints it. On ROCm it is

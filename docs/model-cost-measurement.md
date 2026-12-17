@@ -72,10 +72,9 @@ the ceiling — take the **worst** of a size's two repeats.
 
 ## 4. Choose `seed_units`
 
-The seed is the first-touch batch on unknown hardware, so it is a fixed budget
-of first-touch growth, B = 2048 MiB (`SEED_BUDGET_MB` in
-`panoptikon/src/inferio/cost.rs`; the ledger prices a model's first batch
-beside other replicas with it, so the two must stay the same number):
+The seed sets the initial price per unit and the default batch target on
+unknown hardware. Derive it from a fixed growth budget of B = 2048 MiB
+(`SEED_BUDGET_MB` in `panoptikon/src/inferio/cost.rs`).
 
 ```
 seed_units = max(1, floor(B / slope))
@@ -106,6 +105,19 @@ One worked example per unit, from a measured sweep:
 If the derived value equals the id's group `seed_units`, write nothing: the
 group default already says it. A `unit = "none"` model takes no seed.
 
+### Optional `metadata.cost.opening_units`
+
+Set this positive integer to give a discrete GPU a different initial batch
+target in the same units. A local or shipped working size takes precedence.
+A cost estimate alone leaves the target in force. CPU and unified-memory
+devices always use the seed when they lack a working size.
+
+For example, Florence 2 targets 16 items on a discrete GPU and keeps a seed
+of 4. The design price remains 2048 / 4 = 512 MiB per item. With no measured
+batch or usable fit, the first grant stays at or below 4 items. Each clean
+measurement then allows up to twice the largest measured batch as the
+replica works toward 16. Memory limits and cold-start item caps still apply.
+
 ## 5. Choose the per-item cap: `canvas_pixels` (`pixel`) or `max_tokens` (`token`)
 
 Only a `pixel`-priced model has a canvas: the largest number of decoded pixels
@@ -132,17 +144,17 @@ ships in its downloaded config, so the load report is what states it.
 **A declared cap obliges the impl** to bound its own batch tensor to that area
 or that window per item before it pads — check that before declaring one.
 Declaring or changing either re-denominates what one unit *is*, so bump
-`metadata.cost.epoch` in the same commit. Changing only `seed_units` does not:
-the seed is where a ramp starts, not a price.
+`metadata.cost.epoch` in the same commit. Changes to `seed_units` or
+`opening_units` alone preserve the unit and need no epoch bump.
 
 ## 6. Where each key goes
 
-`unit`, `aggregation`, `epoch`, `seed_units`, `canvas_pixels` and `max_tokens`
+`unit`, `aggregation`, `epoch`, `seed_units`, `opening_units`, `canvas_pixels` and `max_tokens`
 all live under `[group.G.metadata.cost]`, overlaid key by key by a
 `metadata.cost.<key>` line on the id. Put a figure on the **group** when it is
 true of the whole group, on the **id** when it deviates. `seed_units`,
-`canvas_pixels` and `max_tokens` are scale-bound: an id that redeclares `unit`
-inherits none of them and must state its own.
+`opening_units`, `canvas_pixels` and `max_tokens` depend on the unit. An id
+that changes `unit` inherits none of these figures.
 
 ## 7. Record it, then test
 

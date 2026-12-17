@@ -58,7 +58,7 @@ on the wire:
 | `free_source` | a measurement map | which driver produced that reading |
 | `clamped` | a measurement map | `{from_units, to_units, free_mb}`, present only when the clamp shrank this batch |
 | `clamped.reason` | a measurement map | `"index_limit"` when what shrank the batch was an impl's **shape ceiling** rather than the memory clamp. Additive: **absent means the memory clamp**, so an older orchestrator reads every `clamped` exactly as before |
-| `oom_class` | a measurement map | `{source, exception, free_mb_at_failure, device}`, present only beside `oom: true` |
+| `oom_class` | a measurement map | `{source, exception, free_mb_at_failure, device, host_ram?}`, present only beside `oom: true` |
 
 The two value changes, on keys that are not new:
 
@@ -187,15 +187,17 @@ ignores them per the unknown-key rule and behaves exactly as before.
 
 | key | meaning |
 |---|---|
+| `max_input_units` | optional upper limit for one input on Metal, in the same units as `unit_budget`. Absent or nil disables the check. Zero means no input fits. |
 | `unit_budget` | how many cost-dimension units one GPU batch may contain. The packing currency; the worker prices its decoded inputs in the declared `unit` and packs greedily up to this number |
 | `mb` | the MB the orchestrator has reserved out of the GPU's headroom for this window. The worker never spends against this directly — it is the reference for the **defensive clamp**: if live free memory *plus the worker's own releasable pool* has fallen below it, the batch is shrunk in proportion (of the part above `fixed_mb`) and rounded to nearest (shrink-only; the grant is never exceeded) |
 | `unit` | `"item"` \| `"pixel"` \| `"token"` \| `"audio-second"` — the model's declared cost dimension |
 | `aggregation` | `"count"` \| `"sum"` \| `"max-times-count"` — how per-item units combine into batch units |
-| `user_cap_items` | optional per-request cap on **item count** per batch (the user-facing "max batch size"). Never converted to units; enforced as an additional bound at pack time |
+| `user_cap_items` | optional per-request cap on **item count** per batch (the user-facing "max batch size"). Enforced at pack time. Also bounds the reservation for count-priced models. One item can require many pixels or tokens, so those unit budgets stay separate |
 | `fixed_mb` | the part of `mb` a batch costs whatever its size (the fitted cost's intercept); 0 before the cost is fitted, and absent from an older orchestrator, which means 0. The clamp scales only the rest: `unit_budget × (spendable − fixed_mb) / (mb − fixed_mb)`. What the worker still holds allocated since its load, up to `fixed_mb`, counts as spendable, because the batch does not allocate it again |
 | `ram_reserve_mb` | free host RAM the orchestrator keeps for the rest of the machine: the reserve of the grant's device when that device is host RAM (the CPU device, an APU, or the Mac GPU against `hw.memsize`), otherwise the CPU device's reserve for a RAM booking. The clamp counts free RAM only above it. 0 on a grant neither priced nor booked in host RAM |
 | `keep_pool` | `true` only at macOS warning: free RAM below `ram_reserve_mb` then comes out of new memory only, and the pool the replica holds is kept, in the grant and in an MPS worker's clamp until its reading shows macOS paging. When `false` or absent (an older orchestrator) that deficit comes off the pool |
-| `ram_mb` | host RAM a CUDA or ROCm worker's window may add to its resident set: its booking on the CPU device less the growth it already holds. 0 when nothing is booked. The clamp scales the batch by `(free RAM − ram_reserve_mb) / ram_mb` as well, and the batch runs at the smaller of the two budgets |
+| `ram_mb` | host RAM a CUDA or ROCm worker's window may add to its resident set: its booking on the CPU device less the growth it already holds. 0 when nothing is booked. The batch runs at the smaller of the device and host budgets |
+| `ram_fixed_mb` | size-independent part of `ram_mb`, including first-window startup, rounded up to MiB. Resident growth already credited against the booking reduces this part first. Defaults to 0 for older grants. If spendable host RAM falls below the booking, subtract this fixed part from both amounts before scaling the unit budget. Round down with a one-unit minimum. If the fixed part alone uses the booking, shrink to one unit on a shortfall |
 | `max_tokens` | **new (2026-09-06)**: the model's *sequence window* — the most tokens of one input that ever occupy the GPU at once, whatever the input's length. Integer tokens; nil when there is none; meaningful only for a `token`-priced model. When present the worker prices every input at `min(raw_tokens, max_tokens)` before packing. Resolved and denominated exactly as `canvas_pixels` is, and on the same both-sides rule |
 | `canvas_pixels` | **new (2026-09-04)**: the model's *canvas* — the largest number of decoded pixels one input can actually cost it, whatever resolution the input was submitted at. Integer pixels; nil when there is none; meaningful only for a `pixel`-priced model. When present the worker prices every input at `min(raw_pixels, canvas_pixels)` before packing. It is the figure the orchestrator resolved for this model — `metadata.cost.canvas_pixels` from the registry, else the canvas the worker itself reported on its `load` response — and it is what the orchestrator's *own* window pricing used, so both sides denominate one quantity |
 
@@ -397,11 +399,13 @@ impl having cut it (`looks_like_index_limit`, which also matches an MPS array
 over 2^32 bytes before macOS 15) does not fail the window: the harness
 reports it unpriced and without `oom`, and runs the rest of the window at
 half its items. The first batch that ran whole after a split, below the
-smallest batch that failed, with no absorbed OOM and no other clamp, carries
-one `clamped` map for the window: its `to_units` is the largest batch in this
+smallest batch that failed, with no absorbed OOM and no clamp that cut it,
+carries the split's `clamped` map. A batch strictly below a reduced memory
+budget can carry it. Its `to_units` is the largest batch in this
 window that ran whole below the smallest batch that failed, 0 when none did;
 its `from_units` is that smallest failed batch. A window that fails on such
-an error reports no clamp.
+an error drops every shape clamp, including preflight and impl cuts. Each
+affected measurement retains its own original device or host RAM clamp, if any.
 
 **The easyOCR ceiling in full**, since it is the worked example a second impl
 would copy. The canvas comes first: `easyocr.imgproc.resize_aspect_ratio`
@@ -508,7 +512,13 @@ reading only (`spendable = VRAM free + min(GTT free, max(RAM − reserve, 0)) +
 pool`), so where GTT is short it withholds nothing. A discrete GPU worker's own
 free reading is the device's and has no reserve taken from it; its host RAM is
 checked separately against `grant.ram_mb`, and a batch that check shrank
-reports `clamped.reason = "host_ram"`. Uncredited, the
+reports `clamped.reason = "host_ram"`. Above the reserve, this check credits
+growth since the start of this window still resident both after a successful
+batch and immediately before the next batch. Credit never exceeds the booking
+and requires both RSS measurements. Reuse is an estimate because live outputs
+can also contribute to RSS. At or below the reserve there is no credit.
+
+Uncredited, the
 clamp shrank 120 of 123 batches per job on an M3 Max holding 20–47 GiB of
 pool, scattered the cost fit and cost 5.5–7.3 % of throughput; on a 24 GiB
 card an 84 MiB gap on a 23 557 MiB pre-fit grant floored a 2-unit budget to 1
@@ -537,8 +547,26 @@ in the original input order: bucketed packing reorders items internally
 (`max-times-count` models pack similarly-sized neighbours together), and the
 orchestrator splits outputs back per request by position.
 
-A batch is never smaller than one item. A single item over budget goes
-through alone; `run_with_oom_retry` inside the impl remains the backstop.
+A single input above `unit_budget` normally runs alone. The server
+reserves for the largest estimated input within the available device
+and host limits. On Metal, once a token or pixel model has a fit,
+`max_input_units` gives the size that could fit in the entire room.
+The worker checks each price after applying the sequence or canvas cap.
+An input above this limit receives a `transient` error in its output
+slot. It never runs and contributes no measurement. A refusal of every
+input returns the aligned errors and an empty measurement list. Older
+workers ignore the field. The estimate can still miss a peak.
+
+On Metal, the server reserves extra room for a single dense text input
+when the registry specifies a token cap. The worker can refine the byte
+estimate using an implementation's `processed_tokens(inputs)` method.
+Each returned count includes the prompt, truncation and padding. A
+missing count leaves the estimate unchanged. The larger value governs
+the single-input check, padded batch size and measurements, including
+measurements before a fit exists. Qwen3-VL counts text-only inputs this
+way and pads them on the right in steps of 64 when the context size
+permits it. The padding mask keeps these extra positions out of the
+embedding. Mixed image and text inputs keep the original price.
 
 `ok` payloads:
 
@@ -1103,17 +1131,18 @@ A measurement map describes one GPU batch the worker actually ran:
 | `regrow_mb` | **new**: pool MiB the **first** batch after a release grew back, `peak_reserved_mb − reserved_before_mb`. Absent on every other batch, and after a release that returned nothing. The `cudaMalloc`s happen inside `predict`, so this batch's `duration_ms` *contains* the re-grow and is not a measurement of it |
 | `regrow_after` | **new**: which release the re-grow followed — `"trim"` (the orchestrator asked), `"shrink"` (this worker's own reactive rule), or on a host whose driver spills to system memory `"growth"` (released before a batch larger than every batch since the last release) or `"spill"` (released after a `spilled` batch). Present with `regrow_mb`. Each is a different population with a different remedy; the orchestrator reports only `"trim"` |
 | `trimmed` | `true` on the **first** measurement of a window the worker's reactive shrink released the allocator pool before (see "Reactive shrink and trim"). Advisory: it explains why this batch grew the pool from (near) nothing and why its throughput is not comparable to the previous window's. Absent/false normally |
-| `oom_class` | **new 2026-09-04**: present exactly when `oom` is `true`, as `{source, exception, free_mb_at_failure, device}` — *why* the harness called this an out-of-memory condition, so the orchestrator can trust a structural signal and corroborate a textual one instead of guessing from a message it never sees. Absent when `oom` is absent, and **absent means the worker saw no out-of-memory condition**, including on a batch that failed for some other reason: the orchestrator must not deflate on such a failure |
+| `oom_class` | **new 2026-09-04**: present exactly when `oom` is `true`, as `{source, exception, free_mb_at_failure, device, host_ram?}` — *why* the harness called this an out-of-memory condition, so the orchestrator can trust a structural signal and corroborate a textual one instead of guessing from a message it never sees. Absent when `oom` is absent, and **absent means the worker saw no out-of-memory condition**, including on a batch that failed for some other reason: the orchestrator must not deflate on such a failure |
 | `free_mb` | **new 2026-09-04**: driver-reported free memory on the worker's GPU, read immediately **before** this batch ran — the very sample the defensive clamp compares against `grant.mb`, reported rather than discarded. Absent when nothing could be read, and absent on the grantless compatibility path, which takes no pre-batch reading |
 | `free_source` | **new 2026-09-04**: which driver produced `free_mb`, from the same vocabulary a memory sample's `free_source` uses (`"nvml"`, `"amdgpu-sysfs"`, `"mps"`, `"ram"`, `"torch"`). Present exactly when `free_mb` is |
 | `gtt_free_mb` / `ram_available_mb` | the two terms of an APU's GTT clamp, exactly as a memory sample carries them and from the same read as `free_mb`. Present exactly when that reading is GTT-inclusive |
 | `ram_total_mb` / `ram_available_mb` | **new 2026-09-07**: the RAM domain `free_mb` was clipped from, exactly as a memory sample carries it and from the **same counter read** as `free_mb` itself. Present exactly when `free_source` is `"mps"`. Without it a per-batch reading was priced down the orchestrator's no-basis fallback while the response-level sample beside it took the RAM branch — the same instant, two prices, `hw.memsize - recommended_max_memory()` apart (8 192 MiB on the M3 Max) |
 | `clamped` | **new 2026-09-04**: present only when this batch actually ran **smaller** than its granted budget, as `{from_units, to_units, free_mb}` — the granted per-batch unit budget, what it was shrunk to, and the free reading taken before the batch. Absent on every batch that ran at its granted budget. **Extended** with an optional fourth key, `reason`: `"index_limit"` when what shrank the batch was an impl's shape ceiling (`max_batch_for`, or the impl's own equivalent inside `predict` — see "Memory grants") rather than the defensive memory clamp, and `"host_ram"` when a GPU worker's batch was shrunk by free host RAM against `grant.ram_mb`, which the orchestrator treats as the memory clamp. `reason` is **additive and absent by default**, and absent means the memory clamp, so nothing an older orchestrator reads changes. When both bound the same batch, one map spans them: `from_units` is the granted budget, `to_units` is what ran, and `reason` names the constraint that set `to_units`. `free_mb` is **optional**: the memory clamp always has the reading that decided it, but a shape ceiling is decided by the batch's shapes and carries one only when the worker happened to have taken it |
 
-`oom_class` has four keys:
+The fields of `oom_class` are listed below.
 
 | key | meaning |
 |---|---|
+| `host_ram` | Optional boolean, false when absent. True for a host allocation failure (Python `MemoryError`, CPU allocator wording or the host marker) only when all OOM evidence, including absorbed retries, points to host RAM. Device failures take priority. |
 | `source` | `"typed_exception"` — the failure *was* an allocator exception the worker could name by type (`torch.OutOfMemoryError`, which is the same class on CUDA and on HIP builds, or the interpreter's own `MemoryError` for host RAM). Structural: no text was consulted, and the orchestrator can act on it alone. `"marker"` — an `INFERENCE_OOM_*` marker raised by the impl helper (`inferio.impl.utils.run_with_oom_retry` gives up at a single item), or that helper's halving counter moving inside the call. Also structural: the marker is our own code stating a classification it made from a typed exception one frame lower. `"message_pattern"` — none of the above matched and the text was **driver-shaped**, by one of three rules, all matched case-insensitively: a listed allocator/driver string that never says "out of memory" in the first place (`mps backend out of memory`, `enforce fail at alloc_cpu.cpp`, `cublas_status_alloc_failed`, `cudnn_status_alloc_failed`, `cusolver_status_alloc_failed`, `cusparse_status_alloc_failed`, `cufft_alloc_failed`, `cudaerrormemoryallocation`, `hiperroroutofmemory`, `hiperrormemoryallocation`); the pair `defaultcpuallocator` + `allocate memory`; or the words **`out of memory` together with a device-API token as a whole word** (`cuda`, `hip`, `rocm`, `nvml`, `xpu`, `sycl`), which is the one open rule and covers the many spellings that exist in the wild (`CUDA out of memory. Tried to allocate …`, `CUDA error: out of memory`, `CUDA driver error: out of memory` from the expandable-segments path, older torch's `cuda runtime error (2) : out of memory`, CTranslate2's `CUDA failed with error out of memory`, and each of those with HIP in place of CUDA). A bare `out of memory` substring with **no** device named is deliberately not a match: it is the one match measured firing on a healthy model. MPS is the reason the tier exists at all — an MPS allocation failure is a plain `RuntimeError` whose message is its only signal, and there is no other form of it |
 | `exception` | the failing exception's type name, qualified when the type is not a builtin (`"torch.OutOfMemoryError"`, `"RuntimeError"`, `"MemoryError"`). The literal string `"run_with_oom_retry"` when the classification came from the halving counter rather than from an exception — a batch that *succeeded* after the impl absorbed an out-of-memory condition internally has no exception to name |
 | `free_mb_at_failure` | what the **allocator** had left at the moment of the failure, read then. `null` when nothing could be read. This is the corroboration a `message_pattern` classification needs before the orchestrator deflates on it: an out-of-memory claim made while the allocator had tens of GB to give is a wording, not a condition. On CUDA, ROCm and CPU it is the device's free memory. On **MPS** it is the allocator's own headroom — `recommended_max_memory()` scaled by `PYTORCH_MPS_HIGH_WATERMARK_RATIO`, minus `driver_allocated_memory()` — because what refuses an MPS allocation is that ceiling and not RAM: a 5.38 GiB ceiling failing on a Mac with 103 918 MiB of its 110 100 free reported "free" as 103 918 and had every MPS out-of-memory report contradicted |
@@ -1165,7 +1194,10 @@ none of this changes what it sends):
 - **`oom_class`** rides alongside the `oom` flag the deflation path already
   keys on. Its absence beside a failure means the worker saw no out-of-memory
   condition, and the orchestrator does not deflate on such a failure. Where
-  it *is* present the orchestrator reads its `source` in three tiers
+  it *is* present, a true `host_ram` bypasses the device free-memory veto.
+  On a discrete GPU the orchestrator backs off in items and keeps the GPU
+  fit intact. On CPU and unified devices this is a memory negative against
+  the shared budget. Otherwise the orchestrator reads `source` in three tiers
   (`ledger::oom_verdict`): `typed_exception` and `marker` are structural and
   deflate on their own, while `message_pattern` is a reading of prose and is
   **vetoed** by `free_mb_at_failure` — if the worker's own live reading at the
@@ -1184,8 +1216,8 @@ none of this changes what it sends):
   before.
 - **The error-frame path** — a `predict` that failed with no measurement to
   classify — is the one path the worker's classifier cannot reach, so the
-  orchestrator mirrors it there (`ledger::message_reports_oom`): the two
-  `INFERENCE_OOM_*` markers, then the same closed allocator list, the same
+  orchestrator mirrors it there (`ledger::message_reports_oom`): the outermost
+  `INFERENCE_OOM_*` marker, then the same closed allocator list, the same
   `defaultcpuallocator` pair, and the same "`out of memory` **plus** a
   device-API token as a whole word" rule, each matched **per line** of the
   failure's message and traceback (never its stderr tail). Per line matters
@@ -1433,6 +1465,7 @@ A whole-batch out-of-memory condition the harness could not recover from is
 additionally recognisable from the error *message*, which the orchestrator
 classifies without parsing anything structured:
 
+- `INFERENCE_OOM_HOST_RAM:` — a host allocation failed on one or more inputs.
 - `INFERENCE_OOM_BATCH_SIZE_1:` — a single input could not run (the
   pre-existing `InferenceOOMError` from `inferio.impl.utils`);
 - `INFERENCE_OOM_WINDOW:` — a packed batch of more than one item raised an
@@ -1524,14 +1557,16 @@ either way, so a trim never races a batch.
   SIGCHLD/reaping machinery still belongs to the runtime that will `wait()`
   on it. The user-visible death contract is unchanged: worker processes
   still die with the gateway.
-- **A worker is the kernel's first out-of-memory victim (Linux).** The spawn
-  writes `1000` to the child's `/proc/self/oom_score_adj`
-  (`process_tree::first_oom_victim`), and processes the worker starts inherit
-  it. If a batch outgrows RAM despite the ledger, the kernel kills the worker
-  and not another program on the host; the death settles the window as
-  `WorkerDied`, the job re-queues the items, and the model's batches on that
-  device are capped at half the batch that died until the server restarts
-  (design doc, "Host RAM on the CPU device"). The write is best effort.
+- **Linux gives the worker a high OOM kill priority.** At spawn,
+  `process_tree::first_oom_victim` tries to write `1000` to the child's
+  `/proc/self/oom_score_adj`. Its descendants inherit the score. The kernel
+  still chooses the victim. An external SIGKILL is a possible memory kill.
+  If that window used shared memory or booked host RAM, the next batch
+  budget on that model and device is capped at half the lost window's
+  budget, down to one unit. After 12 clean windows filling the cap, sizing
+  can retry at twice the cap. Two full clean windows there release the cap.
+  A repeated kill doubles the wait up to 384 windows.
+  Three consecutive fatal windows pause loads for five minutes.
 - **A request is not sent to a process that has already exited.** Before a
   frame is written the handle checks the child's exit status, and on Linux
   whether its leader is already a zombie (a `/proc` read that fails for any
@@ -1624,8 +1659,11 @@ either way, so a trim never races a batch.
   cross-platform soft terminate and Windows (the primary platform) has no
   SIGTERM equivalent — the `unload` exchange *is* the soft step. The whole
   tree is additionally under a kill-on-close Job Object on Windows.
-- Unexpected worker exit at any point: all pending/queued requests for that
-  model fail with the stderr tail; the model is marked unloaded.
+- An unexpected exit fails the requests running on that worker. Other
+  workers may finish within the unload grace unless the exit suggests an OS
+  memory kill. Queued work returns to the manager after teardown, with at
+  most three internal reloads per request. This is internal to the gateway.
+  It adds no worker frames.
 - Every fatal path — whichever request was on the wire — reaps the child and
   records one **death report** before the error is returned: the worker
   label, the pid latched at spawn, the exit status, the terminating signal

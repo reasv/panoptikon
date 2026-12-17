@@ -149,6 +149,9 @@ class Qwen3VLEmbedder():
         **kwargs
     ):
         self.max_length = max_length
+        # Metal caches a graph per input shape. On M3 each new text length
+        # retained about 33 MiB of host RAM, even after empty_cache().
+        self.text_padding = 64 if device.type == "mps" and max_length % 64 == 0 else None
         self.min_pixels = min_pixels
         self.max_pixels = max_pixels
         self.total_pixels = total_pixels
@@ -298,6 +301,7 @@ class Qwen3VLEmbedder():
 
         inputs = self.processor(
             text=text, images=images, videos=videos, video_metadata=video_metadata, truncation=True, 
+            pad_to_multiple_of=self.text_padding if images is None and videos is None else None,
             max_length=self.max_length, padding=True, do_resize=False, return_tensors='pt',
             **video_kwargs
         )

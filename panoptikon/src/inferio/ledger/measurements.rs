@@ -4,23 +4,31 @@
 use super::*;
 
 /// Whether a window's batches may feed the throughput ring: not when it ran
-/// unpriced (`mb == 0`) or under memory pressure. A window the room or host
+/// unpriced (`mb == 0`), user-limited or under memory pressure. A window the room or host
 /// RAM cut is admitted; its budget is what the device ran. Excluded windows
 /// still feed the cost fit.
 pub(super) fn ring_admits_window(charge: &GrantCharge) -> bool {
-    charge.mb > 0 && charge.pressure == mps::MemoryPressure::Normal
+    charge.mb > 0 && !charge.user_bound && charge.pressure == mps::MemoryPressure::Normal
 }
 
-/// Add a fit sample to a ring holding at most one per distinct `units`, so a
-/// steady state at one size cannot evict the other sizes' points.
-fn push_fit_sample(ring: &mut VecDeque<FitSample>, sample: FitSample) {
-    if let Some(pos) = ring.iter().position(|held| held.units == sample.units) {
-        ring.remove(pos);
-    }
+/// Keep the largest observed cost per size. A cheaper input shouldn't
+/// erase a peak, but revisiting that size still refreshes its place in the ring.
+/// Return whether this added or raised a positive measurement.
+pub(in crate::inferio) fn push_fit_sample(
+    ring: &mut VecDeque<FitSample>,
+    mut sample: FitSample,
+) -> bool {
+    let previous = ring
+        .iter()
+        .position(|held| held.units == sample.units)
+        .and_then(|pos| ring.remove(pos))
+        .map_or(0, |held| held.delta_mb);
+    sample.delta_mb = sample.delta_mb.max(previous);
     ring.push_back(sample);
     while ring.len() > FIT_RING {
         ring.pop_front();
     }
+    sample.delta_mb > previous
 }
 
 /// The host RAM a GPU replica books, from its samples: the Theil–Sen fixed
@@ -346,6 +354,11 @@ impl VramLedger {
 
         let mut negative = false;
         let mut saw_oom = false;
+        let mut host_oom_items: Option<u64> = None;
+        let private_gpu = state
+            .gpus
+            .get(&gpu)
+            .is_some_and(|device| device.unified_ram_mb.is_none());
         let mut saw_collapse = false;
         let mut saw_spill = false;
         let mut new_watermark = watermark;
@@ -387,10 +400,11 @@ impl VramLedger {
             .unwrap_or(u32::MAX);
         let sole_occupancy = occupants == 0;
         // The replica's first settled window is warm-up.
-        let warmup_window = state
+        let settled_windows = state
             .workers
             .get(&worker)
-            .is_none_or(|entry| entry.settled_windows == 0);
+            .map_or(0, |entry| entry.settled_windows);
+        let warmup_window = settled_windows == 0;
         // Batches run before this window, for [`KNEE_WARMUP_BATCHES`].
         let mut ran_batches = state
             .workers
@@ -548,18 +562,34 @@ impl VramLedger {
                 measurement.throughput_collapse && !collapse_suppressed && !uncorroborated;
             // A message-only OOM the free reading contradicts is not a
             // negative ([`oom_verdict`]).
-            let oom = match oom_verdict(measurement, window.as_ref()) {
-                OomVerdict::None => false,
-                OomVerdict::Trusted(trust) => {
-                    trusted_ooms += 1;
-                    trusted_oom.get_or_insert_with(|| oom_evidence(measurement, trust));
-                    true
+            let host_failure = private_gpu
+                && measurement.oom
+                && measurement
+                    .oom_class
+                    .as_ref()
+                    .is_some_and(|class| class.host_ram);
+            if host_failure {
+                let items = measurement.items.unwrap_or(0);
+                host_oom_items = Some(host_oom_items.map_or(items, |prior| prior.min(items)));
+                // A failed batch has no usable cost. Independent spill or
+                // collapse evidence still counts against the GPU.
+                if !collapse && !measurement.spilled {
+                    continue;
                 }
-                OomVerdict::Contradicted { free_mb, grant_mb } => {
-                    contradicted_ooms.push((free_mb, grant_mb));
-                    false
-                }
-            };
+            }
+            let oom = !host_failure
+                && match oom_verdict(measurement, window.as_ref()) {
+                    OomVerdict::None => false,
+                    OomVerdict::Trusted(trust) => {
+                        trusted_ooms += 1;
+                        trusted_oom.get_or_insert_with(|| oom_evidence(measurement, trust));
+                        true
+                    }
+                    OomVerdict::Contradicted { free_mb, grant_mb } => {
+                        contradicted_ooms.push((free_mb, grant_mb));
+                        false
+                    }
+                };
             if oom || collapse || measurement.spilled {
                 // A negative (trusted OOM, corroborated collapse or spill)
                 // deflates and is discarded: its peak under-states the cost,
@@ -657,10 +687,12 @@ impl VramLedger {
             if let (Some(units), Some(peak), Some(at_load)) =
                 (units, measurement.peak_allocated_mb, allocated_at_load)
             {
-                fit_samples.push(FitSample {
-                    units,
-                    delta_mb: peak.saturating_sub(at_load),
-                });
+                let delta_mb = peak.saturating_sub(at_load);
+                // Metal samples live allocations. A fast batch can finish
+                // between ticks even when it grew the driver pool.
+                if delta_mb > 0 || !state.metal_allocator || gpu == cpu::DEVICE_KEY {
+                    fit_samples.push(FitSample { units, delta_mb });
+                }
                 anchor = anchor.max(units);
                 ran_full |= full;
             }
@@ -842,24 +874,44 @@ impl VramLedger {
                 previous_age_secs: change.previous_age_secs,
             })
         });
+        // A one-off startup allocation can pin the very first size forever.
+        // Only reprice it on the next clean window, with repeated same-size
+        // evidence, a retained pool covering the peak and no existing fit.
+        let first_here = warmup_window && cal.samples.is_empty() && !fit_samples.is_empty();
+        if cal.startup_worker == Some(worker)
+            && settled_windows == 1
+            && !window_failed
+            && !negative
+            && host_oom_items.is_none()
+            && cal.fit.is_none()
+            && cal.samples.len() == 1
+            && fit_samples.len() >= 2
+            && let Some(first) = cal.samples.front()
+            && window_grew_pool == Some(false)
+            && window_pool
+                .unwrap_or(0)
+                .saturating_sub(reserved_at_load.unwrap_or(0))
+                >= first.delta_mb
+            && fit_samples.iter().all(|sample| {
+                sample.units == first.units
+                    && sample.delta_mb > 0
+                    && sample.delta_mb.saturating_mul(4) < first.delta_mb
+            })
+        {
+            cal.samples.clear();
+        }
+        cal.startup_worker = first_here.then_some(worker);
         for sample in fit_samples {
             push_fit_sample(&mut cal.samples, sample);
         }
         if let Some(startup) = startup_mb {
+            cal.ram_store_due |= startup > cal.ram_startup_mb || first_units > cal.ram_first_units;
             cal.ram_startup_mb = cal.ram_startup_mb.max(startup);
             cal.ram_first_units = cal.ram_first_units.max(first_units);
         }
         if !ram_samples.is_empty() {
             for sample in ram_samples {
-                // The costlier of two batches at one size stays, so the
-                // booking covers the costliest input measured there.
-                let costliest = cal
-                    .ram_samples
-                    .iter()
-                    .find(|held| held.units == sample.units && held.delta_mb > sample.delta_mb)
-                    .copied()
-                    .unwrap_or(sample);
-                push_fit_sample(&mut cal.ram_samples, costliest);
+                cal.ram_store_due |= push_fit_sample(&mut cal.ram_samples, sample);
             }
             cal.ram_cost = ram_cost(
                 cal.ram_samples.make_contiguous(),
@@ -878,7 +930,7 @@ impl VramLedger {
             }
         }
         // The ratchet counts local clean priced batches.
-        let clean_window = !window_failed && !saw_oom;
+        let clean_window = !window_failed && !saw_oom && host_oom_items.is_none();
         let reached_anchor = anchor > 0 && anchor >= cal.max_units_measured;
         if reached_anchor {
             cal.max_units_measured = anchor;
@@ -910,12 +962,13 @@ impl VramLedger {
             .local_samples
             .saturating_add(fit_sample_count.min(u32::MAX as usize) as u32);
         Ingested {
+            host_oom_items,
+            filled_item_cap: filled_cap,
             negative,
             fit_samples: fit_sample_count,
             at_budget: !queue_bound && !pressure && ran_full,
             filled: !queue_bound && !ram_bound && ran_full,
             grew_pool: window_grew_pool,
-            pool_mb: window_pool,
             throughput_samples,
             oom: saw_oom,
             throughput_collapse: saw_collapse,

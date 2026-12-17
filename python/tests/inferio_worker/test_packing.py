@@ -13,6 +13,7 @@ import io
 import logging
 import re
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -23,6 +24,7 @@ from inferio_worker import memory, packing
 from inferio_worker.inputs import PredictionInput
 from test_memory import (
     NO_SWAPOUTS_SEEN,
+    FakeCuda as MemoryCuda,
     FakeMpsAllocator,
     FakeRam,
     cpu_host,
@@ -41,49 +43,13 @@ MIB = 1024 * 1024
 # --- Fakes ---
 
 
-class FakeCuda:
-    """Just enough of `torch.cuda` for the harness's measurement + clamp."""
+class FakeCuda(MemoryCuda):
+    """Use the memory suite's allocator with free memory set by each test.
 
-    def __init__(self, free_mb=8000, total_mb=8192):
-        self.free = free_mb * MIB
-        self.total = total_mb * MIB
-        self.reserved = 0
-        self.allocated = 0
-        self.peak_reserved = 0
-        self.peak_allocated = 0
-        self.empty_cache_calls = 0
-        self.inactive_split = 0
+    Pool growth and release leave the scripted free-memory reading alone."""
 
-    def is_available(self):
-        return True
-
-    def is_initialized(self):
-        return True
-
-    def mem_get_info(self):
-        return (self.free, self.total)
-
-    def memory_reserved(self):
-        return self.reserved
-
-    def memory_allocated(self):
-        return self.allocated
-
-    def max_memory_reserved(self):
-        return self.peak_reserved
-
-    def max_memory_allocated(self):
-        return self.peak_allocated
-
-    def reset_peak_memory_stats(self):
-        self.peak_reserved = self.reserved
-        self.peak_allocated = self.allocated
-
-    def memory_stats(self):
-        """The one key the release decision reads. The real map has hundreds;
-        a fake that answers only what is asked keeps the test honest about
-        which statistic the code depends on."""
-        return {"inactive_split_bytes.all.current": self.inactive_split}
+    # Exercise classification without a UUID or other device metadata.
+    get_device_properties = None
 
     def empty_cache(self):
         """Release the pool blocks no live tensor is using **and** no live
@@ -122,12 +88,14 @@ class FakeOomRetryUtils:
         self.generation = 0
         self.slot = None
         self.total = 0
+        self.host_ram_total = 0
         self.index_limits = 0
 
-    def record(self, largest, halvings=0):
+    def record(self, largest, halvings=0, host_ram=False):
         self.generation += 1
         self.slot = (self.generation, largest, halvings)
         self.total += halvings
+        self.host_ram_total += halvings if host_ram else 0
 
     def last_oom_retry(self):
         return self.slot
@@ -136,6 +104,9 @@ class FakeOomRetryUtils:
         """The only reading that survives an impl calling the helper twice in
         one `predict`; the per-call record keeps the last call only."""
         return self.total
+
+    def total_host_ram_halvings(self):
+        return self.host_ram_total
 
     def note_index_limit(self):
         """A batch the impl could not execute at the size it was formed at for
@@ -212,19 +183,20 @@ def png_bytes(width: int, height: int) -> bytes:
 class Recorder:
     """Impl stand-in that records the batches it was handed."""
 
-    def __init__(self, fail_on=None, oom=False, wrong_count=False, grow=None,
-                 raises=None):
+    def __init__(
+        self, fail_on=None, oom=False, wrong_count=False, on_batch=None, raises=None
+    ):
         self.batches: list[list] = []
         self.fail_on = fail_on
         self.oom = oom
         self.wrong_count = wrong_count
-        self.grow = grow
+        self.on_batch = on_batch
         self.raises = raises
 
     def predict(self, inputs):
         self.batches.append(list(inputs))
-        if self.grow is not None:
-            self.grow(len(inputs))
+        if self.on_batch is not None:
+            self.on_batch(len(inputs))
         if self.raises is not None:
             raise self.raises
         if self.fail_on is not None and len(self.batches) == self.fail_on:
@@ -250,6 +222,18 @@ def grant(**overrides):
 
 def items(count: int):
     return [PredictionInput(data=index) for index in range(count)]
+
+
+def run_items(model, count, *, unit_budget=None, **options):
+    """Run a count-priced window. By default the full window fits in one batch."""
+    budget = count if unit_budget is None else unit_budget
+    return packing.run_window(model, items(count), grant(unit_budget=budget, **options))
+
+
+def failed_window(model, count, *, unit_budget=None):
+    with pytest.raises(packing.WindowFailure) as caught:
+        run_items(model, count, unit_budget=unit_budget)
+    return caught.value
 
 
 # --- Pricing ---
@@ -298,7 +282,7 @@ def test_the_canvas_caps_the_price_and_lets_large_images_pack():
         big + [PredictionInput(file=png_bytes(1024, 1024))], "pixel", 1_835_008
     ) == [1_835_008, 1_048_576]
 
-    four = [PredictionInput(file=png_bytes(4000, 3000)) for _ in range(4)]
+    four = image_items(4, 4000, 3000)
     uncapped = packing.price_inputs(four, "pixel")
     capped = packing.price_inputs(four, "pixel", 1_835_008)
     assert packing.plan_batches(uncapped, "sum", 4_000_000) == [[0], [1], [2], [3]]
@@ -444,7 +428,7 @@ def test_a_granted_canvas_reaches_the_window(fake_torch):
     model = Recorder()
     payload = packing.run_window(
         model,
-        [PredictionInput(file=png_bytes(4000, 3000)) for _ in range(4)],
+        image_items(4, 4000, 3000),
         grant(unit_budget=4_000_000, unit="pixel", aggregation="sum",
               canvas_pixels=1_835_008),
     )
@@ -466,12 +450,7 @@ SMALL = (1200, 900)  # 1 080 000 raw pixels
 
 def mixed_window():
     """Big/small/big/small, interleaved so input order cannot pass by luck."""
-    return [
-        PredictionInput(file=png_bytes(*BIG)),
-        PredictionInput(file=png_bytes(*SMALL)),
-        PredictionInput(file=png_bytes(*BIG)),
-        PredictionInput(file=png_bytes(*SMALL)),
-    ]
+    return [PredictionInput(file=png_bytes(*shape)) for shape in (BIG, SMALL) * 2]
 
 
 def test_price_window_keeps_the_uncapped_price_beside_the_capped_one():
@@ -657,7 +636,7 @@ def test_the_guard_is_silent_where_nothing_is_under_priced(
         run_padding_window(Padding(), mixed_window(), canvas=None)
         run_padding_window(
             Padding(),
-            [PredictionInput(file=png_bytes(*BIG)) for _ in range(4)],
+            image_items(4, *BIG),
         )
     assert not padding_warnings(caplog)
 
@@ -735,24 +714,44 @@ def test_the_user_cap_bounds_items_on_top_of_the_unit_budget():
 # --- Defensive clamp ---
 
 
-def test_the_clamp_shrinks_when_free_memory_fell(fake_torch):
-    """Shrink-only, never below one item, and a budget already at one is never
-    a clamped batch however little memory there was."""
-    fake_torch.free = 250 * MIB
-    shrunk = packing.clamp_to_live_memory(64, 1000)
-    assert shrunk.units == 16, "250/1000 of 64"
-    assert shrunk.clamped == {"from_units": 64, "to_units": 16, "free_mb": 250}
-    assert packing.clamp_to_live_memory(2, 1_000_000).units == 1
-
-    fake_torch.free = 1 * MIB
-    floored = packing.clamp_to_live_memory(1, 1000)
-    assert (floored.units, floored.clamped, floored.free_mb) == (1, None, 1)
-
-    fake_torch.free = 8000 * MIB
-    for grant_mb in (1000, None, 0):
-        live = packing.clamp_to_live_memory(64, grant_mb)
-        assert live.units == 64, grant_mb
-        assert live.clamped is None, grant_mb
+@pytest.mark.parametrize(
+    "budget, grant_mb, free_mb, pool_mb, expected",
+    [
+        pytest.param(64, 1000, 250, 0, 16, id="quarter"),
+        pytest.param(2, 1_000_000, 250, 0, 1, id="tiny-share"),
+        pytest.param(64, 100_000, 4, 0, 1, id="large-budget-floor"),
+        pytest.param(64, 1000, 400, 100, 32, id="half-with-pool"),
+        pytest.param(64, 1000, 8000, 0, 64, id="ample-free"),
+        pytest.param(64, None, 8000, 0, 64, id="missing-grant"),
+        pytest.param(64, 0, 8000, 0, 64, id="zero-grant"),
+        pytest.param(64, None, 4321, 0, 64, id="missing-grant-reading"),
+        pytest.param(64, 0, 4321, 0, 64, id="zero-grant-reading"),
+        pytest.param(2, 1000, 999, 0, 2, id="tiny-gap"),
+        pytest.param(2, 1000, 800, 0, 2, id="round-up"),
+        pytest.param(2, 1000, 700, 0, 1, id="round-down"),
+        pytest.param(1, 23_355, 23_473, 0, 1, id="fresh-worker"),
+        pytest.param(2, 23_557, 23_473, 202, 2, id="pre-fit-with-pool"),
+        pytest.param(2, 23_557, 23_473, 0, 2, id="pre-fit-rounding-only"),
+    ],
+)
+def test_live_clamp_reports_raw_free_memory(
+    fake_torch, budget, grant_mb, free_mb, pool_mb, expected
+):
+    """The budget includes our reusable pool. The reported device reading
+    excludes it, even when a memory-blind grant needs no clamp."""
+    fake_torch.free = free_mb * MIB
+    fake_torch.reserved = pool_mb * MIB
+    live = packing.clamp_to_live_memory(budget, grant_mb)
+    assert live.units == expected
+    assert (live.free_mb, live.free_source) == (free_mb, "torch")
+    if expected == budget:
+        assert live.clamped is None
+    else:
+        assert live.clamped == {
+            "from_units": budget,
+            "to_units": expected,
+            "free_mb": free_mb,
+        }
 
 
 def test_the_clamp_credits_the_pool_this_batch_would_reuse(fake_torch):
@@ -778,60 +777,17 @@ def test_the_clamp_credits_the_pool_this_batch_would_reuse(fake_torch):
     assert packing.clamp_to_live_memory(64, 1000).units == 16
 
 
-def test_the_clamp_counts_the_pool_the_grant_already_credited(fake_torch):
-    """The clamp trap on a 24 GiB GPU, in its own numbers.
-
-    A pre-fit grant is `headroom + the requester's free pool`, so it runs
-    *above* the device free reading by that pool less the reserve: 23 557 MiB
-    against 23 473 free, a 202 MiB pool and a 118 MiB reserve. Netted, the
-    batch can spend 23 675 and nothing is short.
-    """
-    fake_torch.free = 23_473 * MIB
-    fake_torch.reserved = 202 * MIB
-    fake_torch.allocated = 0
-    live = packing.clamp_to_live_memory(2, 23_557)
-    assert (live.units, live.clamped) == (2, None), "the ramp keeps its 2 units"
-    assert live.free_mb == 23_473, "the reported reading stays the raw one"
-
-    # The trap, with the netting dropped: 23473/23557 of 2 floors to 1, and a
-    # budget stuck at 1 never advances the ratchet anchor.
-    assert int(2 * 23_473 / 23_557) == 1
-
-
-def test_a_sub_unit_shortfall_never_costs_a_unit(fake_torch):
-    """Rounding to nearest: a 0.1 % gap on a 2-unit budget is not a halving,
-    and a gap of more than half a unit still is."""
-    fake_torch.free = 999 * MIB
-    assert packing.clamp_to_live_memory(2, 1000).units == 2
-    fake_torch.free = 800 * MIB
-    assert packing.clamp_to_live_memory(2, 1000).units == 2, "1.6 rounds to 2"
-    fake_torch.free = 700 * MIB
-    assert packing.clamp_to_live_memory(2, 1000).units == 1, "1.4 rounds to 1"
-
-
-def test_a_real_shortfall_still_halves_the_budget(fake_torch):
-    """The clamp is still a clamp: half the spendable memory, half the budget,
-    pool credit included and down to the one unit a batch never goes below."""
-    fake_torch.free = 400 * MIB
-    fake_torch.reserved = 100 * MIB
-    fake_torch.allocated = 0
-    halved = packing.clamp_to_live_memory(64, 1000)
-    assert halved.units == 32, "(400 + 100)/1000 of 64"
-    assert halved.clamped == {"from_units": 64, "to_units": 32, "free_mb": 400}
-
-    fake_torch.free = 4 * MIB
-    fake_torch.reserved = 0
-    assert packing.clamp_to_live_memory(64, 100_000).units == 1
-
-
-def test_a_whole_board_pre_fit_grant_does_not_clamp_a_fresh_worker(fake_torch):
-    """The other pre-fit shape: nothing in the pool yet, so the grant is
-    headroom alone and sits *below* the free reading by the reserve."""
-    fake_torch.free = 23_473 * MIB
-    fake_torch.reserved = 0
-    fake_torch.allocated = 0
-    live = packing.clamp_to_live_memory(1, 23_355)
-    assert (live.units, live.clamped) == (1, None)
+def test_pre_fit_rounding_boundary(fake_torch):
+    """Flooring 2 units on a 24 GiB GPU used to stall the ramp at one.
+    Round-half-up keeps both until an uncredited gap exceeds a quarter."""
+    grant_mb = 23_557
+    assert int(2 * 23_473 / grant_mb) == 1
+    assert int(2 * 23_473 / grant_mb + 0.5) == 2
+    assert grant_mb - 17_668 == 5_889
+    fake_torch.free = 17_668 * MIB
+    assert packing.clamp_to_live_memory(2, grant_mb).units == 2
+    fake_torch.free = 17_667 * MIB
+    assert packing.clamp_to_live_memory(2, grant_mb).units == 1
 
 
 def test_a_part_of_the_headroom_pre_fit_grant_clamps_only_below_itself(fake_torch):
@@ -916,13 +872,44 @@ def test_a_window_runs_under_the_reserve_its_grant_carries():
     ram = FakeRam(total_mb=64_000, available_mb=6_000, rss_mb=1_000)
     with cpu_host(ram):
         model = Recorder()
-        payload = packing.run_window(
-            model, items(8), grant(unit_budget=8, mb=8_000, ram_reserve_mb=2_000)
-        )
+        payload = run_items(model, 8, mb=8_000, ram_reserve_mb=2_000)
     assert [len(batch) for batch in model.batches] == [4, 4], "4 000 / 8 000 of 8"
     for measurement in payload["measurements"]:
         assert measurement["clamped"]["to_units"] == 4
         assert measurement["rss_after_mb"] == 1_000
+
+
+@pytest.mark.parametrize(
+    "commit_mb, expected",
+    [(6_000, 8), (5_624, 4), (5_500, 4), (5_000, 1), (2_000, 1)],
+)
+def test_windows_commit_drop_leaves_room_for_fixed_host_cost(
+    fake_torch, monkeypatch, commit_mb, expected
+):
+    """The first batch needs 3,000 MiB before its 125 MiB per item."""
+    fake_torch.free = 8_000 * MIB
+    status = memory._MemoryStatusEx(
+        ullAvailPhys=12_000 * MIB, ullAvailPageFile=commit_mb * MIB
+    )
+    ram = SimpleNamespace(total=64_000 * MIB, available=12_000 * MIB)
+    monkeypatch.setattr(memory, "_virtual_memory", lambda: ram)
+    monkeypatch.setattr(memory, "_windows_memory_status", lambda: status)
+    monkeypatch.setattr(memory, "mac_available_bytes", lambda: None)
+    monkeypatch.setattr(memory, "_reclaimable_slab_bytes", lambda: 0)
+    monkeypatch.setattr(memory, "cgroup_limit_used_bytes", lambda root: (None, None))
+    monkeypatch.setattr(memory, "ram_pool_mb", lambda: (None, 1_000))
+    model = Recorder()
+    payload = run_items(
+        model, 8, unit_budget=8, ram_mb=4_000, ram_fixed_mb=3_000, ram_reserve_mb=2_000
+    )
+    assert [len(batch) for batch in model.batches] == [expected] * (8 // expected)
+    if expected < 8:
+        assert payload["measurements"][0]["clamped"] == {
+            "from_units": 8,
+            "to_units": expected,
+            "free_mb": commit_mb,
+            "reason": "host_ram",
+        }
 
 
 def test_a_gpu_worker_keeps_the_ram_reserve_free(fake_torch):
@@ -971,6 +958,54 @@ def test_a_gpu_worker_keeps_the_ram_reserve_free(fake_torch):
         assert [len(batch) for batch in model.batches] == [4, 4]
 
 
+@pytest.mark.parametrize(
+    "after_mb, current_mb, free_mb, expected",
+    [
+        (5_000, 5_000, 6_000, 8),  # Only our 4,000 MiB growth took free RAM.
+        (5_000, 5_000, 4_000, 6),  # Another process took 2,000 MiB too.
+        (5_000, 3_000, 4_000, 4),  # Only 2,000 MiB of that growth remains.
+        (3_000, 5_000, 4_000, 4),  # Ignore growth between batches.
+        (5_000, None, 4_000, 2),  # No fresh RSS, no credit.
+        (1_000, 1_000, 4_000, 2),  # Entire drop is external.
+        (5_000, 5_000, 2_000, 1),  # Reserve takes priority.
+        (5_000, 5_000, 1_000, 1),
+    ],
+)
+def test_gpu_host_clamp_credits_only_retained_window_growth(
+    fake_torch, monkeypatch, after_mb, current_mb, free_mb, expected
+):
+    """The booking already excluded earlier resident growth. As in the
+    ledger, reuse of this window's growth is estimated. This model returns
+    small outputs; RSS alone cannot distinguish large live outputs from
+    reusable buffers.
+    """
+    host = {"free": 10_000, "rss": 1_000}
+    monkeypatch.setattr(memory, "ram_free_total_mb", lambda: (host["free"], 64_000))
+    monkeypatch.setattr(memory, "_rss_bytes", lambda: host["rss"] * MIB)
+    monkeypatch.setattr(
+        memory,
+        "ram_pool_mb",
+        lambda: (None, 1_000 if host["free"] == 10_000 else current_mb),
+    )
+
+    def retain(_):
+        host.update(free=free_mb, rss=after_mb)
+
+    model = Recorder(on_batch=retain)
+    payload = run_items(model, 16, unit_budget=8, ram_mb=8_000, ram_reserve_mb=2_000)
+    assert [len(batch) for batch in model.batches[:2]] == [8, expected]
+    second = payload["measurements"][1]
+    if expected == 8:
+        assert "clamped" not in second
+    else:
+        assert second["clamped"] == {
+            "from_units": 8,
+            "to_units": expected,
+            "free_mb": free_mb,
+            "reason": "host_ram",
+        }
+
+
 def test_an_apu_keeps_the_ram_reserve_in_its_ram_term(tmp_path, monkeypatch):
     """An APU's reading is free VRAM plus the smaller of unclaimed GTT and
     free RAM. The grant's RAM reserve comes off the RAM term only: it bites
@@ -987,7 +1022,7 @@ def test_an_apu_keeps_the_ram_reserve_in_its_ram_term(tmp_path, monkeypatch):
         write_gtt(root, bdf, 64 * 1024 * MIB, 62 * 1024 * MIB)
         with unified(ram_available_mb=100 * 1024):
             gtt_short = packing.clamp_to_live_memory(64, 4_000, 6_000)
-            window = packing.run_window(Recorder(), items(1), grant(unit_budget=1))
+            window = run_items(Recorder(), 1)
     assert ram_short.clamped == {
         "from_units": 64,
         "to_units": 36,
@@ -1070,37 +1105,41 @@ def test_an_mps_clamp_keeps_the_pool_only_where_the_grant_did():
         assert len(model.batches[0]) == first, keep_pool
 
 
-def test_a_kept_pool_is_kept_only_until_macos_pages():
-    """A window granted at warning keeps the pool (64 units, as in
-    `test_an_mps_clamp_keeps_the_pool_only_where_the_grant_did`) until a
-    reading shows macOS paging: swap-outs during the first batch cut the
-    second to the 180 MiB above the reserve, 8 units, as a grant issued
-    while paging would. None during the second, and the third keeps it."""
+@contextmanager
+def paging_mps(allocated_mb, driver_mb, used_gib):
+    """Swap out 5 s into a 90 s batch and again during the idle gap at 300 s."""
     clock = [0.0]
 
     def counters():
-        swapouts = 500 + 100 * (clock[0] >= 5)
-        ram = 128 * 1024 * MIB
-        return (ram, 0, 0, ram, memory.MAC_PRESSURE_WARNING, swapouts, 0)
+        swapouts = 500 + 100 * (clock[0] >= 5) + 100 * (clock[0] >= 300)
+        ram, used = 128 * 1024 * MIB, used_gib * 1024 * MIB
+        return (ram, 0, 0, used, memory.MAC_PRESSURE_WARNING, swapouts, 0)
 
-    class Slow:
-        def predict(self, inputs):
-            clock[0] += 90
-            return [item.data for item in inputs]
+    def advance(_):
+        clock[0] += 90
 
     mps = FakeMpsAllocator()
-    mps.allocate(0, driver_mb=13_107 + 180)
-    wire = grant(
-        unit_budget=64, mb=740, fixed_mb=100, ram_reserve_mb=13_107, keep_pool=True
-    )
+    mps.allocate(allocated_mb, driver_mb=driver_mb)
     with (
         isolated(fake_mps_torch_module(mps)),
         mock.patch.object(memory, "_mac_memory_counters", side_effect=counters),
         mock.patch("time.monotonic", side_effect=lambda: 1000.0 + clock[0]),
         mock.patch.dict(memory._swapouts, NO_SWAPOUTS_SEEN),
+    ):
+        yield Recorder(on_batch=advance), clock
+
+
+def test_a_kept_pool_is_kept_only_until_macos_pages():
+    """Swap-outs cut the second batch to the 180 MiB above the reserve.
+    No further paging occurs during that batch, so the third keeps the pool."""
+    with (
+        paging_mps(0, 13_107 + 180, used_gib=128) as (model, _),
         mock.patch.object(packing, "maybe_shrink", return_value=False),
     ):
-        payload = packing.run_window(Slow(), items(128), wire)
+        payload = run_items(
+            model, 128, unit_budget=64, mb=740, fixed_mb=100,
+            ram_reserve_mb=13_107, keep_pool=True,
+        )
         memory.count_paging_from_last_reading(False)
     first, cut, after = payload["measurements"]
     assert (first["items"], cut["items"], after["items"]) == (64, 8, 56)
@@ -1127,39 +1166,13 @@ def test_the_mps_clamp_log_says_how_far_ram_is_below_the_reserve(caplog):
 
 
 def test_paging_during_a_long_batch_cuts_the_next_one():
-    """Swap-outs 5 s into a 90 s batch and none for its last 85 s: the next
-    batch's reading counts them, since they came after the reading the batch
-    was sized from, so that batch fits the 2000 MiB pool held. The batch
-    after it saw no rise during the one before and is not cut. Once the
-    worker clears the instant after the reply, the first batch of the next
-    window is not cut by swap-outs in the idle time before it."""
-    clock = [0.0]
-
-    def counters():
-        swapouts = 500 + 100 * (clock[0] >= 5) + 100 * (clock[0] >= 300)
-        return (128 * 1024 * MIB, 0, 0, 88 * 1024 * MIB, 2, swapouts, 0)
-
-    class Slow:
-        def predict(self, inputs):
-            clock[0] += 90
-            return [item.data for item in inputs]
-
-    mps = FakeMpsAllocator()
-    mps.allocate(1000, driver_mb=3000)
-    with (
-        isolated(fake_mps_torch_module(mps)),
-        mock.patch.object(memory, "_mac_memory_counters", side_effect=counters),
-        mock.patch("time.monotonic", side_effect=lambda: 1000.0 + clock[0]),
-        mock.patch.dict(memory._swapouts, NO_SWAPOUTS_SEEN),
-    ):
-        payload = packing.run_window(
-            Slow(), items(16), grant(unit_budget=8, mb=4000)
-        )
+    """Only paging since the previous sizing decision counts. Ignore swap-outs
+    in the idle gap once the worker clears the reading after the reply."""
+    with paging_mps(1000, 3000, used_gib=88) as (model, clock):
+        payload = run_items(model, 16, unit_budget=8, mb=4000)
         memory.count_paging_from_last_reading(False)
         clock[0] = 400
-        next_window = packing.run_window(
-            Slow(), items(8), grant(unit_budget=8, mb=4000)
-        )
+        next_window = run_items(model, 8, mb=4000)
     first, cut, after = payload["measurements"]
     assert (first["items"], cut["items"], after["items"]) == (8, 4, 4)
     assert cut["free_mb"] == 0
@@ -1206,21 +1219,6 @@ def test_the_worker_credit_is_not_the_pool_the_ledger_credited(fake_torch):
     assert reserved_now - reserved_at_load - grants == 1_500
 
 
-def test_a_residual_gap_needs_a_quarter_of_the_board_to_retrap(fake_torch):
-    """How big an *uncredited* gap it takes to floor a 2-unit window again:
-    `int(2r + 0.5) < 2` needs `r < 0.75`, so 5 889 MiB of the 23 557 MiB
-    whole-board grant on the 24 GiB card — a real shortfall, not a 0.36 % gap.
-    """
-    grant_mb = 23_557
-    fake_torch.reserved = 0
-    fake_torch.allocated = 0
-    fake_torch.free = 17_668 * MIB
-    assert packing.clamp_to_live_memory(2, grant_mb).units == 2
-    fake_torch.free = 17_667 * MIB
-    assert packing.clamp_to_live_memory(2, grant_mb).units == 1
-    assert grant_mb - 17_668 == 5_889, "a quarter of the board, uncredited"
-
-
 def test_rounding_to_nearest_overspends_under_half_a_unit(fake_torch):
     """The bound: the shrunk budget never exceeds the proportional share by
     half a unit, so the over-spend is under `0.5 x slope` MiB — 4.1 MiB for
@@ -1247,14 +1245,11 @@ def test_rounding_to_nearest_overspends_under_half_a_unit(fake_torch):
     assert round(0.5 * 382.5) == 191, "florence2 MiB/unit, the worst class"
 
 
-def test_the_half_unit_is_never_the_whole_gap_at_one_unit(fake_torch):
-    """A 1-unit budget floors to 1 either way, so rounding buys nothing and
-    costs nothing there."""
-    fake_torch.reserved = 0
-    fake_torch.allocated = 0
-    for free_mb in (1, 100, 600, 999):
-        fake_torch.free = free_mb * MIB
-        assert packing.clamp_to_live_memory(1, 1_000).units == 1
+@pytest.mark.parametrize("free_mb", [1, 100, 600, 999])
+def test_one_unit_grant_never_clamps(fake_torch, free_mb):
+    fake_torch.free = free_mb * MIB
+    live = packing.clamp_to_live_memory(1, 1_000)
+    assert (live.units, live.clamped, live.free_mb) == (1, None, free_mb)
 
 
 def test_the_one_unit_floor_binds_below_half_a_unit_and_lets_go(fake_torch):
@@ -1310,9 +1305,7 @@ def test_the_clamp_scales_only_the_part_of_the_grant_that_is_per_unit(fake_torch
 
     fake_torch.free = 1_500 * MIB
     model = Recorder()
-    packing.run_window(
-        model, items(16), grant(unit_budget=16, mb=2_112, fixed_mb=800)
-    )
+    run_items(model, 16, mb=2_112, fixed_mb=800)
     assert [len(batch) for batch in model.batches] == [9, 7]
 
 
@@ -1344,20 +1337,6 @@ def test_the_fixed_part_the_worker_already_holds_is_not_needed_again(
         assert memory.held_since_load_mb() == 0
 
 
-def test_the_netting_and_the_rounding_each_keep_two_units(fake_torch):
-    """Without the credit the window is 23 473/23 557 of 2 units, which a
-    plain `int()` floors to 1. Round-half-up alone already lifts it back to 2,
-    so on these numbers the two levers are independent and either one is
-    sufficient.
-    """
-    assert int(2 * 23_473 / 23_557) == 1, "the trap"
-    assert int(2 * 23_473 / 23_557 + 0.5) == 2, "rounding alone escapes it"
-    fake_torch.free = 23_473 * MIB
-    fake_torch.reserved = 202 * MIB
-    fake_torch.allocated = 0
-    assert packing.clamp_to_live_memory(2, 23_557).units == 2
-
-
 def test_the_clamp_is_a_no_op_without_torch():
     """No CUDA, no NVML: nothing readable, so the budget stands and the OOM
     backstop covers the case."""
@@ -1366,25 +1345,11 @@ def test_the_clamp_is_a_no_op_without_torch():
     assert (live.free_mb, live.free_source, live.clamped) == (None, None, None)
 
 
-def test_the_clamp_reads_free_memory_even_with_nothing_to_clamp(fake_torch):
-    """A grant carrying `mb <= 0` is the memory-blind case — precisely the
-    batch whose reading the orchestrator most needs. Still exactly one
-    reading."""
-    fake_torch.free = 4321 * MIB
-    for grant_mb in (0, None):
-        live = packing.clamp_to_live_memory(64, grant_mb)
-        assert live.units == 64
-        assert (live.free_mb, live.free_source) == (4321, "torch")
-        assert live.clamped is None
-
-
 def test_every_measurement_carries_the_pre_batch_free_reading(fake_torch):
     """The wire half: the clamp's reading rides every measurement, so
     `external_mb` refreshes at response cadence."""
     fake_torch.free = 7000 * MIB
-    payload = packing.run_window(
-        Recorder(), items(6), grant(unit_budget=2, aggregation="count")
-    )
+    payload = run_items(Recorder(), 6, unit_budget=2)
     assert len(payload["measurements"]) == 3
     for measurement in payload["measurements"]:
         assert measurement["free_mb"] == 7000
@@ -1392,9 +1357,7 @@ def test_every_measurement_carries_the_pre_batch_free_reading(fake_torch):
         assert "clamped" not in measurement
 
     fake_torch.free = 100 * MIB
-    first = packing.run_window(
-        Recorder(), items(4), grant(unit_budget=8, mb=1000, aggregation="count")
-    )["measurements"][0]
+    first = run_items(Recorder(), 4, unit_budget=8, mb=1000)["measurements"][0]
     assert first["clamped"] == {"from_units": 8, "to_units": 1, "free_mb": 100}
     assert first["free_mb"] == 100
 
@@ -1402,9 +1365,7 @@ def test_every_measurement_carries_the_pre_batch_free_reading(fake_torch):
     # orchestrator wants to know what the GPU looked like going in.
     fake_torch.free = 512 * MIB
     for model in (Recorder(raises=ValueError("boom")), Recorder(wrong_count=True)):
-        with pytest.raises(packing.WindowFailure) as caught:
-            packing.run_window(model, items(2), grant(unit_budget=2))
-        assert caught.value.measurements[0]["free_mb"] == 512
+        assert failed_window(model, 2).measurements[0]["free_mb"] == 512
 
 
 def test_the_clamp_shrinks_the_batches_actually_run(fake_torch):
@@ -1413,9 +1374,7 @@ def test_the_clamp_shrinks_the_batches_actually_run(fake_torch):
     reading under a pre-batch name."""
     fake_torch.free = 100 * MIB
     model = Recorder()
-    payload = packing.run_window(
-        model, items(8), grant(unit_budget=8, mb=1000, aggregation="count")
-    )
+    payload = run_items(model, 8, mb=1000)
     assert [len(batch) for batch in model.batches] == [1] * 8
     assert payload["outputs"] == list(range(8))
 
@@ -1427,12 +1386,33 @@ def test_the_clamp_shrinks_the_batches_actually_run(fake_torch):
 # --- Running a window ---
 
 
+@pytest.mark.parametrize("limit", [0, 100, None])
+def test_one_oversized_input_does_not_run_or_poison_its_neighbours(fake_torch, limit):
+    model = Recorder()
+    inputs = [PredictionInput(data=label, file=png_bytes(n, n))
+              for label, n in [("a", 10), ("b", 20), ("c", 10)]]
+    payload = packing.run_window(
+        model, inputs, grant(unit_budget=50, unit="pixel", aggregation="sum",
+                             max_input_units=limit)
+    )
+    accepted = []
+    for entry, result in zip(inputs, payload["outputs"], strict=True):
+        if limit == 0 or (limit == 100 and entry.data == "b"):
+            assert result["__error__"]["class"] == "transient"
+            assert "GPU-MPS" in result["__error__"]["message"]
+        else:
+            assert result == entry.data
+            accepted.append(entry)
+    assert [entry for batch in model.batches for entry in batch] == accepted
+    assert len(payload["measurements"]) == len(accepted)
+
+
 def test_a_window_is_split_into_batches_and_order_is_restored(fake_torch):
     """`max-times-count` reorders items and the dispatcher splits outputs by
     position, so the reply is in input order regardless, and `units` are
     priced in the declared dimension."""
     model = Recorder()
-    payload = packing.run_window(model, items(5), grant(unit_budget=2))
+    payload = run_items(model, 5, unit_budget=2)
     assert [len(batch) for batch in model.batches] == [2, 2, 1]
     assert payload["outputs"] == [0, 1, 2, 3, 4]
     assert [m["items"] for m in payload["measurements"]] == [2, 2, 1]
@@ -1455,7 +1435,7 @@ def test_a_window_is_split_into_batches_and_order_is_restored(fake_torch):
 
     payload = packing.run_window(
         Recorder(),
-        [PredictionInput(file=png_bytes(20, 10)) for _ in range(3)],
+        image_items(3, 20, 10),
         grant(unit_budget=400, unit="pixel", aggregation="sum"),
     )
     assert [m["units"] for m in payload["measurements"]] == [400, 200]
@@ -1466,61 +1446,56 @@ def next_over_budget(payload):
     return [m.get("next_over_budget", False) for m in payload["measurements"]]
 
 
-def test_a_batch_with_no_room_for_the_next_item_says_so(fake_torch):
-    """One 1.05 MP image is under 80 % of a 2 MP budget and two exceed it, so
-    the batch is as full as whole items allow. Never on the window's last."""
-    images = [PredictionInput(file=png_bytes(1024, 1025)) for _ in range(3)]
-    pixels = grant(unit_budget=2_000_000, unit="pixel", aggregation="sum")
+@pytest.mark.parametrize(
+    "shapes, budget, canvas, units, flags",
+    [
+        pytest.param(
+            [(1024, 1025)] * 3, 2_000_000, None, [1_049_600] * 3, [True, True, False],
+            id="one-image-fits",
+        ),
+        pytest.param(
+            [(1024, 1025)] * 3, 2_000_000, 900_000, [1_800_000, 900_000], [True, False],
+            id="two-fit-at-canvas",
+        ),
+        pytest.param(
+            [(25, 10), (20, 10), (10, 10)], 400, None, [250, 300], [True, False],
+            id="next-item-in-order",
+        ),
+        pytest.param(
+            [(19, 10), (40, 20)], 400, None, [190, 800], [False, False],
+            id="below-half-before-huge",
+        ),
+        pytest.param(
+            [(20, 10), (40, 20)], 400, None, [200, 800], [True, False],
+            id="exactly-half-before-huge",
+        ),
+    ],
+)
+def test_next_image_over_budget(fake_torch, shapes, budget, canvas, units, flags):
+    """Flag only batches at least half full whose next item cannot fit."""
+    images = [PredictionInput(file=png_bytes(*shape)) for shape in shapes]
+    pixels = grant(unit_budget=budget, unit="pixel", aggregation="sum")
+    if canvas is not None:
+        pixels["canvas_pixels"] = canvas
     payload = packing.run_window(Recorder(), images, pixels)
-    assert [m["units"] for m in payload["measurements"]] == [1_049_600] * 3
-    assert next_over_budget(payload) == [True, True, False]
-
-    # Priced at the canvas, two fit and a third does not.
-    payload = packing.run_window(
-        Recorder(),
-        images,
-        grant(unit_budget=2_000_000, unit="pixel", aggregation="sum",
-              canvas_pixels=900_000),
-    )
-    assert [m["units"] for m in payload["measurements"]] == [1_800_000, 900_000]
-    assert next_over_budget(payload) == [True, False]
-
-    # The next item is the one packing takes next: 200 px, not the 100 behind.
-    ordered = [PredictionInput(file=png_bytes(w, 10)) for w in (25, 20, 10)]
-    pixels = grant(unit_budget=400, unit="pixel", aggregation="sum")
-    payload = packing.run_window(Recorder(), ordered, pixels)
-    assert [m["units"] for m in payload["measurements"]] == [250, 300]
-    assert next_over_budget(payload) == [True, False]
-
-    # `max-times-count`: a short text costs as much as the batch's longest.
-    long_text = PredictionInput(data="x" * 8192 * packing.BYTES_PER_TOKEN)
-    short_text = PredictionInput(data="x" * 100 * packing.BYTES_PER_TOKEN)
-    texts = grant(
-        unit_budget=21_000, unit="token", aggregation="max-times-count"
-    )
-    payload = packing.run_window(
-        Recorder(), [long_text, long_text, short_text], texts
-    )
-    assert [m["units"] for m in payload["measurements"]] == [16_384, 100]
-    assert next_over_budget(payload) == [True, False]
-
-    # The queue ran out: the same batch is not full.
-    payload = packing.run_window(Recorder(), [long_text, long_text], texts)
-    assert [m["units"] for m in payload["measurements"]] == [16_384]
-    assert next_over_budget(payload) == [False]
+    assert [m["units"] for m in payload["measurements"]] == units
+    assert next_over_budget(payload) == flags
 
 
-def test_a_small_batch_before_a_huge_item_is_not_flagged(fake_torch):
-    """Below half the budget the old rule stands, however large the next
-    item: 190 px of 400 is not a full batch, 200 px is."""
-    huge = png_bytes(40, 20)
-    pixels = grant(unit_budget=400, unit="pixel", aggregation="sum")
-    for width, flagged in ((19, False), (20, True)):
-        window = [PredictionInput(file=f) for f in (png_bytes(width, 10), huge)]
-        payload = packing.run_window(Recorder(), window, pixels)
-        units = [m["units"] for m in payload["measurements"]]
-        assert units == [width * 10, 800]
-        assert next_over_budget(payload) == [flagged, False], width
+@pytest.mark.parametrize(
+    "tail, units, flags",
+    [
+        pytest.param([100], [16_384, 100], [True, False], id="padded-short-text"),
+        pytest.param([], [16_384], [False], id="empty-queue"),
+    ],
+)
+def test_next_text_costs_as_much_as_the_longest(fake_torch, tail, units, flags):
+    lengths = [8192, 8192] + tail
+    inputs = [PredictionInput(data="x" * n * packing.BYTES_PER_TOKEN) for n in lengths]
+    texts = grant(unit_budget=21_000, unit="token", aggregation="max-times-count")
+    payload = packing.run_window(Recorder(), inputs, texts)
+    assert [m["units"] for m in payload["measurements"]] == units
+    assert next_over_budget(payload) == flags
 
 
 def test_a_batch_cut_short_by_anything_but_the_budget_is_not_flagged(
@@ -1540,9 +1515,7 @@ def test_a_batch_cut_short_by_anything_but_the_budget_is_not_flagged(
 
     # Half the grant's memory is free: batches of 4 against a budget of 8.
     fake_torch.free = 500 * MIB
-    payload = packing.run_window(
-        Recorder(), items(8), grant(unit_budget=8, mb=1000, aggregation="count")
-    )
+    payload = run_items(Recorder(), 8, mb=1000)
     assert [m["units"] for m in payload["measurements"]] == [4, 4]
     assert next_over_budget(payload) == [False, False]
 
@@ -1566,66 +1539,98 @@ def test_a_batch_cut_short_by_anything_but_the_budget_is_not_flagged(
 
 
 def test_a_failing_batch_reports_the_oom_flag_and_the_window_prefix(fake_torch):
-    """The single-item case already carries INFERENCE_OOM_BATCH_SIZE_1 from
-    inferio.impl.utils and must not be double-wrapped, and a failure that is
-    not an OOM gets neither the flag nor the prefix."""
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(Recorder(fail_on=2, oom=True), items(6), grant(unit_budget=2))
-    failure = caught.value
+    failure = failed_window(Recorder(fail_on=2, oom=True), 6, unit_budget=2)
     assert packing.OOM_WINDOW_PREFIX in str(failure)
-    assert len(failure.measurements) == 2, "the batch that ran plus the one that failed"
+    assert len(failure.measurements) == 2, "one completed batch and one failure"
     assert failure.measurements[0].get("oom") is None
     assert failure.measurements[1]["oom"] is True
 
-    single = Recorder(
-        raises=RuntimeError("INFERENCE_OOM_BATCH_SIZE_1: single input OOM")
-    )
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(single, items(1), grant(unit_budget=1))
-    assert str(caught.value).startswith("INFERENCE_OOM_BATCH_SIZE_1:")
-    assert packing.OOM_WINDOW_PREFIX not in str(caught.value)
-    assert caught.value.measurements[0]["oom"] is True
-
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(Recorder(fail_on=1), items(2), grant(unit_budget=2))
-    assert "fixture failure" in str(caught.value)
-    assert packing.OOM_WINDOW_PREFIX not in str(caught.value)
-    assert caught.value.measurements[0].get("oom") is None
+    # A single-item error from the retry helper already has its prefix.
+    single = Recorder(raises=RuntimeError("INFERENCE_OOM_BATCH_SIZE_1: single input OOM"))
+    failure = failed_window(single, 1)
+    assert str(failure).startswith("INFERENCE_OOM_BATCH_SIZE_1:")
+    assert packing.OOM_WINDOW_PREFIX not in str(failure)
+    assert failure.measurements[0]["oom"] is True
 
 
-def test_the_oom_classifier_covers_the_non_cuda_backends(fake_torch):
-    """The negative-signal widening (docs/unified-memory-admission.md): on MPS
-    and on CPU the condition arrives untyped, and the deflation path only ever
-    hears about it through this flag. Conservative all the same — a
-    `RuntimeError` saying nothing about memory is not one."""
-    failures = {
-        "mps": RuntimeError(
-            "MPS backend out of memory (MPS allocated: 18.09 GB, max allowed: "
-            "18.13 GB)."
+MPS_OOM = "MPS backend out of memory (MPS allocated: 18.09 GB, max allowed: 18.13 GB)."
+CPU_OOM = "DefaultCPUAllocator: can't allocate memory"
+
+
+@pytest.mark.parametrize(
+    "error, count, host_ram",
+    [
+        pytest.param(RuntimeError(MPS_OOM), 2, False, id="mps"),
+        pytest.param(RuntimeError(MPS_OOM), 1, False, id="mps-one-item"),
+        pytest.param(
+            RuntimeError(
+                f"[enforce fail at alloc_cpu.cpp:117] . {CPU_OOM}: "
+                "you tried to allocate 12884901888 bytes."
+            ),
+            2, True, id="cpu-allocator",
         ),
-        "cpu-allocator": RuntimeError(
-            "[enforce fail at alloc_cpu.cpp:117] . DefaultCPUAllocator: can't "
-            "allocate memory: you tried to allocate 12884901888 bytes."
+        pytest.param(
+            RuntimeError(f"{CPU_OOM}: you tried to allocate 8 bytes"),
+            2, True, id="cpu-allocator-bare",
         ),
-        "memory-error": MemoryError(),
-    }
-    for name, failure in failures.items():
-        with pytest.raises(packing.WindowFailure) as caught:
-            packing.run_window(Recorder(raises=failure), items(2), grant(unit_budget=2))
-        assert caught.value.measurements[0]["oom"] is True, name
-        assert packing.OOM_WINDOW_PREFIX in str(caught.value), name
+        pytest.param(MemoryError(), 2, True, id="memory-error"),
+        pytest.param(
+            MemoryError("Unable to allocate 8.00 GiB"), 1, True, id="memory-error-one-item"
+        ),
+    ],
+)
+def test_non_cuda_oom_prefix_and_class(fake_torch, error, count, host_ram):
+    failure = failed_window(Recorder(raises=error), count)
+    measurement = failure.measurements[0]
+    assert measurement["oom"] is True
+    assert measurement["oom_class"]["host_ram"] is host_ram
+    assert (packing.OOM_HOST_RAM_PREFIX in str(failure)) is host_ram
+    if host_ram:
+        assert str(failure).startswith(packing.OOM_HOST_RAM_PREFIX)
+    elif count > 1:
+        assert str(failure).startswith(packing.OOM_WINDOW_PREFIX)
 
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(
-            Recorder(raises=RuntimeError("shape mismatch in forward()")),
-            items(2),
-            grant(unit_budget=2),
+
+def test_device_oom_outranks_host_ram(fake_torch):
+    both = packing.classify_oom(RuntimeError(f"{CPU_OOM}\nCUDA out of memory"))
+    assert both["host_ram"] is False
+    chained = RuntimeError(CPU_OOM)
+    chained.__cause__ = RuntimeError("CUDA out of memory")
+    assert packing.classify_oom(chained)["host_ram"] is False
+    wrapped = packing.classify_oom(
+        RuntimeError(
+            f"{packing.OOM_WINDOW_PREFIX} out of GPU memory: "
+            f"{packing.OOM_HOST_RAM_PREFIX} out of host RAM"
         )
-    assert caught.value.measurements[0].get("oom") is None
-    assert packing.OOM_WINDOW_PREFIX not in str(caught.value)
+    )
+    assert wrapped["host_ram"] is False
+    prefixed = packing.classify_oom(RuntimeError("INFERENCE_OOM_HOST_RAM: x"))
+    assert prefixed["host_ram"] is True
 
-    # Every other form a backend with no typed exception actually emits.
-    for text in (
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        pytest.param({"fail_on": 1}, "fixture failure", id="value-error"),
+        pytest.param(
+            {"raises": RuntimeError("shape mismatch in forward()")},
+            "shape mismatch", id="shape-error",
+        ),
+    ],
+)
+def test_non_memory_failure_has_no_oom_prefix(fake_torch, options, message):
+    failure = failed_window(Recorder(**options), 2)
+    assert message in str(failure)
+    assert failure.measurements[0].get("oom") is None
+    assert packing.OOM_WINDOW_PREFIX not in str(failure)
+
+
+# --- Device error messages ---
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         "CUDA out of memory. Tried to allocate 2.00 GiB",
         "CUDA error: out of memory",
         "HIP out of memory. Tried to allocate 512.00 MiB",
@@ -1633,10 +1638,18 @@ def test_the_oom_classifier_covers_the_non_cuda_backends(fake_torch):
         "cublas runtime error: CUBLAS_STATUS_ALLOC_FAILED",
         "cuDNN error: CUDNN_STATUS_ALLOC_FAILED",
         "cudaErrorMemoryAllocation",
-    ):
-        classified = packing.classify_oom(RuntimeError(text))
-        assert classified is not None, text
-        assert classified["source"] == packing.OOM_SOURCE_PATTERN, text
+        "CUDA driver error: out of memory",  # cuMemCreate
+        "cuda runtime error (2) : out of memory",  # torch before 2.0
+        "CUDA failed with error out of memory",  # CTranslate2
+        "HIP failed with error out of memory",
+        "hipErrorOutOfMemory",
+        "ROCm: hipMalloc returned out of memory",
+    ],
+)
+def test_device_oom_wording(fake_torch, text):
+    classified = packing.classify_oom(RuntimeError(text))
+    assert classified is not None
+    assert classified["source"] == packing.OOM_SOURCE_PATTERN
 
 
 # --- Structural out-of-memory classification ---
@@ -1668,10 +1681,16 @@ def test_a_typed_allocator_exception_classifies_structurally(fake_torch_with_oom
     assert classified["exception"] == "torch.FakeTorchOom"
     assert classified["free_mb_at_failure"] == 137, "the live reading at failure"
     assert classified["device"] == "cuda"
+    assert classified["host_ram"] is False
 
     host = packing.classify_oom(MemoryError())
     assert host["source"] == packing.OOM_SOURCE_TYPED
     assert host["exception"] == "MemoryError"
+    assert host["host_ram"] is True
+
+    mixed = MemoryError()
+    mixed.__cause__ = FakeTorchOom("CUDA out of memory")
+    assert packing.classify_oom(mixed)["host_ram"] is False
 
 
 def test_the_typed_tier_holds_on_a_hip_build(fake_rocm_torch):
@@ -1753,30 +1772,6 @@ def test_a_twice_wrapped_allocator_exception_is_still_an_oom(
     assert packing.classify_oom(looping)["source"] == packing.OOM_SOURCE_TYPED
 
 
-def test_every_device_wording_of_out_of_memory_is_still_an_oom(fake_torch):
-    """The spellings a fixed substring list loses. Each is emitted by
-    something in this project's own venv, and a missed one leaves the
-    orchestrator over-admitting against a model that cannot take it."""
-    wordings = (
-        # torch's driver-API path (expandable_segments allocates through
-        # cuMemCreate, which reports in the driver's own vocabulary)
-        "CUDA driver error: out of memory",
-        # torch before 2.0
-        "cuda runtime error (2) : out of memory",
-        # CTranslate2 (faster-whisper): "CUDA failed with error " + the
-        # runtime's error string
-        "CUDA failed with error out of memory",
-        "HIP failed with error out of memory",
-        # the HIP enum spellings, which say nothing else
-        "hipErrorOutOfMemory",
-        "ROCm: hipMalloc returned out of memory",
-    )
-    for text in wordings:
-        classified = packing.classify_oom(RuntimeError(text))
-        assert classified is not None, text
-        assert classified["source"] == packing.OOM_SOURCE_PATTERN, text
-
-
 def test_a_device_token_must_be_a_whole_word(fake_torch):
     """A bare "out of memory" naming no device is not one: this exact wording
     would deflate a healthy model on a GPU with 96 GB free.
@@ -1793,48 +1788,53 @@ def test_a_device_token_must_be_a_whole_word(fake_torch):
         assert packing.classify_oom(healthy) is None, word
 
 
-def test_a_failed_batch_carries_its_class_on_the_measurement(
-    fake_torch_with_oom_type,
-):
-    """And the half the orchestrator acts on: no class and no flag means
-    *this was not a memory event*, so nothing may deflate on it."""
+def test_a_failed_batch_carries_its_class_on_the_measurement(fake_torch_with_oom_type):
     fake_torch_with_oom_type.free = 64 * MIB
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(
-            Recorder(raises=FakeTorchOom("CUDA out of memory")),
-            items(2),
-            grant(unit_budget=2),
-        )
-    measurement = caught.value.measurements[0]
+    failure = failed_window(Recorder(raises=FakeTorchOom("CUDA out of memory")), 2)
+    measurement = failure.measurements[0]
     assert measurement["oom"] is True
     assert measurement["oom_class"]["source"] == packing.OOM_SOURCE_TYPED
     assert measurement["oom_class"]["free_mb_at_failure"] == 64
 
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(
-            Recorder(raises=ValueError("the caption cache is out of memory slots")),
-            items(2),
-            grant(unit_budget=2),
-        )
-    measurement = caught.value.measurements[0]
+    healthy = Recorder(raises=ValueError("the caption cache is out of memory slots"))
+    failure = failed_window(healthy, 2)
+    measurement = failure.measurements[0]
     assert measurement.get("oom") is None
     assert "oom_class" not in measurement
-    assert packing.OOM_WINDOW_PREFIX not in str(caught.value)
+    assert packing.OOM_WINDOW_PREFIX not in str(failure)
 
 
 def test_an_internally_absorbed_oom_carries_the_marker_class(
     fake_torch, fake_oom_retry
 ):
-    class Halving:
-        def predict(self, inputs):
-            fake_oom_retry.record(largest=len(inputs), halvings=1)
-            return [None] * len(inputs)
+    def halve_on_device(count):
+        fake_oom_retry.record(largest=count, halvings=1)
 
-    payload = packing.run_window(Halving(), items(2), grant(unit_budget=2))
-    measurement = payload["measurements"][0]
-    assert measurement["oom"] is True
-    assert measurement["oom_class"]["source"] == packing.OOM_SOURCE_MARKER
-    assert measurement["oom_class"]["exception"] == packing.OOM_HALVING_WITNESS
+    def halve_on_host(count):
+        fake_oom_retry.record(largest=count, halvings=1, host_ram=True)
+
+    def halve_on_both(count):
+        halve_on_device(count)
+        halve_on_host(count)
+
+    for halve, host_ram in [(halve_on_device, False), (halve_on_host, True)]:
+        measurement = run_items(Recorder(on_batch=halve), 2)["measurements"][0]
+        assert measurement["oom"] is True
+        assert measurement["oom_class"]["source"] == packing.OOM_SOURCE_MARKER
+        assert measurement["oom_class"]["exception"] == packing.OOM_HALVING_WITNESS
+        assert measurement["oom_class"]["host_ram"] is host_ram
+
+    # A GPU halving outranks a subsequent host halving or failure, even at one item.
+    payload = run_items(Recorder(on_batch=halve_on_both), 2)
+    assert payload["measurements"][0]["oom_class"]["host_ram"] is False
+    single = RuntimeError(f"{packing.OOM_HOST_RAM_PREFIX} single input")
+    for error, count, prefix in [
+        (MemoryError(), 2, packing.OOM_WINDOW_PREFIX),
+        (single, 1, "INFERENCE_OOM_BATCH_SIZE_1:"),
+    ]:
+        failure = failed_window(Recorder(on_batch=halve_on_both, raises=error), count)
+        assert failure.measurements[0]["oom_class"]["host_ram"] is False
+        assert str(failure).startswith(prefix)
 
 
 def test_the_classifier_never_raises(fake_torch):
@@ -1852,14 +1852,11 @@ def test_a_failed_batch_is_never_priced(fake_torch):
     sample whose peak stops wherever the call gave up, dragging the fitted
     slope low. No failure path prices its batch — an output-count mismatch
     included — but the peaks are still reported."""
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(Recorder(wrong_count=True), items(2), grant(unit_budget=2))
-    assert "returned 0 outputs" in str(caught.value)
-    assert "units" not in caught.value.measurements[0]
+    failure = failed_window(Recorder(wrong_count=True), 2)
+    assert "returned 0 outputs" in str(failure)
+    assert "units" not in failure.measurements[0]
 
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(Recorder(fail_on=2), items(4), grant(unit_budget=2))
-    measurements = caught.value.measurements
+    measurements = failed_window(Recorder(fail_on=2), 4, unit_budget=2).measurements
     assert len(measurements) == 2
     assert measurements[0]["units"] == 2, "the batch that completed is priced"
     assert "units" not in measurements[1], "the batch that failed is not"
@@ -1882,34 +1879,16 @@ def slowing_impl(cuda):
     return SimpleNamespace(predict=predict)
 
 
-def test_throughput_collapse_flags_a_spilling_growth_batch(fake_torch):
-    """The WDDM synthetic negative: an over-budget allocation silently spills
-    to system RAM, so over-admission shows up as a throughput collapse instead
-    of an exception. Only upward-or-equal steps compare — a window's smaller
-    tail batch amortizes the fixed per-call overhead over less work and is
-    legitimately slower, and flagging it would deflate a healthy worker once
-    per window forever."""
-    # 5 items at a budget of 2 -> batches of 2, 2, 1: two comparable steps and
-    # one non-comparable tail.
-    payload = packing.run_window(slowing_impl(fake_torch), items(5), grant(unit_budget=2))
+@pytest.mark.parametrize("backend", ["fake_torch", "fake_rocm_torch"], ids=["cuda", "rocm"])
+def test_throughput_collapse_flags_a_spilling_growth_batch(request, backend):
+    """On CUDA and HIP, compare equally sized growing batches even when the
+    backend has other OOM signals. A smaller tail can be slow from overhead."""
+    cuda = request.getfixturevalue(backend)
+    payload = run_items(slowing_impl(cuda), 5, unit_budget=2)
     flags = [m.get("throughput_collapse") for m in payload["measurements"]]
     assert flags[0] is None, "the first growing batch has no comparator"
     assert flags[1] is True, "units/sec fell far below the previous growth batch"
     assert not flags[2], "the tail batch is a downward step, however slow"
-
-
-def test_throughput_collapse_stays_active_on_a_rocm_worker(fake_rocm_torch):
-    """Platform-neutral by design (docs/rocm-batch-calibration-parity.md, D8):
-    on ROCm the crisp hipMalloc OOM is the primary negative signal, but the
-    comparator stays live as a generic over-admission guard, and the HIP
-    memory-tier differences do not starve it of the pool-growth signal."""
-    payload = packing.run_window(
-        slowing_impl(fake_rocm_torch), items(5), grant(unit_budget=2)
-    )
-    flags = [m.get("throughput_collapse") for m in payload["measurements"]]
-    assert flags[0] is None
-    assert flags[1] is True, "the spill is flagged on HIP exactly as on CUDA"
-    assert not flags[2], "the tail batch stays non-comparable on HIP too"
 
 
 def test_the_comparator_ages_out_after_a_run_of_non_comparable_batches(fake_torch):
@@ -1918,19 +1897,15 @@ def test_the_comparator_ages_out_after_a_run_of_non_comparable_batches(fake_torc
     against a rate the model no longer runs at — so it retires, and
     `reset_comparator` clears it outright."""
 
-    def growing(inputs):
-        fake_torch.grow_pool(1)
-        return [None] * len(inputs)
-
-    primer = SimpleNamespace(predict=growing)
-    packing.run_window(primer, items(2), grant(unit_budget=2))
+    primer = Recorder(on_batch=lambda _: fake_torch.grow_pool(1))
+    run_items(primer, 2)
     assert packing._last_growth is not None
-    warm = SimpleNamespace(predict=lambda inputs: [None] * len(inputs))
+    warm = idle_impl()
     for _ in range(packing.COMPARATOR_MAX_AGE):
-        packing.run_window(warm, items(1), grant(unit_budget=1))
+        run_items(warm, 1)
     assert packing._last_growth is None, "the stale comparator was retired"
 
-    packing.run_window(primer, items(2), grant(unit_budget=2))
+    run_items(primer, 2)
     assert packing._last_growth is not None
     packing.reset_comparator()
     assert packing._last_growth is None
@@ -1939,33 +1914,33 @@ def test_the_comparator_ages_out_after_a_run_of_non_comparable_batches(fake_torc
 # --- Impl-internal sub-batching (unpriceable batches) ---
 
 
-def test_an_internally_split_batch_is_reported_unpriced(fake_torch, fake_oom_retry):
-    """Several shipped impls sub-batch inside predict. The allocator peaks then
-    describe a fraction of the packed units, and reporting the packed figure
-    would bias the fitted slope low — which is over-admission, the failure the
-    whole design exists to prevent. So `units` is omitted."""
+@pytest.mark.parametrize(
+    "count, calls, priced, oom",
+    [
+        pytest.param(4, [(1, 0)], False, None, id="one-at-a-time"),
+        pytest.param(3, [(3, 0)], True, None, id="whole-chunk"),
+        pytest.param(4, [(2, 2)], False, True, id="halved"),
+        pytest.param(3, [(0, 0)], False, None, id="nothing-executed"),
+        pytest.param(4, [(4, 2), (4, 0)], True, True, id="first-pass-halved"),
+    ],
+)
+def test_retry_measurements(fake_torch, fake_oom_retry, count, calls, priced, oom):
+    """Only whole batches have meaningful units. Halvings survive a later
+    clean helper call because the harness also checks the cumulative total."""
 
-    class Splitting:
-        def predict(self, inputs):
-            fake_torch.grow_pool(20)
-            # The impl ran one item at a time, whatever it was handed.
-            fake_oom_retry.record(largest=1)
-            return [None] * len(inputs)
+    def record(_):
+        fake_torch.grow_pool(20)
+        for largest, halvings in calls:
+            fake_oom_retry.record(largest=largest, halvings=halvings)
 
-    payload = packing.run_window(Splitting(), items(4), grant(unit_budget=4))
+    payload = run_items(Recorder(on_batch=record), count)
     measurement = payload["measurements"][0]
-    assert measurement["items"] == 4
-    assert "units" not in measurement, "only partly executed: unpriceable"
-    assert measurement.get("oom") is None, "no halvings, so no negative sample"
-
-    class Whole:
-        def predict(self, inputs):
-            fake_torch.grow_pool(20)
-            fake_oom_retry.record(largest=len(inputs))
-            return [None] * len(inputs)
-
-    whole = packing.run_window(Whole(), items(3), grant(unit_budget=3))
-    assert whole["measurements"][0]["units"] == 3, "a whole chunk is priced"
+    assert measurement["items"] == count
+    assert measurement.get("oom") is oom
+    if priced:
+        assert measurement["units"] == count
+    else:
+        assert "units" not in measurement
 
 
 def test_a_stale_retry_record_does_not_unprice_the_next_batch(
@@ -1974,84 +1949,21 @@ def test_a_stale_retry_record_does_not_unprice_the_next_batch(
     """The generation counter is what makes the reading unambiguous: an impl
     that consults the retry helper on one batch and not the next must not have
     the first batch's record applied to the second."""
-    calls = {"n": 0}
 
-    class Sometimes:
-        def predict(self, inputs):
-            calls["n"] += 1
-            fake_torch.grow_pool(5)
-            if calls["n"] == 1:
-                fake_oom_retry.record(largest=1)
-            return [None] * len(inputs)
+    def record_first(_):
+        fake_torch.grow_pool(5)
+        if len(model.batches) == 1:
+            fake_oom_retry.record(largest=1)
 
-    payload = packing.run_window(Sometimes(), items(4), grant(unit_budget=2))
-    units = [m.get("units") for m in payload["measurements"]]
-    assert units == [None, 2], (
-        "the first batch is unpriceable; the second consulted nothing and is "
-        "priced normally"
-    )
-
-
-def test_absorbed_halvings_are_reported_as_a_negative_sample(
-    fake_torch, fake_oom_retry
-):
-    """An OOM the impl's own halving loop swallowed is invisible unless the
-    harness reports it, and it is exactly the signal the deflation path exists
-    for. A record that moved with `largest == 0` is easyOCR's `readtext` shape
-    — 'executed nothing here', not 'ran the whole batch' — so that batch is
-    unpriceable too."""
-
-    class Recording:
-        def __init__(self, largest, halvings=0):
-            self.largest, self.halvings = largest, halvings
-
-        def predict(self, inputs):
-            fake_torch.grow_pool(20)
-            fake_oom_retry.record(largest=self.largest, halvings=self.halvings)
-            return [None] * len(inputs)
-
-    halved = packing.run_window(
-        Recording(2, halvings=2), items(4), grant(unit_budget=4)
-    )["measurements"][0]
-    assert halved["oom"] is True
-    assert "units" not in halved, "2 of 4 executed: unpriceable too"
-
-    nothing = packing.run_window(Recording(0), items(3), grant(unit_budget=3))
-    measurement = nothing["measurements"][0]
-    assert measurement["items"] == 3
-    assert "units" not in measurement, "largest == 0 means nothing ran there"
-
-
-def test_halvings_in_an_earlier_helper_call_still_flag_the_batch(
-    fake_torch, fake_oom_retry
-):
-    """Impls that call `run_with_oom_retry` twice per `predict` leave only the
-    last call's record, so an OOM the first pass absorbed is invisible in it —
-    the process-total counter, diffed across the call, catches it."""
-
-    class TwoTowers:
-        def predict(self, inputs):
-            fake_torch.grow_pool(20)
-            # First pass: halved twice before it fit, then ran everything.
-            fake_oom_retry.record(largest=len(inputs), halvings=2)
-            # Second pass: clean, and its record is the one left standing.
-            fake_oom_retry.record(largest=len(inputs))
-            return [None] * len(inputs)
-
-    payload = packing.run_window(TwoTowers(), items(4), grant(unit_budget=4))
-    measurement = payload["measurements"][0]
-    assert measurement["oom"] is True, (
-        "the first pass's absorbed OOM must not be lost with its record"
-    )
-    # Both passes ran the whole batch, so it stays priceable — the `oom` flag is
-    # what keeps it out of the fit and deflates the ramp.
-    assert measurement["units"] == 4
+    model = Recorder(on_batch=record_first)
+    payload = run_items(model, 4, unit_budget=2)
+    assert [m.get("units") for m in payload["measurements"]] == [None, 2]
 
 
 def test_an_impl_that_never_uses_the_retry_helper_is_priced(fake_torch):
     """No `inferio.impl.utils` in sys.modules at all: nothing is known, which
     is 'no information', not 'ran a smaller batch'."""
-    payload = packing.run_window(Recorder(), items(2), grant(unit_budget=2))
+    payload = run_items(Recorder(), 2)
     assert payload["measurements"][0]["units"] == 2
 
 
@@ -2073,27 +1985,18 @@ def test_a_warm_pool_batch_is_never_a_collapse(fake_torch):
     repeat that happens to be slow says nothing. The growing ones carry the
     allocator deltas the fit is built on."""
 
-    class SlowButWarm:
-        def predict(self, inputs):
-            import time
+    import time
 
-            time.sleep(0.02)
-            return [None] * len(inputs)
-
-    def growing(inputs):
-        fake_torch.grow_pool(64)
-        return [None] * len(inputs)
-
-    primed = packing.run_window(
-        SimpleNamespace(predict=growing), items(2), grant(unit_budget=2)
-    )
+    growing = Recorder(on_batch=lambda _: fake_torch.grow_pool(64))
+    primed = run_items(growing, 2)
     measurement = primed["measurements"][0]
     assert measurement["reserved_before_mb"] == 0
     assert measurement["peak_reserved_mb"] == 64
     assert measurement["duration_ms"] is not None
     assert primed["memory"]["reserved_mb"] == 64
 
-    payload = packing.run_window(SlowButWarm(), items(2), grant(unit_budget=1))
+    warm = Recorder(on_batch=lambda _: time.sleep(0.02))
+    payload = run_items(warm, 2, unit_budget=1)
     assert all(
         m.get("throughput_collapse") is None for m in payload["measurements"]
     ), "no pool growth, no synthetic negative"
@@ -2145,26 +2048,22 @@ def test_reactive_shrink_needs_two_consecutive_under_grant_windows(fake_torch):
     fake_torch.allocated = 0
     packing.run_window(impl, items(1), squeezed)
     assert packing._under_grant_windows == 1
-    packing.run_window(impl, items(1), grant(unit_budget=1, mb=900))
+    run_items(impl, 1, mb=900)
     assert packing._under_grant_windows == 0, "800 <= 900: no squeeze"
     packing.run_window(impl, items(1), squeezed)
     assert fake_torch.empty_cache_calls == 1, "the count restarted from zero"
 
 
-def test_a_shrink_resets_the_throughput_comparator(fake_torch):
-    """Post-`empty_cache()` batches regrow the pool from nothing and are
-    legitimately slower than warm-pool ones. Comparing across the event would
-    flag a healthy regrowth batch as a WDDM memory spill and deflate the
-    worker for it."""
-
-    def growing(inputs):
-        fake_torch.grow_pool(500)
-        return [None] * len(inputs)
-
-    packing.run_window(SimpleNamespace(predict=growing), items(1), grant(unit_budget=1))
-    assert packing._last_growth is not None, "the comparator is primed"
-
+@pytest.fixture
+def primed_pool(fake_torch):
+    """Prime the comparator, then drop the batch's tensors while keeping its pool."""
+    run_items(Recorder(on_batch=lambda _: fake_torch.grow_pool(500)), 1)
+    assert packing._last_growth is not None
     fake_torch.allocated = 0
+
+
+def test_a_shrink_resets_the_throughput_comparator(fake_torch, primed_pool):
+    """Comparing cold regrowth to a warm batch could spuriously flag a spill."""
     impl = idle_impl()
     squeezed = grant(unit_budget=1, mb=100)  # 100 < 0.8 * 500
     packing.run_window(impl, items(1), squeezed)
@@ -2174,21 +2073,10 @@ def test_a_shrink_resets_the_throughput_comparator(fake_torch):
     assert packing._last_growth is None, "the released pool retired the comparator"
 
 
-def test_an_impl_clearing_the_cache_goes_through_the_accounted_path(fake_torch):
-    """`inferio.impl.utils.clear_cache()` — the OOM-retry ladder's release —
-    must not drop the pool behind the harness's back: the next batch would
-    re-grow from cold and be scored against the previous warm-pool rate, a
-    `throughput_collapse` nothing collapsed."""
+def test_an_impl_clearing_the_cache_goes_through_the_accounted_path(primed_pool):
+    """The OOM-retry ladder must also retire the warm-pool comparator."""
     from inferio.impl.utils import clear_cache
 
-    def growing(inputs):
-        fake_torch.grow_pool(500)
-        return [None] * len(inputs)
-
-    packing.run_window(SimpleNamespace(predict=growing), items(1), grant(unit_budget=1))
-    assert packing._last_growth is not None, "the comparator is primed"
-
-    fake_torch.allocated = 0  # the batch's tensors are gone; its pool is not
     with mock.patch.dict(memory._release_state, {"released_mb": None}, clear=False):
         clear_cache()
         assert memory.last_release()[0] == 500, "the memory module sized it"
@@ -2201,14 +2089,11 @@ def test_an_impl_release_stamps_no_regrow_on_the_next_batch(fake_torch):
     on the batch after it, which re-grew nothing."""
     from inferio.impl.utils import clear_cache
 
-    def releasing(inputs):
+    def release(_):
         fake_torch.grow_pool(500)
         clear_cache()
-        return [None] * len(inputs)
 
-    payload = packing.run_window(
-        SimpleNamespace(predict=releasing), items(2), grant(unit_budget=1)
-    )
+    payload = run_items(Recorder(on_batch=release), 2, unit_budget=1)
     assert fake_torch.empty_cache_calls == 2, "both batches released"
     assert all("regrow_mb" not in m for m in payload["measurements"])
     assert all("regrow_after" not in m for m in payload["measurements"])
@@ -2227,54 +2112,61 @@ def test_the_impls_release_still_works_without_the_harness(fake_torch):
     assert fake_torch.empty_cache_calls == 1, "the torch cache was emptied"
 
 
-def test_no_grant_mb_and_no_pool_never_shrink(fake_torch):
-    """Non-signals that must not accumulate towards a release: a grant frame
-    carrying no `mb` key at all, and a worker holding no pool."""
+@pytest.mark.parametrize(
+    "reserved, allocated, split, mb, windows",
+    [
+        pytest.param(1000, 0, 0, None, 4, id="missing-mb"),
+        pytest.param(0, 0, 0, 100, 4, id="empty-pool"),
+        pytest.param(packing.MIN_RELEASE_MB - 1, 0, 0, 0, 6, id="blind-small-pool"),
+        pytest.param(3000, 2400, 0, 600, 6, id="grant-covers-slack"),
+        pytest.param(1024, 32, 992, 1, 6, id="all-free-blocks-split"),
+    ],
+)
+def test_no_shrink_without_returnable_surplus(
+    fake_torch, reserved, allocated, split, mb, windows
+):
+    """Live weights and the free part of a split segment cannot be returned."""
+    fake_torch.reserved = reserved * MIB
+    fake_torch.allocated = allocated * MIB
+    fake_torch.inactive_split = split * MIB
     impl = idle_impl()
-    no_mb = grant(unit_budget=1)
-    del no_mb["mb"]
-    cases = ((1000 * MIB, no_mb), (0, grant(unit_budget=1, mb=100)))
-    for reserved, this in cases:
-        fake_torch.reserved, fake_torch.allocated = reserved, 0
-        for _ in range(4):
-            packing.run_window(impl, items(1), this)
-        assert fake_torch.empty_cache_calls == 0, this
-        assert packing._under_grant_windows == 0, this
+    wire = grant(unit_budget=1, mb=mb)
+    if mb is None:
+        del wire["mb"]
+    for _ in range(windows):
+        packing.run_window(impl, items(1), wire)
+    assert fake_torch.empty_cache_calls == 0
+    assert packing._under_grant_windows == 0
+    assert fake_torch.reserved == reserved * MIB
 
 
-def test_a_memory_blind_grant_releases_a_pool_that_pinned_the_gpu(fake_torch):
-    """`mb = 0` is the host saying the GPU had nothing left to price this
-    window against, and when what filled it is this worker's own pool, nothing
-    else will ever release it — those zero-MB grants are the pool's own doing.
-    So a memory-blind window counts as an under-grant window, and two of them
-    hand the slack back."""
-    fake_torch.reserved = 22_000 * MIB
-    fake_torch.allocated = 400 * MIB
+@pytest.mark.parametrize(
+    "reserved, allocated, mb",
+    [
+        pytest.param(22_000, 400, 0, id="blind-pinned-gpu"),
+        pytest.param(3000, 2400, 100, id="grant-below-slack"),
+        pytest.param(1024, 32, 1, id="all-free-blocks-whole"),
+    ],
+)
+def test_two_squeezed_windows_release_only_slack(fake_torch, reserved, allocated, mb):
+    """Even a zero-MiB grant can signal that our own pool filled the card."""
+    fake_torch.reserved = reserved * MIB
+    fake_torch.allocated = allocated * MIB
     impl = idle_impl()
-    blind = grant(unit_budget=1, mb=0)
-
-    packing.run_window(impl, items(1), blind)
-    assert fake_torch.empty_cache_calls == 0, "one window is not evidence"
+    squeezed = grant(unit_budget=1, mb=mb)
+    first = packing.run_window(impl, items(1), squeezed)
+    assert fake_torch.empty_cache_calls == 0
     assert packing._under_grant_windows == 1
+    assert "trimmed" not in first["measurements"][0]
 
-    second = packing.run_window(impl, items(1), blind)
+    second = packing.run_window(impl, items(1), squeezed)
     assert fake_torch.empty_cache_calls == 1
     assert second["measurements"][0]["trimmed"] is True
-    assert fake_torch.reserved == 400 * MIB, "the live tensors stayed"
+    assert fake_torch.reserved == allocated * MIB, "live tensors stayed"
 
-
-def test_a_memory_blind_grant_ignores_a_pool_too_small_to_be_the_cause(
-    fake_torch,
-):
-    """The other half: a worker squeezed to `mb = 0` by somebody else's memory
-    holds nothing worth returning, and releasing every other window for the
-    rest of the job would be a per-window `empty_cache()`."""
-    fake_torch.reserved = packing.SHRINK_BLIND_SLACK_MB * MIB - MIB
-    fake_torch.allocated = 0
-    impl = idle_impl()
-    for _ in range(6):
-        packing.run_window(impl, items(1), grant(unit_budget=1, mb=0))
-    assert fake_torch.empty_cache_calls == 0
+    for _ in range(2):
+        packing.run_window(impl, items(1), squeezed)
+    assert fake_torch.empty_cache_calls == 1, "no slack left"
     assert packing._under_grant_windows == 0
 
 
@@ -2299,7 +2191,7 @@ def test_a_blind_release_happens_once_until_a_grant_carries_memory(fake_torch):
     assert fake_torch.empty_cache_calls == 1, "no second blind release"
 
     fake_torch.reserved = 22_000 * MIB
-    packing.run_window(impl, items(1), grant(unit_budget=2, mb=113))
+    run_items(impl, 1, unit_budget=2, mb=113)
     packing.run_window(impl, items(1), blind)
     packing.run_window(impl, items(1), blind)
     assert fake_torch.empty_cache_calls == 2, "a grant with memory re-armed it"
@@ -2329,95 +2221,6 @@ def test_a_worker_without_torch_never_shrinks():
     attempt to create a context in order to find that out."""
     assert packing.maybe_shrink(1) is False
     assert packing._under_grant_windows == 0
-
-
-def test_the_shrink_compares_the_grant_against_slack_not_the_whole_pool(fake_torch):
-    """The grant is an *incremental* activation reservation while
-    `memory_reserved()` is the whole pool, weights included, so comparing them
-    would fire every other window and release a pool with nothing spare in it.
-    Only `reserved - allocated` can be handed back."""
-    # A loaded model: a 3000 MiB pool of which 2400 MiB is live weights.
-    fake_torch.reserved = 3000 * MIB
-    fake_torch.allocated = 2400 * MIB
-    impl = idle_impl()
-    # A window granted 600 MiB against 600 MiB of releasable slack: it wants
-    # essentially everything that could be freed, so freeing it buys nobody
-    # anything. Under the old rule (600 < 0.8 * 3000) this fired on window 2.
-    steady = grant(unit_budget=1, mb=600)
-    for _ in range(6):
-        packing.run_window(impl, items(1), steady)
-    assert fake_torch.empty_cache_calls == 0, (
-        "a pool that is nearly all weights is not slack the worker is hoarding"
-    )
-    assert packing._under_grant_windows == 0
-    assert fake_torch.reserved == 3000 * MIB, "and the weights were never dropped"
-
-
-def test_a_grant_far_below_the_slack_still_releases_the_pool(fake_torch):
-    """The other half of the same rule, on a pool that is mostly weights: two
-    consecutive windows release the free blocks and keep the weights, and
-    cannot immediately re-trigger because the slack is gone."""
-    fake_torch.reserved = 3000 * MIB
-    fake_torch.allocated = 2400 * MIB
-    impl = idle_impl()
-    squeezed = grant(unit_budget=1, mb=100)  # 100 < 0.8 * (3000 - 2400)
-
-    first = packing.run_window(impl, items(1), squeezed)
-    assert fake_torch.empty_cache_calls == 0, "one window is not evidence"
-    assert "trimmed" not in first["measurements"][0]
-
-    second = packing.run_window(impl, items(1), squeezed)
-    assert fake_torch.empty_cache_calls == 1
-    assert second["measurements"][0]["trimmed"] is True
-    assert fake_torch.reserved == 2400 * MIB, "the weights stayed"
-
-    for _ in range(2):
-        packing.run_window(impl, items(1), squeezed)
-    assert fake_torch.empty_cache_calls == 1, "self-limiting: no slack left"
-    assert packing._under_grant_windows == 0
-
-
-def test_a_fragmented_pool_is_not_released_for_bytes_the_driver_keeps(fake_torch):
-    """`reserved - allocated` counts the free remainder of every
-    segment a live block splits, and `empty_cache()` cannot return those: an
-    idle GPU measured 992 MiB claimed and **0** returned on a pool split out
-    of one big allocation. Slack nets the split term, so the release the
-    driver would refuse is never counted towards firing."""
-    # 1 024 MiB of pool, 32 MiB live, and every free byte inside a split
-    # segment: the pattern that returned nothing.
-    fake_torch.reserved = 1024 * MIB
-    fake_torch.allocated = 32 * MIB
-    fake_torch.inactive_split = 992 * MIB
-    impl = idle_impl()
-    squeezed = grant(unit_budget=1, mb=1)  # far below the gross 992 MiB
-    for _ in range(6):
-        packing.run_window(impl, items(1), squeezed)
-    assert fake_torch.empty_cache_calls == 0, (
-        "a release that returns nothing is not a release worth making"
-    )
-    assert packing._under_grant_windows == 0, "and no hysteresis accumulates"
-    assert fake_torch.reserved == 1024 * MIB
-
-
-def test_a_clean_pool_of_the_same_size_is_still_released(fake_torch):
-    """The control for the test above, byte for byte: the same 1 024 MiB pool
-    and the same 32 MiB of live tensors, with the free blocks in whole
-    segments. `empty_cache()` returns them, so the rule fires on the second
-    window exactly as it did before the split term existed."""
-    fake_torch.reserved = 1024 * MIB
-    fake_torch.allocated = 32 * MIB
-    fake_torch.inactive_split = 0
-    impl = idle_impl()
-    squeezed = grant(unit_budget=1, mb=1)
-
-    first = packing.run_window(impl, items(1), squeezed)
-    assert fake_torch.empty_cache_calls == 0, "one window is not evidence"
-    assert "trimmed" not in first["measurements"][0]
-
-    second = packing.run_window(impl, items(1), squeezed)
-    assert fake_torch.empty_cache_calls == 1
-    assert second["measurements"][0]["trimmed"] is True
-    assert fake_torch.reserved == 32 * MIB, "the live tensors stayed"
 
 
 def test_after_a_release_that_returned_nothing_the_slack_must_grow_first():
@@ -2539,6 +2342,33 @@ def image_items(count: int, width: int = 40, height: int = 30):
     return [PredictionInput(file=png_bytes(width, height)) for _ in range(count)]
 
 
+def test_failed_shape_window_restores_each_host_limit(fake_torch, monkeypatch):
+    """A later single-item index error must undo every shape override,
+    preserving the distinct live host RAM cut on each earlier batch.
+    """
+    readings = iter([6_000, 5_000, 4_000])
+    monkeypatch.setattr(memory, "ram_free_total_mb", lambda: (next(readings), 64_000))
+    monkeypatch.setattr(memory, "ram_pool_mb", lambda: (None, 1_000))
+    model = Ceiling(2)
+
+    def fail_single(count):
+        if count == 1:
+            raise RuntimeError(
+                "[MPSNDArray initWithDevice:descriptor:] Error: total bytes of NDArray > 2**32"
+            )
+
+    model.on_batch = fail_single
+    with pytest.raises(packing.WindowFailure) as caught:
+        packing.run_window(
+            model, image_items(5), grant(unit_budget=5, ram_mb=5_000, ram_reserve_mb=2_000)
+        )
+    assert [len(batch) for batch in model.batches] == [2, 2, 1]
+    assert [m.get("clamped") for m in caught.value.measurements] == [
+        {"from_units": 5, "to_units": size, "free_mb": free, "reason": "host_ram"}
+        for size, free in [(4, 6_000), (3, 5_000), (2, 4_000)]
+    ]
+
+
 def test_a_shape_ceiling_trims_the_batch_and_says_why(fake_torch):
     """The designed path: asked before the batch runs, so the batch that runs
     is whole — a clean *priced* sample — and `clamped.reason` says why it was
@@ -2581,7 +2411,7 @@ def test_the_ceiling_is_asked_with_the_headers_the_pricer_already_read():
     assert counted.asked[0] == [(40, 30)] * 4
 
     plain = Recorder()
-    packing.run_window(plain, items(4), grant(unit_budget=4, unit="item"))
+    run_items(plain, 4)
     assert [len(batch) for batch in plain.batches] == [4], "no hook, no ceiling"
 
 
@@ -2608,9 +2438,7 @@ def test_a_memory_clamp_and_a_shape_ceiling_merge_into_one_report(fake_torch):
     # `reason` is additive on the wire: its absence means the memory clamp,
     # which is what every older worker emitted.
     fake_torch.free = 100 * MIB
-    alone = packing.run_window(
-        Recorder(), items(4), grant(unit_budget=8, mb=1000, aggregation="count")
-    )
+    alone = run_items(Recorder(), 4, unit_budget=8, mb=1000)
     assert alone["measurements"][0]["clamped"] == {
         "from_units": 8,
         "to_units": 1,
@@ -2618,67 +2446,62 @@ def test_a_memory_clamp_and_a_shape_ceiling_merge_into_one_report(fake_torch):
     }
 
 
-def test_an_impl_that_caps_itself_is_reported_as_a_ceiling_not_an_oom(
-    fake_torch, fake_oom_retry
-):
-    """The backstop, for a ceiling the harness could not pre-empt: it reaches
-    the harness through `total_index_limit_events`, and the batch is
-    unpriceable *and* explained without ever setting `oom`. The other half of
-    the separation: the halving counter still produces the negative sample the
-    deflation path exists for, and acquires no `clamped` map."""
+@pytest.mark.parametrize(
+    "count, largest, expected",
+    [
+        pytest.param(5, 2, 2, id="self-capped"),
+        pytest.param(4, 0, 0, id="per-image-fallback"),
+        pytest.param(4, None, 4, id="missing-retry-record"),
+    ],
+)
+def test_internal_shape_ceiling(fake_torch, fake_oom_retry, count, largest, expected):
+    """Zero means the helper ran nothing. Without a fresh record the harness
+    only knows the size it handed to the impl."""
 
-    class SelfCapping:
-        def predict(self, inputs):
-            if len(inputs) > 2:
-                fake_oom_retry.record(2)
-                fake_oom_retry.note_index_limit()
-            else:
-                fake_oom_retry.record(len(inputs))
-            return [None] * len(inputs)
+    if largest is None:
+        fake_oom_retry.record(0)  # A previous call's zero must not count.
+        fake_oom_retry.note_index_limit()
 
-    payload = packing.run_window(
-        SelfCapping(), items(5), grant(unit_budget=5, aggregation="count")
-    )
-    measurement = payload["measurements"][0]
+    def hit_limit(size):
+        if largest is not None:
+            fake_oom_retry.record(min(size, largest))
+            if size <= largest:
+                return
+        fake_oom_retry.note_index_limit()
+
+    measurement = run_items(Recorder(on_batch=hit_limit), count)["measurements"][0]
     assert measurement["clamped"] == {
-        "from_units": 5,
-        "to_units": 2,
+        "from_units": count,
+        "to_units": expected,
         "reason": "index_limit",
         "free_mb": 8000,
     }
-    assert "units" not in measurement, "it did not run the batch it was handed"
-    assert "oom" not in measurement and "oom_class" not in measurement, (
-        "a shape ceiling is not a negative sample"
-    )
+    assert "oom" not in measurement and "oom_class" not in measurement
+    if largest is not None:
+        assert "units" not in measurement
 
-    class Halving:
-        def predict(self, inputs):
-            fake_oom_retry.record(2, halvings=1)
-            return [None] * len(inputs)
 
-    halved = packing.run_window(
-        Halving(), items(5), grant(unit_budget=5, aggregation="count")
-    )["measurements"][0]
+def test_halving_does_not_report_a_ceiling(fake_torch, fake_oom_retry):
+    impl = Recorder(on_batch=lambda _: fake_oom_retry.record(2, halvings=1))
+    halved = run_items(impl, 5)["measurements"][0]
     assert halved["oom"] is True
     assert halved["oom_class"]["exception"] == packing.OOM_HALVING_WITNESS
     assert "clamped" not in halved
 
-    # A window that dies of another error after the impl hit the ceiling
-    # still reports it: the failure path is where the orchestrator most needs
-    # to know the size was not its choice.
-    class Failing:
-        def predict(self, inputs):
-            fake_oom_retry.record(1)
-            fake_oom_retry.note_index_limit()
-            raise RuntimeError("unsupported input")
 
-    with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(Failing(), items(4), grant(unit_budget=4))
-    failed = caught.value.measurements[0]
+def test_failure_after_an_internal_ceiling_still_reports_it(fake_torch, fake_oom_retry):
+    def hit_limit(_):
+        fake_oom_retry.record(1)
+        fake_oom_retry.note_index_limit()
+
+    impl = Recorder(on_batch=hit_limit, raises=RuntimeError("unsupported input"))
+    failed = failed_window(impl, 4).measurements[0]
     assert failed["clamped"]["reason"] == "index_limit"
     assert failed["clamped"]["to_units"] == 1
-    assert "oom" not in failed, "`classify_oom` is right to refuse it"
+    assert "oom" not in failed
 
+
+def test_harness_splits_after_a_raised_index_limit(fake_torch, fake_oom_retry):
     # A ceiling the impl raises without cutting the batch itself (an MPS array
     # over 2^32 bytes before macOS 15): the harness halves the batch and the
     # window's other items run. The clamp is carried by the first batch that
@@ -2706,7 +2529,7 @@ def test_an_impl_that_caps_itself_is_reported_as_a_ceiling_not_an_oom(
         ]
 
     impl = Raising(lambda inputs: len(inputs) > 2)
-    payload = packing.run_window(impl, items(5), grant(unit_budget=5))
+    payload = run_items(impl, 5)
     assert payload["outputs"] == [0, 1, 2, 3, 4]
     assert impl.batches == [5, 2, 2, 1]
     failed, halved = payload["measurements"][:2]
@@ -2720,18 +2543,40 @@ def test_an_impl_that_caps_itself_is_reported_as_a_ceiling_not_an_oom(
     assert clamps(payload["measurements"]) == [(1, (5, 2))]
 
     impl = Raising(lambda inputs: len(inputs) > 1)
-    payload = packing.run_window(impl, items(5), grant(unit_budget=5))
+    payload = run_items(impl, 5)
     assert impl.batches == [5, 2, 1, 1, 1, 1, 1]
     assert clamps(payload["measurements"]) == [(2, (2, 1))]
 
-    # A batch the live memory clamp cut below the halved size is not the
-    # first to run at it.
+    # The memory clamp lowered the window to 7, but did not cut the
+    # batches of 3 that ran after the split. Report both constraints.
+    fake_torch.free = 900 * MIB
+    impl = Raising(lambda inputs: len(inputs) > 4)
+    payload = run_items(impl, 8, mb=1000)
+    assert impl.batches == [7, 3, 3, 2]
+    assert clamps(payload["measurements"]) == [
+        (0, (8, 7)), (1, (7, 3)), (2, (8, 7)), (3, (8, 7))
+    ]
+    assert payload["measurements"][1]["clamped"]["reason"] == "index_limit"
+
+    # A batch cut to the live memory limit cannot establish a shape ceiling.
+    def fails_and_stays_low(inputs):
+        fake_torch.free = 250 * MIB
+        return len(inputs) > 4
+
+    fake_torch.free = 8000 * MIB
+    impl = Raising(fails_and_stays_low)
+    payload = run_items(impl, 8)
+    assert impl.batches == [8, 2, 2, 2, 2]
+    assert clamps(payload["measurements"]) == [(n, (8, 2)) for n in (1, 2, 3, 4)]
+    assert all("reason" not in m["clamped"] for m in payload["measurements"][1:])
+
     def fails_and_frees(inputs):
         fake_torch.free = (250 if len(inputs) > 4 else 8000) * MIB
         return len(inputs) > 4
 
+    fake_torch.free = 8000 * MIB
     impl = Raising(fails_and_frees)
-    payload = packing.run_window(impl, items(8), grant(unit_budget=8))
+    payload = run_items(impl, 8)
     assert impl.batches == [8, 2, 4, 2]
     assert clamps(payload["measurements"]) == [(1, (8, 2)), (2, (8, 4))]
     assert "reason" not in payload["measurements"][1]["clamped"]
@@ -2796,7 +2641,7 @@ def test_an_impl_that_caps_itself_is_reported_as_a_ceiling_not_an_oom(
         lambda inputs: len(inputs) > 4
         or (len(inputs) > 2 and any(item.data >= 4 for item in inputs))
     )
-    payload = packing.run_window(impl, items(8), grant(unit_budget=8))
+    payload = run_items(impl, 8)
     assert impl.batches == [8, 4, 4, 2, 2]
     assert clamps(payload["measurements"]) == [(1, (4, 2))]
 
@@ -2807,7 +2652,7 @@ def test_an_impl_that_caps_itself_is_reported_as_a_ceiling_not_an_oom(
         return len(inputs) > 4
 
     impl = Raising(fails_then_halves)
-    payload = packing.run_window(impl, items(8), grant(unit_budget=8))
+    payload = run_items(impl, 8)
     halved = payload["measurements"][1]
     assert halved["oom"] is True and "clamped" not in halved
     assert clamps(payload["measurements"]) == [(2, (8, 4))]
@@ -2836,13 +2681,25 @@ def test_an_impl_that_caps_itself_is_reported_as_a_ceiling_not_an_oom(
     def fails_on_item_5(inputs):
         return any(item.data == 5 for item in inputs)
 
+    # When a later item fails, restore the original memory limit on
+    # the batch that would have carried the shape ceiling.
+    fake_torch.free = 900 * MIB
+    impl = Raising(fails_on_item_5)
+    with pytest.raises(packing.WindowFailure) as caught:
+        run_items(impl, 8, mb=1000)
+    assert impl.batches[:2] == [7, 3]
+    restored = caught.value.measurements[1]["clamped"]
+    assert (restored["from_units"], restored["to_units"]) == (8, 7)
+    assert "reason" not in restored
+    fake_torch.free = 8000 * MIB
+
     def frees_then_fails_on_item_5(inputs):
         fake_torch.free = (250 if len(inputs) > 4 else 8000) * MIB
         return fails_on_item_5(inputs)
 
     impl = Raising(frees_then_fails_on_item_5)
     with pytest.raises(packing.WindowFailure) as caught:
-        packing.run_window(impl, items(8), grant(unit_budget=8))
+        run_items(impl, 8)
     assert impl.batches == [8, 2, 4, 2, 2, 1, 1]
     memory_clamp = caught.value.measurements[1]["clamped"]
     assert clamps(caught.value.measurements) == [(1, (8, 2))]
@@ -2859,45 +2716,10 @@ def test_an_impl_that_caps_itself_is_reported_as_a_ceiling_not_an_oom(
     impl = Retrying(fails_on_item_5)
     with mock.patch.dict(sys.modules, {"inferio.impl.utils": impl_utils}):
         with pytest.raises(packing.WindowFailure) as caught:
-            packing.run_window(impl, items(8), grant(unit_budget=8))
+            run_items(impl, 8)
     assert impl.batches == [8, 4, 4, 2, 1, 1]
     assert len(caught.value.measurements) == 1
     assert clamps(caught.value.measurements) == []
-
-
-def test_an_impl_that_executed_nothing_in_one_call_reports_zero_not_the_batch(
-    fake_torch, fake_oom_retry
-):
-    """Zero is a *known* fact — the impl consulted the retry helper, got
-    nothing through it and did the work by another route, which is easyOCR's
-    per-image fallback — so the clamp prices it as zero rather than as the
-    whole batch. Against that, a record that never moved is a *missing* fact,
-    and there the whole batch is the only defensible `to_units`."""
-
-    class FallsBackPerImage:
-        def __init__(self, record):
-            self.record = record
-
-        def predict(self, inputs):
-            if self.record:
-                fake_oom_retry.record(0)
-            fake_oom_retry.note_index_limit()
-            return [None] * len(inputs)
-
-    measurement = packing.run_window(
-        FallsBackPerImage(True), items(4), grant(unit_budget=4, aggregation="count")
-    )["measurements"][0]
-    assert measurement["clamped"]["from_units"] == 4
-    assert measurement["clamped"]["to_units"] == 0
-    assert measurement["clamped"]["reason"] == "index_limit"
-    assert "units" not in measurement
-    assert "oom" not in measurement
-
-    clamped = packing.run_window(
-        FallsBackPerImage(False), items(4), grant(unit_budget=4, aggregation="count")
-    )["measurements"][0]["clamped"]
-    assert (clamped["from_units"], clamped["to_units"]) == (4, 4)
-    assert clamped["reason"] == "index_limit"
 
 
 def test_a_ceiling_that_cannot_be_trusted_is_no_ceiling_at_all():
@@ -2939,7 +2761,7 @@ def test_a_granted_window_reports_its_pool_after_every_batch_but_the_last(
     microseconds later carries the same sample, so a frame there would buy
     nothing and cost one more driver query."""
     emitted: list[dict] = []
-    model = Recorder(grow=lambda count: fake_torch.grow_pool(100 * count))
+    model = Recorder(on_batch=lambda count: fake_torch.grow_pool(100 * count))
     payload = packing.run_window(
         model, items(6), grant(unit_budget=2), emitted.append
     )
@@ -2961,7 +2783,7 @@ def test_a_granted_window_reports_its_pool_after_every_batch_but_the_last(
 def test_a_window_runs_identically_with_and_without_the_emitter(fake_torch):
     """The old-orchestrator direction of the skew: no emitter, no frames, and
     a payload that is the same object graph either way."""
-    without = packing.run_window(Recorder(), items(5), grant(unit_budget=2))
+    without = run_items(Recorder(), 5, unit_budget=2)
     emitted: list[dict] = []
     with_frames = packing.run_window(
         Recorder(), items(5), grant(unit_budget=2), emitted.append
@@ -3076,7 +2898,7 @@ def run_growing_windows(cuda):
     """Windows of 2, 2, then 4 + 1, then 4 items at 100 MiB per item."""
     impl = caching_impl(cuda, [100])
     return [
-        packing.run_window(impl, items(count), grant(unit_budget=budget))
+        run_items(impl, count, unit_budget=budget)
         for count, budget in ((2, 2), (2, 2), (5, 4), (4, 4))
     ]
 
@@ -3107,7 +2929,7 @@ def test_no_release_or_spill_flag_off_a_spill_capable_host(
     nvml_card(fake_torch, monkeypatch)
     payloads = run_growing_windows(fake_torch)
     impl = caching_impl(fake_torch, [8192 + 1000])
-    payloads.append(packing.run_window(impl, items(1), grant(unit_budget=1)))
+    payloads.append(run_items(impl, 1))
     payloads.append(packing.run_grantless_window(impl, items(2)))
     assert [m["items"] for m in payloads[2]["measurements"]] == [4, 1]
     assert fake_torch.reserved == 2 * (8192 + 1000) * MIB
@@ -3120,7 +2942,7 @@ def test_the_backstop_needs_nvml(fake_torch, monkeypatch):
     monkeypatch.setattr(memory, "spill_capable", lambda: True)
     monkeypatch.setitem(memory._release_state, "largest_units", None)
     impl = caching_impl(fake_torch, [8192 + 1000])
-    payload = packing.run_window(impl, items(1), grant(unit_budget=1))
+    payload = run_items(impl, 1)
     assert payload["memory"]["free_source"] == "torch"
     assert "spilled" not in payload["measurements"][0]
     assert fake_torch.empty_cache_calls == 0
@@ -3194,9 +3016,9 @@ def test_any_release_restarts_the_largest_batch_record(spill_host):
     """After a trim, the next batch regrows from the released pool, so it needs
     no release of its own however large it is."""
     impl = caching_impl(spill_host, [100])
-    packing.run_window(impl, items(2), grant(unit_budget=2))
+    run_items(impl, 2)
     memory.empty_cache(memory.TRIM_RELEASE)
-    packing.run_window(impl, items(4), grant(unit_budget=4))
+    run_items(impl, 4)
     assert spill_host.empty_cache_calls == 1, "the trim only"
 
 
@@ -3206,7 +3028,7 @@ def test_the_spill_backstop_fires_above_the_tolerance_only(
 ):
     """Pool minus NVML's used memory: at most 512 MiB is not a spill."""
     impl = caching_impl(spill_host, [8192 + over_mb])
-    payload = packing.run_window(impl, items(1), grant(unit_budget=1))
+    payload = run_items(impl, 1)
     assert payload["measurements"][0].get("spilled", False) is spilled
     assert payload["outputs"] == [0], "the batch's outputs stand"
 
@@ -3232,12 +3054,11 @@ def test_the_flag_after_a_spill_is_judged_against_the_grant(spill_host):
     """A spill halves the budget for the rest of the window; the flag still
     compares against the grant, both for the next item and for half of it."""
     impl = caching_impl(spill_host, [1100])
-    payload = packing.run_window(impl, items(16), grant(unit_budget=8))
+    payload = run_items(impl, 16, unit_budget=8)
     assert [m["units"] for m in payload["measurements"]] == [8, 4, 4]
     assert next_over_budget(payload) == [True, False, False], (
         "a fifth item fits the grant of 8, whatever the halved budget says"
     )
-
 
 
 def test_half_the_budget_after_a_spill_is_half_the_grant(spill_host):
@@ -3256,7 +3077,7 @@ def test_half_the_budget_after_a_spill_is_half_the_grant(spill_host):
 
 def test_a_spilled_batch_is_not_the_throughput_comparator(spill_host):
     impl = caching_impl(spill_host, [8192 + 1000])
-    payload = packing.run_window(impl, items(1), grant(unit_budget=1))
+    payload = run_items(impl, 1)
     assert payload["measurements"][0]["spilled"] is True
     assert packing._last_growth is None
 
@@ -3292,16 +3113,18 @@ def test_a_spill_that_outlives_its_release_releases_nothing_until_one_fits(
 
     impl = SimpleNamespace(predict=predict)
     with caplog.at_level(logging.DEBUG, logger="inferio_worker.packing"):
-        first = packing.run_window(impl, items(8), grant(unit_budget=4, mb=0))
-        assert memory._release_state["largest_units"] == 4, (
-            "a release that returned nothing keeps the largest batch"
+        memory.note_batch_units(3, "grantless_size")
+        first = run_items(impl, 8, unit_budget=4, mb=0)
+        state = memory._release_state
+        assert (state["largest_units"], state["grantless_size"]) == (4, 3), (
+            "a release that returned nothing keeps the batch sizes"
         )
-        second = packing.run_window(impl, items(2), grant(unit_budget=1, mb=0))
+        second = run_items(impl, 2, unit_budget=1, mb=0)
         packing.run_grantless_window(impl, items(1))
         live_mb[0] = 100
         packing.run_grantless_window(impl, items(1))
         live_mb[0] = 8192 + 1000
-        packing.run_window(impl, items(1), grant(unit_budget=1, mb=0))
+        run_items(impl, 1, mb=0)
     measurements = first["measurements"] + second["measurements"]
     assert [m["items"] for m in measurements] == [4, 2, 1, 1, 1, 1]
     assert all(m["spilled"] for m in measurements)
@@ -3313,3 +3136,47 @@ def test_a_spill_that_outlives_its_release_releases_nothing_until_one_fits(
     assert [r.levelno for r in spills] == (
         [logging.WARNING] + [logging.DEBUG] * 6 + [logging.WARNING]
     )
+
+
+@pytest.mark.parametrize("counts", [[3, 400, None], RuntimeError("tokenizer"), [1]])
+def test_the_metal_guard_raises_a_token_price_to_the_processed_length(fake_torch, counts):
+    """Dense text (digits, OCR noise) tokenizes at up to 4x its byte price.
+    The guard never lowers the price. A missing count keeps the estimate."""
+
+    class Counted(Recorder):
+        def processed_tokens(self, inputs):
+            if isinstance(counts, Exception):
+                raise counts
+            return counts
+
+    model = Counted()
+    inputs = [PredictionInput(data={"text": "x" * 400}) for _ in range(3)]
+    payload = packing.run_window(
+        model, inputs,
+        grant(unit_budget=10_000, unit="token", aggregation="max-times-count",
+              max_input_units=200),
+    )
+    refused = [isinstance(out, dict) and "__error__" in out for out in payload["outputs"]]
+    assert refused == [False, counts == [3, 400, None], False]
+    ran = [entry for batch in model.batches for entry in batch]
+    assert ran == [entry for entry, no in zip(inputs, refused) if not no]
+    assert [m["units"] for m in payload["measurements"]] == [102 * len(b) for b in model.batches]
+
+
+@pytest.mark.parametrize("limit", [None, 600])
+def test_metal_packs_dense_text_at_the_padded_length(limit):
+    class Counted(Recorder):
+        def processed_tokens(self, inputs):
+            return [180, 400, 180]
+
+    model = Counted()
+    inputs = [PredictionInput(data={"text": c * 400}) for c in "abc"]
+    with mps_host(available_mb=8_000):
+        payload = packing.run_window(
+            model, inputs,
+            grant(unit_budget=500, unit="token", aggregation="max-times-count",
+                  max_input_units=limit),
+        )
+    # Each input fits. Padding a neighbour to the longest one would cost 800.
+    assert model.batches == [[inputs[1]], [inputs[0], inputs[2]]]
+    assert [m["units"] for m in payload["measurements"]] == [400, 360]

@@ -128,10 +128,20 @@ impl GpuInfo {
     }
 
     /// Architecture, the calibration profile key: `sm_<major><minor>` on CUDA,
-    /// `gfx…` on ROCm, spelled as the worker derives it from torch. `None` on
-    /// MPS, CPU and when the driver reports no compute capability; the ledger
-    /// then takes it from the first load report.
+    /// `gfx…` on ROCm and `apple-m<n>` on Metal. Unknown architectures
+    /// and the CPU device wait for the first load report.
     pub fn arch(&self) -> Option<String> {
+        if self.uuid == mps::DEVICE_KEY {
+            // Match the worker's _mps_arch on the sysctl chip name.
+            let mut words = self.name.split_whitespace();
+            let vendor = words.next()?;
+            let chip = words.next()?.to_ascii_lowercase();
+            let generation = chip.strip_prefix('m')?;
+            return (vendor.eq_ignore_ascii_case("Apple")
+                && !generation.is_empty()
+                && generation.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| format!("apple-{chip}"));
+        }
         if let Some(target) = self.gfx_target_version {
             return super::rocm::gfx_name(target);
         }
@@ -1650,15 +1660,19 @@ mod tests {
             row.gfx_target_version = Some(target);
             assert_eq!(row.arch().as_deref(), want, "{target}");
         }
-        // MPS and CPU have neither, and learn the key from a load report.
-        assert_eq!(
-            super::mps::gpu(&super::mps::HostFacts {
-                chip: "Apple M3 Max".into(),
+        for (chip, arch) in [
+            ("Apple M3 Max", Some("apple-m3")),
+            ("Apple M1", Some("apple-m1")),
+            ("Apple M12 Pro", Some("apple-m12")),
+            ("Apple M2x", None),
+            ("Unknown", None),
+        ] {
+            let device = mps::gpu(&mps::HostFacts {
+                chip: chip.into(),
                 ram_bytes: 128 * 1024 * 1024 * 1024,
-            })
-            .arch(),
-            None
-        );
+            });
+            assert_eq!(device.arch().as_deref(), arch, "{chip}");
+        }
         assert_eq!(
             inventory().default_gpu_arch().as_deref(),
             Some("sm_120"),

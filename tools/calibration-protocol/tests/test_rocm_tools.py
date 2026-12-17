@@ -14,7 +14,6 @@ Run with the managed interpreter:
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import os
 import shutil
@@ -25,18 +24,15 @@ from unittest import mock
 
 import pytest
 
+from calibration_test_support import load_script
+
 HERE = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 GIB = 1024 * MIB
 
 
 def _load(name):
-    spec = importlib.util.spec_from_file_location(f"_calib_rocm_{name}",
-                                                  HERE / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_script(f"_calib_rocm_{name}", HERE / f"{name}.py")
 
 
 rocm_sysfs, vramrec, analyze, hog, legs, selftest, newrun, probe = (

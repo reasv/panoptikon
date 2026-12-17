@@ -173,6 +173,14 @@ class FakeCuda:
         self.peak_reserved = max(self.peak_reserved, self.reserved)
 
 
+def _gpu_load_report(
+    cuda: FakeCuda, allocated_mb: int, *, reserved_mb: int | None = None
+) -> dict:
+    before = memory.begin_load()
+    cuda.allocate(allocated_mb, reserved_mb=reserved_mb)
+    return memory.finish_load(before, object())
+
+
 def fake_torch_module(cuda: object, hip: str | None = None) -> SimpleNamespace:
     """A torch stand-in carrying the attributes the module reads.
 
@@ -679,9 +687,7 @@ def test_a_measured_context_sharpens_the_plausibility_ceiling() -> None:
                     answers.pop(0) if answers else (after, 24_576)
                 ),
             ):
-                before = memory.begin_load()
-                cuda.allocate(100, reserved_mb=100)
-                report = memory.finish_load(before, object())
+                report = _gpu_load_report(cuda, 100, reserved_mb=100)
         assert report["base_method"] == method, measured
 
 
@@ -717,17 +723,13 @@ def test_nvml_per_process_wins_and_missing_pid_is_logged(fake_torch, caplog) -> 
     # Tier 1: NVML's own-pid figure is absolute and pollution-free.
     proc = SimpleNamespace(pid=os.getpid(), usedGpuMemory=3000 * MIB)
     with with_nvml(fake_pynvml_for(fake_torch, [proc])):
-        before = memory.begin_load()
-        fake_torch.allocate(1024)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(fake_torch, 1024)
         assert (report["base_mb"], report["base_method"]) == (3000, "nvml")
 
         proc.pid = proc.pid + 1
         memory._logged["nvml_pid_missing"] = False
         with caplog.at_level("INFO", logger="inferio_worker.memory"):
-            before = memory.begin_load()
-            fake_torch.allocate(512)
-            report = memory.finish_load(before, object())
+            report = _gpu_load_report(fake_torch, 512)
             memory.finish_load(memory.begin_load(), object())  # no repeat line
         assert report["base_method"] != "nvml", report
         assert len(_pid_lines(caplog)) == 1, caplog.records
@@ -1199,9 +1201,7 @@ def test_the_identity_fields_the_load_report_carries(fake_torch) -> None:
     # An older torch carries no PCI fields and no total at all.
     fake_torch.pci = None
     fake_torch.total = None
-    before = memory.begin_load()
-    fake_torch.allocate(512)
-    report = memory.finish_load(before, object())
+    report = _gpu_load_report(fake_torch, 512)
     assert "gpu_bdf" not in report and "gpu_total_mb" not in report, report
     assert report["gpu_uuid"] == f"GPU-{fake_torch.uuid}"
 
@@ -1212,9 +1212,7 @@ def test_hip_suppresses_the_uuid_but_keeps_the_address() -> None:
     cuda = FakeCuda()
     with isolated(fake_torch_module(cuda, hip="7.2.0")):
         assert memory.device_identity() == (None, "Fake GPU 5090"), "name kept"
-        before = memory.begin_load()
-        cuda.allocate(1024)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(cuda, 1024)
         cuda.integrated = 1
         assert memory.gpu_integrated() is True
         os.environ["INFERIO_DEVICE"] = "cpu"
@@ -1249,9 +1247,7 @@ def test_a_raising_props_getter_degrades_one_field_not_the_whole_report() -> Non
     cuda = HostileProps()
     with isolated(fake_torch_module(cuda)):
         assert memory.device_bdf() == "0000:03:00.0", "the other fields still read"
-        before = memory.begin_load()
-        cuda.allocate(1024)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(cuda, 1024)
     assert "gpu_uuid" not in report, report
     assert report["gpu_name"] == "Fake GPU 5090"
     assert report["base_mb"] is not None, "the measurement survived intact"
@@ -1659,9 +1655,7 @@ def test_fdinfo_is_the_rocm_per_process_base_tier(tmp_path, monkeypatch) -> None
     ]
     with rocm_host(tmp_path, monkeypatch, fdinfo_texts=texts) as cuda:
         assert memory.fdinfo_own_vram_mb() == 1536
-        before = memory.begin_load()
-        cuda.allocate(1024, reserved_mb=1200)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(cuda, 1024, reserved_mb=1200)
     assert (report["base_method"], report["base_mb"]) == ("fdinfo", 1536), report
     # A GPU with no clients of ours, and a GPU holding nothing, are both "no
     # reading" rather than a zero footprint.
@@ -1678,9 +1672,7 @@ def test_fdinfo_is_the_rocm_per_process_base_tier(tmp_path, monkeypatch) -> None
         monkeypatch.setattr(memory, "FDINFO_ROOT", one)
         monkeypatch.setattr(memory, "PCI_DEVICES_ROOT", empty_dir(tmp_path, "no-pci"))
         assert memory.fdinfo_own_vram_mb() == 8, "the reader itself is neutral"
-        before = memory.begin_load()
-        cuda.allocate(200, reserved_mb=200)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(cuda, 200, reserved_mb=200)
     assert (report["base_method"], report["base_mb"]) == ("free_delta", 200), report
 
 
@@ -1694,9 +1686,7 @@ def test_the_fdinfo_tier_works_off_the_dominant_client_identity(
     texts = [fdinfo("0000:0c:00.0", 1, "1536 MiB"), fdinfo("0000:03:00.0", 2, "4 MiB")]
     with rocm_host(tmp_path, monkeypatch, fdinfo_texts=texts, cuda=cuda):
         assert memory._identity_bdf() == "0000:0c:00.0"
-        before = memory.begin_load()
-        cuda.allocate(1024, reserved_mb=1200)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(cuda, 1024, reserved_mb=1200)
         assert (report["base_mb"], report["base_method"]) == (1536, "fdinfo"), report
         assert report["gpu_bdf"] == "0000:0c:00.0"
 
@@ -1704,9 +1694,7 @@ def test_the_fdinfo_tier_works_off_the_dominant_client_identity(
             fdinfo("0000:03:00.0", 3, "8000 MiB"), encoding="utf-8"
         )
         assert memory.dominant_vram_pdev() == "0000:03:00.0", "the scan moves"
-        second = memory.begin_load()
-        cuda.allocate(64, reserved_mb=64)
-        again = memory.finish_load(second, object())
+        again = _gpu_load_report(cuda, 64, reserved_mb=64)
     assert again["gpu_bdf"] == "0000:0c:00.0", "the wire field is the memoized identity"
 
 
@@ -1807,9 +1795,7 @@ def test_kfd_is_the_discrete_base_where_it_exceeds_fdinfo(
             kfd=kfd_tree(tmp_path, cuda.pci, procs),
             proc=proc_tree(tmp_path, initial_ns, others),
         ):
-            before = memory.begin_load()
-            cuda.allocate(1024, reserved_mb=1200)
-            report = memory.finish_load(before, object())
+            report = _gpu_load_report(cuda, 1024, reserved_mb=1200)
         assert (report["base_method"], report["base_mb"]) == expected, label
 
 
@@ -1900,9 +1886,7 @@ def test_the_fdinfo_tier_counts_gtt_on_a_unified_device(tmp_path, monkeypatch) -
         assert memory.kfd_own_vram_mb() == 4096
         with unified():
             assert memory.fdinfo_own_vram_mb() == 384 + 2560
-            before = memory.begin_load()
-            carveout.allocate(2048, reserved_mb=2400)
-            report = memory.finish_load(before, object())
+            report = _gpu_load_report(carveout, 2048, reserved_mb=2400)
     assert (report["base_method"], report["base_mb"]) == ("fdinfo", 384 + 2560), report
 
 
@@ -1921,9 +1905,7 @@ def test_the_fdinfo_upper_bound_follows_the_unified_total(tmp_path, monkeypatch)
         cuda = FakeCuda(total_mb=APU_CARVEOUT_MIB)
         with rocm_host(tmp_path, monkeypatch, pci=gpu, fdinfo_texts=texts, cuda=cuda):
             with unified(ram_available_mb=ram_available_mb):
-                before = memory.begin_load()
-                cuda.allocate(1024, reserved_mb=1200)
-                report = memory.finish_load(before, object())
+                report = _gpu_load_report(cuda, 1024, reserved_mb=1200)
                 total = memory.amdgpu_device_total_mb()
         return (report["base_method"], report.get("base_mb"), total)
 
@@ -2054,9 +2036,7 @@ def test_nvml_is_refused_outright_on_a_rocm_worker(tmp_path, monkeypatch) -> Non
             assert memory._nvml() is None, "torch.version.hip is set"
             assert memory._nvml_own_process_mb() is None
             assert memory.free_total_mb() == (23_552, 24_576, "amdgpu-sysfs")
-            before = memory.begin_load()
-            cuda.allocate(1024, reserved_mb=1200)
-            report = memory.finish_load(before, object())
+            report = _gpu_load_report(cuda, 1024, reserved_mb=1200)
     assert (report["base_method"], report["base_mb"]) == ("fdinfo", 1536), report
 
     # The pre-torch-import half of the gate, which is what answers for the
@@ -2085,9 +2065,7 @@ def test_the_fdinfo_reading_is_bounded_below_and_above(
         texts = [fdinfo("0000:03:00.0", 1, f"{vram_mb} MiB")]
         with rocm_host(tmp_path, monkeypatch, fdinfo_texts=texts) as cuda:
             for _ in range(loads):
-                before = memory.begin_load()
-                cuda.allocate(pool, reserved_mb=pool)
-                report = memory.finish_load(before, object())
+                report = _gpu_load_report(cuda, pool, reserved_mb=pool)
         return report["base_method"]
 
     for vram, pool, loads, expected, label in (
@@ -2669,22 +2647,6 @@ def test_a_deep_mps_window_does_not_ratchet_the_next_batchs_fit_sample() -> None
     assert round(priced) == shallow_units, "the second sample is its own 64 units"
 
 
-def test_the_mps_sampler_runs_on_mps_alone() -> None:
-    # CUDA has real peak counters, so only its host RAM is sampled. A
-    # CPU-priced host samples its RSS instead, even on a Mac whose torch has
-    # MPS.
-    with isolated(fake_torch_module(FakeCuda())):
-        state = memory.begin_batch()
-        assert state["mps_sampler"] is None
-        assert state["rss_sampler"] is not None
-        memory.abandon_batch(state)
-    with cpu_host(torch_module=fake_mps_torch_module(FakeMpsAllocator())):
-        state = memory.begin_batch()
-        assert state["mps_sampler"] is None
-        assert state["rss_sampler"] is not None
-        memory.abandon_batch(state)
-
-
 def test_the_mps_tier_survives_a_torch_without_it() -> None:
     # Every reader is getattr-guarded.
     for module in (
@@ -2830,24 +2792,34 @@ def test_a_cpu_batch_is_priced_on_its_own_rss_not_the_high_water() -> None:
     assert g["peak_allocated_mb"] - g["allocated_before_mb"] == 300, "the batch"
 
 
-def test_the_rss_sampler_runs_on_cpu_and_gpu_workers_not_mps() -> None:
-    # MPS memory is RAM and samples its own; each host runs one sampler at
-    # most, and the bracket stops it.
-    with mps_host(40 * 1024):
+@pytest.mark.parametrize(
+    ("host", "sampler"),
+    [
+        (lambda: mps_host(40 * 1024), "mps_sampler"),
+        (lambda: isolated(fake_torch_module(FakeCuda())), "rss_sampler"),
+        (lambda: cpu_host(), "rss_sampler"),
+        (
+            lambda: cpu_host(torch_module=fake_mps_torch_module(FakeMpsAllocator())),
+            "rss_sampler",
+        ),
+    ],
+    ids=["mps", "cuda", "cpu", "cpu-on-mps-torch"],
+)
+def test_each_host_runs_one_peak_sampler_and_the_bracket_stops_it(
+    host, sampler
+) -> None:
+    # MPS memory is RAM and samples its own pool. CUDA has real peak counters,
+    # so only its host RAM is sampled. A CPU-priced host samples its RSS, even
+    # on a Mac whose torch has MPS.
+    other = {"mps_sampler": "rss_sampler", "rss_sampler": "mps_sampler"}[sampler]
+    with host():
         state = memory.begin_batch()
-        assert state["rss_sampler"] is None
+        assert state[other] is None
+        running = state[sampler]
+        assert running is not None
         memory.abandon_batch(state)
-    with isolated(fake_torch_module(FakeCuda())):
-        state = memory.begin_batch()
-        assert state["mps_sampler"] is None and state["rss_sampler"] is not None
-        memory.abandon_batch(state)
-    with cpu_host():
-        state = memory.begin_batch()
-        assert state["mps_sampler"] is None and state["rss_sampler"] is not None
-        sampler = state["rss_sampler"]
-        memory.abandon_batch(state)
-        assert state.get("rss_sampler") is None, "the thread is stopped, once"
-        assert not sampler._thread.is_alive()
+        assert state.get(sampler) is None, "the thread is stopped, once"
+        assert not running._thread.is_alive()
 
 
 @pytest.mark.parametrize("hip", [None, "7.2.0"], ids=["cuda", "rocm"])
@@ -3284,9 +3256,7 @@ def test_the_load_report_names_the_device_it_ran_on() -> None:
     assert report["device_kind"] == "cpu"
     cuda = FakeCuda()
     with isolated(fake_torch_module(cuda)):
-        before = memory.begin_load()
-        cuda.allocate(512)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(cuda, 512)
     assert report["device_kind"] == "cuda"
 
 
@@ -3365,18 +3335,14 @@ def test_a_rocm_worker_never_keys_an_sm_architecture() -> None:
 def test_the_load_report_carries_the_architecture_beside_the_name() -> None:
     cuda = FakeCuda()
     with isolated(fake_torch_module(cuda)):
-        before = memory.begin_load()
-        cuda.allocate(512)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(cuda, 512)
     assert (report["gpu_arch"], report["gpu_name"]) == ("sm_120", "Fake GPU 5090")
 
     # Absent, never guessed, when the build cannot say.
     cuda = FakeCuda()
     cuda.capability = None
     with isolated(fake_torch_module(cuda)):
-        before = memory.begin_load()
-        cuda.allocate(512)
-        report = memory.finish_load(before, object())
+        report = _gpu_load_report(cuda, 512)
     assert "gpu_arch" not in report, report
 
 
@@ -3527,32 +3493,54 @@ def test_a_sampler_the_batch_never_finished_is_stopped_by_its_bracket() -> None:
         assert not sampler._thread.is_alive()
 
 
-def test_the_grantless_window_stops_its_sampler_on_either_exit() -> None:
-    """The bracket itself, at the call site `__main__` delegates to. Before it,
-    a raised `predict` left one 900 s sampler thread per failed window.
-    """
+class _IndexPredictor:
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error
 
-    class Impl:
-        def __init__(self, raises: bool) -> None:
-            self.raises = raises
+    def predict(self, inputs):
+        if self.error is not None:
+            raise self.error
+        return list(range(len(inputs)))
 
-        def predict(self, inputs):
-            if self.raises:
-                raise RuntimeError("the impl failed, as __main__ lets it")
-            return list(range(len(inputs)))
 
-    def samplers() -> int:
-        return sum(t.name == "inferio-mps-peak" for t in threading.enumerate())
+def _sampler_count(name: str) -> int:
+    return sum(t.name == name for t in threading.enumerate())
 
+
+def test_the_grantless_window_stops_its_sampler_after_prediction() -> None:
     with mps_host(available_mb=40 * 1024):
-        assert samplers() == 0
-        payload = packing.run_grantless_window(Impl(False), [1, 2, 3])
+        assert _sampler_count("inferio-mps-peak") == 0
+        payload = packing.run_grantless_window(_IndexPredictor(), [1, 2, 3])
         assert payload["outputs"] == [0, 1, 2]
         assert len(payload["measurements"]) == 1
-        assert samplers() == 0, "the clean exit measured and stopped it"
-        with pytest.raises(RuntimeError):
-            packing.run_grantless_window(Impl(True), [1, 2, 3])
-        assert samplers() == 0, "and so did the raising one"
+        assert _sampler_count("inferio-mps-peak") == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(RuntimeError("predict failed"), id="prediction-error"),
+        pytest.param(KeyboardInterrupt(), id="keyboard-interrupt"),
+        pytest.param(SystemExit(2), id="system-exit"),
+    ],
+)
+def test_the_grantless_window_stops_its_sampler_when_predict_raises(error) -> None:
+    # A failed prediction used to leave a sampler running for 900 seconds.
+    with mps_host(available_mb=40 * 1024):
+        assert memory.MPS_SAMPLE_MAX_SECONDS == 900
+        with pytest.raises(type(error)):
+            packing.run_grantless_window(_IndexPredictor(error), [1, 2, 3])
+        assert _sampler_count("inferio-mps-peak") == 0
+
+
+def test_the_grantless_window_stops_its_sampler_when_measurement_fails() -> None:
+    with mps_host(available_mb=40 * 1024):
+        with (
+            mock.patch.object(memory, "finish_batch", side_effect=RuntimeError("boom")),
+            pytest.raises(RuntimeError, match="boom"),
+        ):
+            packing.run_grantless_window(_IndexPredictor(), [1, 2, 3])
+        assert _sampler_count("inferio-mps-peak") == 0
 
 
 def test_only_an_mps_reading_carries_the_ram_basis() -> None:
@@ -3667,43 +3655,6 @@ def test_the_mps_release_decision_has_no_split_term_to_net(fake_torch) -> None:
     assert memory.unreturnable_split_mb() == 1500
 
 
-def test_the_grantless_bracket_survives_a_nested_failure() -> None:
-    """Ruling 5's exit paths the committed test does not walk: a raised
-    `finish_batch`, a `KeyboardInterrupt` out of `predict`, and a
-    `SystemExit`. `finally` runs on a `BaseException` too, so every one of
-    them stops the sampler.
-    """
-
-    def samplers() -> int:
-        return sum(t.name == "inferio-mps-peak" for t in threading.enumerate())
-
-    class Impl:
-        def __init__(self, exc: BaseException | None) -> None:
-            self.exc = exc
-
-        def predict(self, inputs):
-            if self.exc is not None:
-                raise self.exc
-            return list(range(len(inputs)))
-
-    with mps_host(available_mb=40 * 1024):
-        assert memory.MPS_SAMPLE_MAX_SECONDS == 900, "the backstop is unchanged"
-        for exc in (KeyboardInterrupt(), SystemExit(2)):
-            with pytest.raises(type(exc)):
-                packing.run_grantless_window(Impl(exc), [1, 2, 3])
-            assert samplers() == 0, f"{type(exc).__name__} left a sampler"
-
-        # And a `finish_batch` that raises after a clean `predict`: the
-        # sampler is inside the bracket, not inside `finish_batch`.
-        def boom(state, items):
-            raise RuntimeError("measurement blew up")
-
-        with mock.patch.object(memory, "finish_batch", boom):
-            with pytest.raises(RuntimeError):
-                packing.run_grantless_window(Impl(None), [1, 2, 3])
-        assert samplers() == 0, "a raised finish_batch left a sampler"
-
-
 def test_the_rss_read_reuses_one_psutil_handle_per_process() -> None:
     """Constructing `psutil.Process()` is most of the read (67.4 µs against
     21.3 µs reused) and the sampler reads every `MPS_SAMPLE_SECONDS`. Keyed by
@@ -3726,25 +3677,18 @@ def test_the_granted_bracket_survives_a_raise_before_the_measurement() -> None:
     deadline — `run_grantless_window` had the `finally`, `run_window` did not.
     """
 
-    class Impl:
-        def predict(self, inputs):
-            return list(range(len(inputs)))
-
-    def samplers() -> int:
-        return sum(t.name == "inferio-rss-peak" for t in threading.enumerate())
-
     window = {"unit": "item", "aggregation": "count", "unit_budget": 3}
     with cpu_host():
-        assert samplers() == 0
-        payload = packing.run_window(Impl(), [1, 2, 3], dict(window))
+        assert _sampler_count("inferio-rss-peak") == 0
+        payload = packing.run_window(_IndexPredictor(), [1, 2, 3], dict(window))
         assert payload["outputs"] == [0, 1, 2]
-        assert samplers() == 0, "the clean exit measured and stopped it"
+        assert _sampler_count("inferio-rss-peak") == 0
         with mock.patch.object(
             packing, "_oom_retry_record", side_effect=RuntimeError("boom")
         ):
             with pytest.raises(RuntimeError):
-                packing.run_window(Impl(), [1, 2, 3], dict(window))
-        assert samplers() == 0, "a raise before the measurement left a sampler"
+                packing.run_window(_IndexPredictor(), [1, 2, 3], dict(window))
+        assert _sampler_count("inferio-rss-peak") == 0
 
 
 def test_the_ram_basis_read_is_one_call_and_outside_the_batchs_timing() -> None:

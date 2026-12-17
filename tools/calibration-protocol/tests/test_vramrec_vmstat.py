@@ -19,23 +19,12 @@ Run with the managed interpreter:
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
+from calibration_test_support import load_script
+
 VRAMREC = Path(__file__).resolve().parents[1] / "vramrec.py"
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("_calib_vramrec_mps", VRAMREC)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-vramrec = _load()
+vramrec = load_script("_calib_vramrec_mps", VRAMREC)
 
 # Captured on the MacBook Pro M3 Max 128 GB (macOS 26.6.1), idle.
 CAPTURED = """Mach Virtual Memory Statistics: (page size of 16384 bytes)

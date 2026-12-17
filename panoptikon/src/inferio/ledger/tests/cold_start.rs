@@ -40,9 +40,7 @@ impl Cold {
         percent: u64,
     ) -> Self {
         let handle = loaded(Some(base_mb), Some(0));
-        let admission = ledger
-            .register_worker(model, item_cost(seed), &handle, None)
-            .expect("registers");
+        let admission = register_item_worker(ledger, model, seed, &handle).expect("registers");
         Self {
             model: model.to_owned(),
             device: GPU.to_owned(),
@@ -217,9 +215,7 @@ fn cpu_host(count: u64, headroom: u64, percent: u64) -> (Arc<VramLedger>, Vec<Co
                 .value
                 .base_mb = Some(base_mb);
             let model = format!("g/c{index}");
-            let admission = ledger
-                .register_worker(&model, item_cost(8), &handle, None)
-                .expect("registers");
+            let admission = register_item_worker(&ledger, &model, 8, &handle).expect("registers");
             Cold {
                 model,
                 device: cpu::DEVICE_KEY.to_owned(),
@@ -430,53 +426,74 @@ fn the_16_gib_pair_is_cut_only_where_its_cost_passes_the_headroom() {
 fn cold_cpu_replicas_on_a_16_gb_host_stay_inside_the_headroom() {
     let (ledger, mut replicas) = cpu_host(2, 8500, 100);
     let ran = run(&ledger, &mut replicas, 8500, 5);
-    assert_eq!(ran.units, [[8, 8], [16, 6], [14, 5], [14, 7], [14, 7]]);
+    assert_eq!(ran.units, [[8, 8], [16, 6], [14, 7], [14, 7], [14, 7]]);
     assert_eq!(ran.fitted, [Some(4), Some(4)]);
-    assert_eq!(ran.over, [-3380, -820, -2100, -1780, -1780]);
+    assert_eq!(ran.over, [-3380, -820, -1780, -1780, -1780]);
 
     let (ledger, mut replicas) = cpu_host(2, 8500, 10);
     let ran = run(&ledger, &mut replicas, 8500, 5);
     assert_eq!(ran.units, [[8, 8], [16, 16], [32, 32], [64, 64], [128, 84]]);
     assert_eq!(ran.fitted, [Some(4), Some(4)]);
 
-    // Four replicas: the last has nothing left in the first window and runs
-    // one unit, 220 MiB past the headroom.
+    // Four cold replicas. The last must have room to run one unit, even
+    // before any of the four have measured a cost.
     let (ledger, mut replicas) = cpu_host(4, 6500, 100);
     let ran = run(&ledger, &mut replicas, 6500, 5);
+    assert!(ran.over.iter().all(|over| *over <= 0), "{ran:?}");
     assert_eq!(
         ran.units,
         [
-            [8, 8, 4, 1],
-            [6, 6, 3, 1],
-            [5, 5, 2, 1],
-            [6, 6, 4, 1],
-            [6, 6, 4, 1]
-        ]
+            [8, 8, 3, 1],
+            [6, 6, 2, 1],
+            [5, 7, 1, 2],
+            [6, 7, 1, 2],
+            [6, 7, 1, 2]
+        ],
+        "{ran:?}"
     );
     assert_eq!(ran.fitted, [Some(4), Some(4), Some(4), None]);
-    assert_eq!(ran.over, [220, -420, -1700, -1060, -1060]);
+    assert_eq!(ran.over, [-100, -740, -1700, -1380, -1380]);
 }
 
 /// A 16 GB Mac, and a 16 GB APU host at a HIP-sized pool. The first GPU
-/// batch is priced at the default pool margin; from the second on at the
-/// margin it measured. The pair stays within its RAM room.
+/// batch uses the initial pool margin. Metal keeps that allowance
+/// on growth. The pair stays within its RAM room.
 #[test]
 fn a_cold_gpu_and_cpu_replica_on_a_16_gb_unified_host_are_priced_at_the_measured_pool() {
     let cases = [
-        (false, 1.25, [[8, 8], [16, 11], [15, 10], [16, 10]]),
-        (false, 2.3, [[8, 8], [11, 6], [10, 5], [11, 7]]),
-        (false, 2.9, [[8, 8], [9, 6], [7, 5], [9, 6]]),
-        (true, 1.25, [[8, 8], [16, 12], [15, 11], [16, 11]]),
+        (false, 1.25, [[8, 3], [7, 2], [6, 6], [8, 12]]),
+        (false, 2.3, [[8, 3], [7, 2], [6, 6], [8, 11]]),
+        (false, 2.9, [[8, 3], [7, 2], [6, 6], [8, 8]]),
+        (true, 1.25, [[8, 8], [16, 12], [15, 11], [17, 11]]),
     ];
     for (apu, pool_ratio, units) in cases {
         let (ledger, mut replicas, room) = unified_pair(apu, pool_ratio);
         let ran = run(&ledger, &mut replicas, room, 4);
         let label = format!("APU {apu}, pool ratio {pool_ratio}");
         assert_eq!(ran.units, units, "{label}");
+        assert_eq!(ran.fitted, [Some(4), Some(4)], "{label}");
         assert!(
             ran.over.iter().all(|over| *over <= 0),
             "{label}: {:?}",
             ran.over
+        );
+    }
+}
+
+/// WD-ViT on an M3 Max grew the Metal driver pool by 4196 MiB over
+/// load for a sampled allocation peak of 1144 MiB. A cold CPU job
+/// must still be able to run beside it without spending the reserve.
+#[test]
+fn the_cold_metal_pool_and_a_cpu_job_fit_together_in_either_order() {
+    for gpu_first in [true, false] {
+        let (ledger, mut replicas, room) = unified_pair(false, 4196.0 / 1144.0);
+        if !gpu_first {
+            replicas.reverse();
+        }
+        let ran = run(&ledger, &mut replicas, room, 5);
+        assert!(
+            ran.over.iter().all(|over| *over <= 0),
+            "gpu first {gpu_first}: {ran:?}"
         );
     }
 }
@@ -498,9 +515,9 @@ fn a_joiner_beside_busy_fitted_replicas_fits_once_its_cost_is_measured() {
         let neighbours: Vec<(TelemetryHandle, Admission)> = (0..2)
             .map(|index| {
                 let handle = loaded(Some(1000), Some(0));
-                let admission = ledger
-                    .register_worker(&format!("g/fitted{index}"), item_cost(4), &handle, None)
-                    .expect("registers");
+                let admission =
+                    register_item_worker(&ledger, &format!("g/fitted{index}"), 4, &handle)
+                        .expect("registers");
                 let series = (1..=6u64).map(|k| measurement(k * 4, 0, 100 * k * 4));
                 handle.lock().unwrap().record_measurements(series.collect());
                 clean_window(&admission);

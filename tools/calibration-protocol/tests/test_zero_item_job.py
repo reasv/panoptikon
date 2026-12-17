@@ -17,23 +17,12 @@ Run with the managed interpreter:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
+from calibration_test_support import load_script as _load
+
 HERE = Path(__file__).resolve().parents[1]
-
-
-def _load(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 legs = _load("_calib_legs_empty", HERE / "legs.py")
 analyze = _load("_calib_analyze_empty", HERE / "analyze.py")
 corpus_py = _load("_calib_corpus_empty", HERE / "corpus.py")

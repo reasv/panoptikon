@@ -1,7 +1,4 @@
-"""Unit tests for `inferio_worker.sdpa`. No GPU needed: the device state is
-faked, and the GQA test call itself runs on the CPU, where no fused kernel
-accepts GQA.
-"""
+"""Test `inferio_worker.sdpa` with fake device state and CPU tensors."""
 
 from __future__ import annotations
 
@@ -43,8 +40,8 @@ def _fake_torch(initialized: bool = True, reserved: tuple = (0, 4096)):
     )
 
 
-def _key(name: str) -> types.SimpleNamespace:
-    return types.SimpleNamespace(dtype=getattr(torch, name))
+def _key(name: str, device: str = "cuda:1") -> types.SimpleNamespace:
+    return types.SimpleNamespace(dtype=getattr(torch, name), device=device)
 
 
 @pytest.fixture
@@ -153,30 +150,42 @@ def test_without_transformers_there_is_nothing_to_check(
     assert fake_worker.calls == []
 
 
-def test_only_an_undecided_dtype_is_tested_again_at_the_next_load(
-    fake_worker,
+def test_failed_probe_expands_once_and_only_on_its_device(
+    fake_worker, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A test call that failed otherwise than for want of a kernel (out of
-    memory, say) decides and patches nothing; the next load tests that dtype
-    again, and only it."""
-    fake_worker.answers = {"bfloat16": None}
-    record = sdpa.expand_kv_heads_without_fused_gqa()
-    assert record["bfloat16"] == sdpa.CHECK_FAILED
-    assert fake_worker.module.use_gqa_in_sdpa is fake_worker.original
-
-    fake_worker.calls.clear()
     fake_worker.answers = {"bfloat16": False}
-    sdpa.expand_kv_heads_without_fused_gqa()
-    assert [dtype for _, _, dtype in fake_worker.calls] == ["bfloat16"]
+    record = sdpa.expand_kv_heads_without_fused_gqa()
+    assert record["bfloat16"] == sdpa.EXPANDED
+    assert "probe failed for bfloat16 on cuda:1" in caplog.text
     use_gqa = fake_worker.module.use_gqa_in_sdpa
     assert use_gqa(None, _key("bfloat16")) is False
     assert use_gqa(None, _key("float16")) is True
 
     fake_worker.calls.clear()
-    record = sdpa.expand_kv_heads_without_fused_gqa()
-    assert record["bfloat16"] == sdpa.EXPANDED, "an earlier load's decision"
+    assert sdpa.expand_kv_heads_without_fused_gqa() == record
     assert fake_worker.calls == []
-    assert fake_worker.module.use_gqa_in_sdpa is use_gqa
+
+    # A second device requires fresh probes without wrapping the hook again.
+    monkeypatch.setitem(sys.modules, "torch", _fake_torch(reserved=(4096, 0)))
+    fake_worker.answers = {"float16": False}
+    assert sdpa.expand_kv_heads_without_fused_gqa()["float16"] == sdpa.EXPANDED
+    assert use_gqa(None, _key("float16", "cuda:0")) is False
+    assert use_gqa(None, _key("bfloat16", "cuda:0")) is True
+    assert use_gqa(None, _key("bfloat16")) is False
+
+
+def test_inconclusive_probe_expands_until_a_later_load_confirms_support(fake_worker):
+    fake_worker.answers = {"bfloat16": None, "float32": False}
+    assert sdpa.expand_kv_heads_without_fused_gqa()["bfloat16"] == sdpa.EXPANDED
+    use_gqa = fake_worker.module.use_gqa_in_sdpa
+    assert not use_gqa(None, _key("bfloat16"))
+
+    fake_worker.calls.clear()
+    fake_worker.answers.clear()
+    assert sdpa.expand_kv_heads_without_fused_gqa()["bfloat16"] == sdpa.FUSED
+    assert fake_worker.calls == [("cuda:1", 1, "bfloat16")]
+    assert use_gqa(None, _key("bfloat16"))
+    assert not use_gqa(None, _key("float32"))
 
 
 def test_the_check_never_raises(
@@ -200,21 +209,42 @@ def test_the_check_never_raises(
 def test_the_test_call_answers_by_its_outcome(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CPU SDPA has no fused kernel that accepts GQA: False. A call that runs:
-    True, having been made in the dtype asked for, with GQA and causal. Out of
-    memory: None (undecided)."""
+    """Both kernel rejection and allocation failure trigger expansion."""
     cpu = torch.device("cpu")
+
+    # CPU kernels can accept GQA on torch 2.11. Exercise the missing-kernel
+    # path independently of which kernels the test machine happens to have.
+    backends = []
+
+    def no_kernel(*args, **kwargs):
+        backends.append(
+            (
+                torch.backends.cuda.math_sdp_enabled(),
+                torch.backends.cuda.flash_sdp_enabled(),
+                torch.backends.cuda.mem_efficient_sdp_enabled(),
+            )
+        )
+        raise RuntimeError("No available kernel. Aborting execution.")
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", no_kernel)
     assert sdpa.fused_kernel_accepts_gqa(torch, cpu, torch.float16) is False
+    assert backends == [(False, True, True)]
 
     seen: list = []
 
     def runs(query, key, value, **kwargs):
-        seen.append((query.dtype, key.dtype, kwargs))
+        seen.append((query.dtype, query.shape, key.shape, key.dtype, kwargs))
 
     monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", runs)
     assert sdpa.fused_kernel_accepts_gqa(torch, cpu, torch.float32) is True
     assert seen == [
-        (torch.float32, torch.float32, {"is_causal": True, "enable_gqa": True})
+        (
+            torch.float32,
+            (1, 2, 16, 128),
+            (1, 1, 16, 128),
+            torch.float32,
+            {"is_causal": True, "enable_gqa": True},
+        )
     ]
 
     def out_of_memory(*args, **kwargs):
@@ -252,7 +282,9 @@ def test_the_patch_expands_the_kv_heads_of_a_dtype_without_a_kernel_only(
     monkeypatch.setattr(
         sdpa, "_transformers_use_gqa", transformers_sdpa.use_gqa_in_sdpa
     )
-    monkeypatch.setattr(sdpa, "_fused_gqa", {torch.float32: False})
+    monkeypatch.setattr(
+        sdpa, "_fused_gqa", {(torch.device("cpu"), torch.float32): False}
+    )
     monkeypatch.setattr(transformers_sdpa, "use_gqa_in_sdpa", sdpa._use_gqa_in_sdpa)
     module = torch.nn.Module()
     module.num_key_value_groups = 4

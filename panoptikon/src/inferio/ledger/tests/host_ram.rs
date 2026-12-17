@@ -39,7 +39,7 @@ fn host_with_ram(
 fn host_with_cards(
     cards: &[&str],
     card_mb: u64,
-    profiles: Option<Arc<FakeProfiles>>,
+    profiles: Option<Arc<impl CalibrationProfiles + 'static>>,
     ram_mb: u64,
 ) -> Arc<VramLedger> {
     let inventory = GpuInventory::known(
@@ -290,9 +290,8 @@ fn window_counts(ledger: &Arc<VramLedger>) -> (u64, u32, u64) {
 fn plentiful_host_ram_changes_no_grant() {
     let base = ledger(200_000, no_margin());
     let base_handle = loaded(Some(1000), Some(0));
-    let base_admission = base
-        .register_worker("g/plenty", item_cost(8), &base_handle, None)
-        .expect("admitted");
+    let base_admission =
+        register_item_worker(&base, "g/plenty", 8, &base_handle).expect("admitted");
     push_memory(&base_handle, 190_000, 1000);
     let ledger = host(&[GPU], None);
     let (handle, admission) = cold_gpu_replica(&ledger, "g/plenty", GPU, item_cost(8));
@@ -315,6 +314,7 @@ fn plentiful_host_ram_changes_no_grant() {
         assert_eq!(granted.ram_reserve_mb, RESERVE_MB);
         let gpu_side = Grant {
             ram_mb: 0,
+            ram_fixed_mb: 0,
             ram_reserve_mb: 0,
             keep_pool: false,
             ..granted
@@ -857,6 +857,36 @@ fn a_fit_from_small_batches_does_not_price_a_far_larger_batch() {
     // One size: the fixed part is already priced per unit.
     let one = ram_cost(&[sample(8, 280)], 0, 0).expect("a cost");
     assert_eq!(one.whole_mb_per_unit, one.mb_per_unit);
+}
+
+#[test]
+fn the_largest_input_books_its_host_cost_up_to_the_available_room() {
+    let ledger = host(&[GPU], None);
+    let cost = CostDimension {
+        unit: CostUnit::Token,
+        aggregation: Some(CostAggregation::MaxTimesCount),
+        ..item_cost(4)
+    };
+    let (handle, admission) = cold_gpu_replica(&ledger, "g/text", GPU, cost);
+    measure_ram_cost(&handle, &admission, 0, RAM_PER_UNIT_MB);
+    forget_gpu_side(&ledger, "g/text", GPU);
+    for room in [300, 2_000] {
+        cpu_free_to_book(&ledger, room);
+        let token = admission
+            .request_grant_byte_bound(
+                WindowUnits {
+                    total: 130,
+                    largest: 100,
+                },
+                None,
+                1,
+                0,
+                false,
+            )
+            .unwrap();
+        assert_eq!(token.grant().unit_budget, 4);
+        assert_eq!(token.grant().ram_mb, room.min(100 * RAM_PER_UNIT_MB));
+    }
 }
 
 /// Under tight host RAM the batch still grows window by window to what the
@@ -1474,6 +1504,7 @@ fn a_reload_books_the_start_up_its_first_batch_adds() {
         row(&ledger, "g/restart").ram_booked_mb,
         FIXED + STARTUP + 8 * RAM_PER_UNIT_MB
     );
+    assert_eq!(token.grant().ram_fixed_mb, FIXED + STARTUP);
     // It keeps 80 MiB beyond the start-up: growth it may reuse, not load level.
     handle
         .lock()
@@ -1483,8 +1514,86 @@ fn a_reload_books_the_start_up_its_first_batch_adds() {
     let token = admission.request_grant(8, None, 1, 0).expect("granted");
     let booked = FIXED + 8 * RAM_PER_UNIT_MB;
     assert_eq!(row(&ledger, "g/restart").ram_booked_mb, booked, "started");
+    assert_eq!(token.grant().ram_fixed_mb, FIXED - 80);
+    assert_eq!(token.grant().ram_mb, booked - 80);
     assert_eq!(cpu_row(&ledger).charges_mb, level + 80 + (booked - 80));
     drop(token);
+}
+
+/// A fresh store and ledger resume the RAM cost, including a peak that
+/// changed only host RAM, and charge the new replica's own resident set.
+#[test]
+fn a_restart_reprices_host_ram_and_books_startup_on_the_first_grant() {
+    const STARTUP: u64 = 700;
+    const MODEL: &str = "g/restart";
+    let root = tempfile::tempdir().unwrap();
+    let restart = || {
+        let store = CalibrationStore::with_debounce(
+            StorePaths {
+                shipped_dirs: Vec::new(),
+                local_path: root.path().join("inferio/calibration.toml"),
+            },
+            StoreEnv {
+                platform: "linux".to_owned(),
+                backend: "cuda".to_owned(),
+                generator: "panoptikon test".to_owned(),
+            },
+            Duration::ZERO,
+        );
+        let ledger = host_with_cards(&[GPU], 200_000, Some(store), CPU_RAM_MB);
+        ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
+        ledger
+    };
+    let key = (MODEL.to_owned(), GPU.to_owned());
+    let before = {
+        let ledger = restart();
+        let (handle, admission) = cold_gpu_replica(&ledger, MODEL, GPU, item_cost(8));
+        let level = RSS_AT_LOAD_MB + STARTUP;
+        for (units, growth) in [(1, 110), (2, 120), (4, 140), (4, 160)] {
+            let token = admission.request_grant(units, None, 1, 0).unwrap();
+            let mut batch = ram_batch(units, level + growth, level);
+            if growth == 160 {
+                // No GPU measurement to trigger persistence on this window.
+                batch.peak_allocated_mb = None;
+            }
+            handle.lock().unwrap().record_measurements(vec![batch]);
+            token.finish(WindowOutcome::Responded { oom: None });
+            admission.earn_next_size();
+            if units == 2 {
+                // One size can price a capped batch only. Its price depends
+                // on the first batch's size and the memory it kept.
+                let partial = restart();
+                let (_handle, replica) = cold_gpu_replica(&partial, MODEL, GPU, item_cost(8));
+                assert_eq!(item_bound(&replica), 1);
+                let cost = partial.lock().calibration[&key].ram_cost.unwrap();
+                assert_eq!(cost.mb_per_unit, 120.0);
+                assert!(!cost.fitted);
+            }
+        }
+        let cost = ledger.lock().calibration[&key].ram_cost.unwrap();
+        assert_eq!((cost.fixed_mb, cost.mb_per_unit), (80.0, 20.0));
+        cost
+    };
+    let ledger = restart();
+    let (_handle, admission) = cold_gpu_replica(&ledger, MODEL, GPU, item_cost(8));
+    assert_eq!(item_bound(&admission), usize::MAX);
+    assert_eq!(cpu_row(&ledger).charges_mb, RSS_AT_LOAD_MB);
+    {
+        let state = ledger.lock();
+        let cal = &state.calibration[&key];
+        assert_eq!(cal.ram_cost, Some(before));
+        assert_eq!((cal.ram_startup_mb, cal.ram_first_units), (STARTUP, 1));
+    }
+    // Exactly enough for eight items at yesterday's price. Leave room
+    // above the reserve for a costlier first window on the new inputs.
+    cpu_free_to_book(&ledger, STARTUP + before.booking_mb(8));
+    let token = admission.request_grant(8, None, 1, 0).unwrap();
+    assert_eq!(token.grant().unit_budget, 6);
+    assert_eq!(token.grant().ram_fixed_mb, STARTUP + 80);
+    assert_eq!(
+        row(&ledger, MODEL).ram_booked_mb,
+        STARTUP + before.booking_mb(6)
+    );
 }
 
 /// Two replicas starting cold at once each measure their first batch: the
@@ -1498,6 +1607,7 @@ fn the_largest_first_batch_of_two_cold_replicas_is_recorded() {
         aggregation: Some(CostAggregation::Sum),
         epoch: 1,
         seed_units: Some(8_000_000),
+        opening_units: None,
         degraded: false,
         canvas_pixels: None,
         max_tokens: None,
@@ -1533,6 +1643,7 @@ fn a_pixel_priced_single_item_window_is_one_image() {
         aggregation: Some(CostAggregation::Sum),
         epoch: 1,
         seed_units: Some(2_000_000),
+        opening_units: None,
         degraded: false,
         canvas_pixels: Some(IMAGE as u32),
         max_tokens: None,
@@ -1603,6 +1714,7 @@ impl ColdRun {
         let admission = ledger
             .register_worker("g/cold", item_cost(self.seed), &handle, Some(GPU))
             .expect("admitted on its card");
+        admission.note_remaining_items(Some(u64::MAX));
         cpu_free_to_book(&ledger, 45_000);
         let mut pool = 0;
         let mut first_only = self.first_only_mb;
@@ -1892,6 +2004,7 @@ fn a_single_item_window_out_of_memory_deflates() {
         .record_measurements(vec![BatchMeasurement {
             oom: true,
             oom_class: Some(OomClass {
+                host_ram: false,
                 source: OOM_SOURCE_TYPED.to_owned(),
                 exception: "torch.OutOfMemoryError".to_owned(),
                 free_mb_at_failure: Some(0),
@@ -1915,6 +2028,95 @@ fn a_single_item_window_out_of_memory_deflates() {
     assert_eq!(row(&ledger, "g/oom").deflation, 2);
 }
 
+fn host_failure(items: u64) -> BatchMeasurement {
+    BatchMeasurement {
+        items: Some(items),
+        oom: true,
+        oom_class: Some(OomClass {
+            host_ram: true,
+            source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
+            free_mb_at_failure: Some(90_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn absorbed_host_failure_caps_items_then_retries_without_deflating_the_gpu() {
+    let ledger = host(&[GPU], None);
+    let (handle, admission) = gpu_replica(&ledger, "g/host", GPU, 8);
+    let token = admission.request_grant(8, None, 1, 0).unwrap();
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![host_failure(8)]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    let worker = row(&ledger, "g/host");
+    assert_eq!((worker.deflation, worker.clean_windows), (0, 0));
+    for _ in 0..RETEST_WINDOWS {
+        let grant = ram_window(&handle, &admission);
+        assert_eq!((grant.user_cap_items, grant.unit_budget), (Some(4), 4));
+    }
+    assert_eq!(item_bound(&admission), usize::MAX);
+}
+
+#[test]
+fn host_failure_on_cpu_still_deflates_the_shared_budget() {
+    let ledger = cpu_ledger(no_margin());
+    let handle = loaded_cpu(Some(CPU_RAM_MB));
+    let admission = register_item_worker(&ledger, "g/cpu", 8, &handle).unwrap();
+    let token = admission.request_grant(8, None, 1, 0).unwrap();
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![host_failure(8)]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    assert_eq!(ledger.health()[0].workers[0].deflation, 1);
+}
+
+#[test]
+fn host_frame_alone_falls_back_to_one_and_device_evidence_still_deflates() {
+    let ledger = host(&[GPU], None);
+    let (handle, admission) = gpu_replica(&ledger, "g/mixed", GPU, 8);
+    let token = admission.request_grant(8, None, 1, 0).unwrap();
+    token.finish(WindowOutcome::Responded {
+        oom: Some(ErrorFrameOom::HostRam),
+    });
+    assert_eq!(item_bound(&admission), 1);
+    assert_eq!(row(&ledger, "g/mixed").deflation, 0);
+    let token = admission.request_grant(8, None, 1, 0).unwrap();
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![host_failure(1)]);
+    token.finish(WindowOutcome::Responded {
+        oom: Some(ErrorFrameOom::Marker),
+    });
+    assert_eq!(row(&ledger, "g/mixed").deflation, 1);
+}
+
+#[test]
+fn repeated_single_item_host_failures_refuse_temporarily_even_with_gpu_room() {
+    let ledger = host(&[GPU], None);
+    let (handle, admission) = gpu_replica(&ledger, "g/large", GPU, 8);
+    for strike in 1..=OOM_WINDOWS_AT_FLOOR {
+        let token = admission.request_grant(8, None, 1, 0).unwrap();
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![host_failure(1)]);
+        let verdict = token.finish(WindowOutcome::Responded {
+            oom: Some(ErrorFrameOom::HostRam),
+        });
+        assert_eq!(
+            verdict.map(|v| (v.refusal_duration.is_some(), v.needs_mb)),
+            (strike == OOM_WINDOWS_AT_FLOOR).then_some((true, 0))
+        );
+    }
+    assert_eq!(row(&ledger, "g/large").deflation, 0);
+}
+
 /// Only a replica on a GPU with its own memory books host RAM: a CPU
 /// replica's resident set is its device memory, an MPS replica's memory is
 /// RAM already, and a host without a CPU device has nothing to book on.
@@ -1936,9 +2138,7 @@ fn only_a_private_memory_gpu_replica_books_host_ram() {
         .expect("admitted on Metal");
     let bare = ledger(200_000, no_margin());
     let gpu_handle = with_rss(loaded(Some(1000), Some(0)));
-    let _gpu = bare
-        .register_worker("g/bare", item_cost(4), &gpu_handle, None)
-        .expect("admitted");
+    let _gpu = register_item_worker(&bare, "g/bare", 4, &gpu_handle).expect("admitted");
     for (ledger, model) in [(&mixed, "g/cpu"), (&mac, "g/mps"), (&bare, "g/bare")] {
         assert_eq!(row(ledger, model).ram_resident_mb, None, "{model}");
     }
@@ -1994,4 +2194,365 @@ fn an_out_of_memory_window_host_ram_sized_leaves_the_pool_margin() {
         });
         assert_eq!(margin_steps(&ledger, "g/a", GPU), raised);
     }
+}
+
+/// Host RAM a discrete-GPU load is assumed to stage beyond its device base.
+const LOAD_ALLOWANCE_MB: u64 = 1_536;
+/// Host RAM booked for a discrete-GPU load with no positive credible base.
+const UNKNOWN_LOAD_MB: u64 = 3_072;
+/// The base [`cold_gpu_replica`] reports at load.
+const LOADED_BASE_MB: u64 = 1_000;
+const OTHER_CARD: &str = "GPU-other";
+
+/// The sum and count of load reservations held on `device`.
+fn load_claims(ledger: &VramLedger, device: &str) -> (u64, usize) {
+    let state = ledger.lock();
+    let claims = &state.gpus[device].load_reservations;
+    (claims.values().sum(), claims.len())
+}
+
+/// Registers and drops a replica of `model` on `gpu` whose load reported
+/// `base_mb` and, if `rss`, [`RSS_AT_LOAD_MB`]: this ledger remembers both.
+fn remember_load(
+    ledger: &Arc<VramLedger>,
+    model: &str,
+    gpu: &str,
+    base_mb: Option<u64>,
+    rss: bool,
+) {
+    let handle = loaded_on(gpu, base_mb, Some(0));
+    let handle = if rss { with_rss(handle) } else { handle };
+    let replica = ledger
+        .register_worker(model, item_cost(8), &handle, Some(gpu))
+        .expect("admitted on its card");
+    drop(replica);
+}
+
+/// A reload books the larger of its remembered resident set and the
+/// allowance plus the remembered base (2 000 vs 2 536 MiB), once on the CPU
+/// device, until its guard drops. A second card's reload of the same model
+/// then cannot book the same RAM, its card is untouched, and a CPU
+/// replica's grant is cut to what the reload left.
+#[tokio::test]
+async fn gpu_reloads_reserve_host_ram_until_the_load_guard_drops() {
+    const CHARGE: u64 = LOAD_ALLOWANCE_MB + LOADED_BASE_MB;
+    let ledger = host(&[GPU, OTHER_CARD], None);
+    for gpu in [GPU, OTHER_CARD] {
+        let (_, replica) = cold_gpu_replica(&ledger, "g/reload", gpu, item_cost(8));
+        drop(replica);
+    }
+    let handle = loaded_on_cpu(Some(CPU_RAM_MB));
+    let cpu_worker = ledger
+        .register_worker("g/cpu", item_cost(64), &handle, Some(cpu::DEVICE_KEY))
+        .unwrap();
+    cpu_free_to_book(&ledger, CHARGE + 500);
+    let reserve = |gpu| ledger.reserve_load("g/reload", item_cost(8), gpu, None);
+    let guard = reserve(GPU).await.unwrap().unwrap();
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (CHARGE, 1));
+    assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), 500);
+    let refusal = reserve(OTHER_CARD).await.err().expect("only 500 MiB left");
+    assert!(refusal.host_ram, "{refusal}");
+    assert_eq!((refusal.needs_mb, refusal.room_mb), (CHARGE, 500));
+    assert!(refusal.to_string().contains("host RAM"), "{refusal}");
+    assert_eq!(ledger.headroom_mb(OTHER_CARD), 200_000);
+    assert_eq!(load_claims(&ledger, OTHER_CARD), (0, 0));
+    let grant = cpu_worker.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert!(grant.grant().mb <= 500);
+    drop(grant);
+    drop(guard);
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0));
+    assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), CHARGE + 500);
+    assert!(reserve(OTHER_CARD).await.unwrap().is_some());
+}
+
+/// A load nothing is known about books the flat host charge on the CPU
+/// device beside the conservative base on its card: the two are separate
+/// claims, neither added to the other.
+#[tokio::test]
+async fn an_unseeded_load_books_the_flat_host_charge_beside_its_card() {
+    let ledger = host(&[GPU], None);
+    cpu_free_to_book(&ledger, 40_000);
+    let guard = ledger
+        .reserve_load("g/unseeded", item_cost(8), GPU, None)
+        .await
+        .unwrap()
+        .expect("a known GPU");
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (UNKNOWN_LOAD_MB, 1));
+    assert_eq!(load_claims(&ledger, GPU), (CONSERVATIVE_BASE_MB, 1));
+    assert_eq!(
+        ledger.headroom_mb(cpu::DEVICE_KEY),
+        40_000 - UNKNOWN_LOAD_MB
+    );
+    drop(guard);
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0));
+    assert_eq!(load_claims(&ledger, GPU), (0, 0));
+}
+
+/// A profile's positive base prices a first load at the allowance plus that
+/// base, not the flat charge and not the generic device fallback.
+#[tokio::test]
+async fn a_profiled_first_load_books_the_allowance_plus_its_base() {
+    let profiles = Arc::new(FakeProfiles {
+        base: Some(700),
+        ..FakeProfiles::default()
+    });
+    let ledger = host(&[GPU], Some(profiles));
+    cpu_free_to_book(&ledger, 40_000);
+    let _guard = ledger
+        .reserve_load("g/profiled", item_cost(8), GPU, None)
+        .await
+        .unwrap()
+        .expect("a known GPU");
+    assert_eq!(
+        load_claims(&ledger, cpu::DEVICE_KEY),
+        (LOAD_ALLOWANCE_MB + 700, 1)
+    );
+    assert_eq!(load_claims(&ledger, GPU), (700, 1));
+}
+
+/// The charge is the larger of the remembered resident set and the
+/// estimate, never their sum: a small base leaves the resident set (2 000
+/// over 1 636 MiB), a large one the estimate.
+#[tokio::test]
+async fn a_reload_books_the_larger_of_its_resident_set_and_the_estimate() {
+    for (base, charge) in [
+        (100, RSS_AT_LOAD_MB),
+        (LOADED_BASE_MB, LOAD_ALLOWANCE_MB + LOADED_BASE_MB),
+    ] {
+        let ledger = host(&[GPU], None);
+        remember_load(&ledger, "g/max", GPU, Some(base), true);
+        cpu_free_to_book(&ledger, 40_000);
+        let _guard = ledger
+            .reserve_load("g/max", item_cost(8), GPU, None)
+            .await
+            .unwrap()
+            .expect("a known GPU");
+        assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (charge, 1), "{base}");
+        assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), 40_000 - charge);
+    }
+}
+
+/// A load that reported no device footprint and no resident set is no
+/// credible base: its reload still books the flat host charge, and nothing
+/// on its card. With a resident set below the flat charge, the flat charge
+/// still wins.
+#[tokio::test]
+async fn a_remembered_zero_base_still_books_the_flat_host_charge() {
+    for rss in [false, true] {
+        let ledger = host(&[GPU], None);
+        remember_load(&ledger, "g/zero", GPU, None, rss);
+        cpu_free_to_book(&ledger, 40_000);
+        let guard = ledger
+            .reserve_load("g/zero", item_cost(8), GPU, None)
+            .await
+            .unwrap()
+            .expect("the host RAM is still claimed");
+        assert_eq!(
+            load_claims(&ledger, cpu::DEVICE_KEY),
+            (UNKNOWN_LOAD_MB, 1),
+            "{rss}"
+        );
+        assert_eq!(load_claims(&ledger, GPU), (0, 0), "{rss}");
+        drop(guard);
+        assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0), "{rss}");
+    }
+}
+
+/// Two different unseeded models loading at once on two cards share one
+/// host: with room for one flat charge and 500 MiB, the second is refused
+/// for host RAM, holds nothing on either device, and loads once the first
+/// guard drops. Exactly the flat charge fits; one MiB less does not.
+#[tokio::test]
+async fn unseeded_loads_on_two_cards_cannot_overbook_tight_host_ram() {
+    let ledger = host(&[GPU, OTHER_CARD], None);
+    cpu_free_to_book(&ledger, UNKNOWN_LOAD_MB + 500);
+    let first = ledger
+        .reserve_load("g/first", item_cost(8), GPU, None)
+        .await
+        .unwrap()
+        .expect("a known GPU");
+    assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), 500);
+    let refusal = ledger
+        .reserve_load("g/second", item_cost(8), OTHER_CARD, None)
+        .await
+        .err()
+        .expect("only 500 MiB of host RAM left");
+    assert!(
+        refusal.host_ram && refusal.refusal_duration.is_none(),
+        "{refusal}"
+    );
+    assert_eq!((refusal.needs_mb, refusal.room_mb), (UNKNOWN_LOAD_MB, 500));
+    assert_eq!(load_claims(&ledger, OTHER_CARD), (0, 0));
+    assert_eq!(ledger.headroom_mb(OTHER_CARD), 200_000);
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (UNKNOWN_LOAD_MB, 1));
+    drop(first);
+    let second = ledger
+        .reserve_load("g/second", item_cost(8), OTHER_CARD, None)
+        .await
+        .unwrap()
+        .expect("room again");
+    drop(second);
+
+    for (room, fits) in [(UNKNOWN_LOAD_MB, true), (UNKNOWN_LOAD_MB - 1, false)] {
+        cpu_free_to_book(&ledger, room);
+        let reserved = ledger.reserve_load("g/edge", item_cost(8), GPU, None).await;
+        assert_eq!(reserved.is_ok(), fits, "{room}");
+        drop(reserved);
+        assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0), "{room}");
+        assert_eq!(load_claims(&ledger, GPU), (0, 0), "{room}");
+    }
+}
+
+/// A multi-replica load refused on its second card releases the first
+/// card's claims when the load gives up, on both devices; a ledger gone
+/// before the guard is no panic.
+#[tokio::test]
+async fn a_refused_replica_set_releases_every_claim() {
+    let ledger = host(&[GPU, OTHER_CARD], None);
+    cpu_free_to_book(&ledger, UNKNOWN_LOAD_MB + 1_000);
+    let mut guards = Vec::new();
+    let mut refused = None;
+    for gpu in [GPU, OTHER_CARD] {
+        match ledger.reserve_load("g/pair", item_cost(8), gpu, None).await {
+            Ok(guard) => guards.push(guard.expect("a known GPU")),
+            Err(refusal) => refused = Some(refusal),
+        }
+    }
+    let refusal = refused.expect("one flat charge fits, two do not");
+    assert!(refusal.host_ram);
+    assert_eq!(refusal.gpu, OTHER_CARD);
+    drop(guards);
+    for device in [cpu::DEVICE_KEY, GPU, OTHER_CARD] {
+        assert_eq!(load_claims(&ledger, device), (0, 0), "{device}");
+    }
+    assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), UNKNOWN_LOAD_MB + 1_000);
+
+    let guard = ledger
+        .reserve_load("g/pair", item_cost(8), GPU, None)
+        .await
+        .unwrap();
+    drop(ledger);
+    drop(guard);
+}
+
+/// Repeated reloads of one model, each failing before registration or
+/// replaced by a worker, leak nothing: every reload books the same charge
+/// and the headroom returns to the same value, and the registered replica's
+/// resident set is counted as its footprint, not beside a stale reservation.
+#[tokio::test]
+async fn repeated_reloads_book_the_same_charge_and_leak_nothing() {
+    const CHARGE: u64 = LOAD_ALLOWANCE_MB + LOADED_BASE_MB;
+    let ledger = host(&[GPU], None);
+    remember_load(&ledger, "g/again", GPU, Some(LOADED_BASE_MB), true);
+    cpu_free_to_book(&ledger, 40_000);
+    for _ in 0..5 {
+        let guard = ledger
+            .reserve_load("g/again", item_cost(8), GPU, None)
+            .await
+            .unwrap()
+            .expect("a known GPU");
+        assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (CHARGE, 1));
+        assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), 40_000 - CHARGE);
+        drop(guard);
+        assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), 40_000);
+    }
+    let guard = ledger
+        .reserve_load("g/again", item_cost(8), GPU, None)
+        .await
+        .unwrap()
+        .expect("a known GPU");
+    let handle = with_rss(loaded_on(GPU, Some(LOADED_BASE_MB), Some(0)));
+    let _replica = ledger
+        .register_worker("g/again", item_cost(8), &handle, Some(GPU))
+        .expect("admitted on its card");
+    drop(guard);
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0));
+    assert_eq!(cpu_row(&ledger).footprints_mb, RSS_AT_LOAD_MB);
+    assert_eq!(cpu_row(&ledger).load_reservations_mb, 0);
+}
+
+/// Without a CPU ledger there is no host RAM to book: a cold load claims
+/// its card only.
+#[tokio::test]
+async fn a_host_without_a_cpu_ledger_books_no_host_ram() {
+    let ledger = ledger(200_000, no_margin());
+    let _guard = ledger
+        .reserve_load("g/bare", item_cost(8), GPU, None)
+        .await
+        .unwrap()
+        .expect("a known GPU");
+    assert!(!ledger.lock().gpus.contains_key(cpu::DEVICE_KEY));
+    assert_eq!(load_claims(&ledger, GPU), (CONSERVATIVE_BASE_MB, 1));
+}
+
+/// A restarted server has a fresh ledger: no remembered resident set or
+/// base, only the stored profile. Its first load books the allowance plus
+/// the stored base, and refuses when the host has less.
+#[tokio::test]
+async fn a_restart_books_the_allowance_plus_the_stored_base() {
+    const MODEL: &str = "g/restarted";
+    let root = tempfile::tempdir().unwrap();
+    let store = || {
+        CalibrationStore::with_debounce(
+            StorePaths {
+                shipped_dirs: Vec::new(),
+                local_path: root.path().join("inferio/calibration.toml"),
+            },
+            StoreEnv {
+                platform: "linux".to_owned(),
+                backend: "cuda".to_owned(),
+                generator: "panoptikon test".to_owned(),
+            },
+            Duration::ZERO,
+        )
+    };
+    {
+        let profiles = store();
+        let ledger = host_with_cards(&[GPU], 200_000, Some(profiles.clone()), CPU_RAM_MB);
+        ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
+        let (handle, admission) = cold_gpu_replica(&ledger, MODEL, GPU, item_cost(8));
+        let level = RSS_AT_LOAD_MB;
+        for units in [1, 2, 4] {
+            let token = admission.request_grant(units, None, 1, 0).unwrap();
+            handle.lock().unwrap().record_measurements(vec![ram_batch(
+                units,
+                level + 10 * units,
+                level,
+            )]);
+            token.finish(WindowOutcome::Responded { oom: None });
+            admission.earn_next_size();
+        }
+        // A runtime queues even zero-debounce writes. Flush as at shutdown
+        // before opening a new store on the same path.
+        profiles.flush();
+    }
+    let cost = item_cost(8);
+    let ledger = host_with_cards(&[GPU], 200_000, Some(store()), CPU_RAM_MB);
+    let key = (MODEL.to_owned(), GPU.to_owned());
+    assert!(
+        ledger
+            .lock()
+            .calibration
+            .get(&key)
+            .is_none_or(|cal| cal.load_rss_mb == 0),
+        "the resident set is not persisted"
+    );
+    let charge = LOAD_ALLOWANCE_MB + LOADED_BASE_MB;
+    cpu_free_to_book(&ledger, charge - 1);
+    let refusal = ledger
+        .reserve_load(MODEL, cost, GPU, None)
+        .await
+        .err()
+        .expect("one MiB short");
+    assert!(refusal.host_ram);
+    assert_eq!((refusal.needs_mb, refusal.room_mb), (charge, charge - 1));
+    cpu_free_to_book(&ledger, charge);
+    let guard = ledger
+        .reserve_load(MODEL, cost, GPU, None)
+        .await
+        .unwrap()
+        .expect("a known GPU");
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (charge, 1));
+    drop(guard);
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0));
 }

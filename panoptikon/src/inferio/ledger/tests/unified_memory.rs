@@ -55,8 +55,7 @@ fn a_unified_devices_total_is_adopted_re_adopted_and_sanity_bounded() {
         let mut admitted = vec![];
         for (index, (reported, admits)) in loads.into_iter().enumerate() {
             let handle = loaded_mps(reported);
-            let admission =
-                ledger.register_worker(&format!("g/{index}"), item_cost(4), &handle, None);
+            let admission = register_item_worker(&ledger, &format!("g/{index}"), 4, &handle);
             assert_eq!(admission.is_some(), admits, "{label}");
             admitted.extend(admission);
         }
@@ -97,9 +96,7 @@ fn both_allocators_net_the_pool_against_their_own_free_reading() {
     const BASE: u64 = 1_000;
     let mps = mps_ledger();
     let handle = loaded_mps(Some(TOTAL));
-    let admission = mps
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&mps, "g/a", 4, &handle).expect("registers");
     let mut externals = Vec::new();
     for live in [0u64, 3_000, 6_000, 9_000, 12_000] {
         // The pool at the learned Metal ratio, wired into the RAM left.
@@ -146,9 +143,7 @@ fn both_allocators_net_the_pool_against_their_own_free_reading() {
     // reading live bytes would invent headroom.
     let cuda = ledger(TOTAL, no_margin());
     let handle = loaded(Some(BASE), Some(0));
-    let admission = cuda
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&cuda, "g/a", 4, &handle).expect("registers");
     let mut externals = Vec::new();
     for live in [0u64, 1_000, 2_000, 3_000, 4_000] {
         let pool = (live as f64 * 2.9) as u64;
@@ -177,9 +172,7 @@ fn external_usage_on_a_unified_device_is_measured_in_the_ram_domain() {
     const BASE: u64 = 1_000;
     let mps = mps_ledger();
     let handle = loaded_mps(Some(TOTAL));
-    let admission = mps
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&mps, "g/a", 4, &handle).expect("registers");
     let mut externals = Vec::new();
     for live in [0u64, 3_000, 6_000, 9_000, 12_000] {
         // The RAM left with the hog, our base and our whole pool wired in it.
@@ -217,9 +210,7 @@ fn external_usage_on_a_unified_device_is_measured_in_the_ram_domain() {
     // reading.
     let stale = mps_ledger();
     let handle = loaded_mps(Some(TOTAL));
-    let admission = stale
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&stale, "g/a", 4, &handle).expect("registers");
     push_pool(&handle, (MAC_RAM_MB - HOG - BASE).min(TOTAL), 0, 0, "mps");
     admission
         .request_grant(1, None, 1, 0)
@@ -241,9 +232,7 @@ fn a_resident_is_charged_the_pool_it_holds_not_the_peak_it_touched() {
     const HOG: u64 = 99_968;
     let mps = mps_ledger();
     let handle = loaded_mps(Some(TOTAL));
-    let admission = mps
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&mps, "g/a", 4, &handle).expect("registers");
     let available = MAC_RAM_MB - HOG - 1_000 - 100;
     let mut externals = Vec::new();
     for peak in [4_000u64, 12_000, 20_000] {
@@ -327,9 +316,7 @@ fn a_per_batch_frame_prices_the_ram_domain_as_the_response_sample_does() {
     let priced = |basis: bool| {
         let mps = mps_ledger();
         let handle = loaded_mps(Some(TOTAL));
-        let admission = mps
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .expect("registers");
+        let admission = register_item_worker(&mps, "g/a", 4, &handle).expect("registers");
         let token = admission.request_grant(4, None, 1, 0).expect("granted");
         let mut batch = measurement_with_free(4, 0, 40, AVAILABLE.min(TOTAL), "mps");
         if basis {
@@ -344,9 +331,7 @@ fn a_per_batch_frame_prices_the_ram_domain_as_the_response_sample_does() {
     // What the response-level sample prices the same instant at.
     let mps = mps_ledger();
     let handle = loaded_mps(Some(TOTAL));
-    let admission = mps
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&mps, "g/a", 4, &handle).expect("registers");
     push_ram(&handle, TOTAL, AVAILABLE, 40, 40);
     admission
         .request_grant(1, None, 1, 0)
@@ -389,11 +374,7 @@ fn the_published_inventory_carries_the_adopted_total() {
     assert_eq!(gpus[0].total_mb, seed, "before any load, the seed stands");
 
     let handle = loaded_mps(Some(raised));
-    assert!(
-        ledger
-            .register_worker("g/0", item_cost(4), &handle, None)
-            .is_some()
-    );
+    assert!(register_item_worker(&ledger, "g/0", 4, &handle).is_some());
     publish_adopted_totals(&mut gpus, &ledger.health());
     assert_eq!(gpus[0].total_mb, raised, "one device, one total");
     assert_eq!(
@@ -500,8 +481,7 @@ fn an_apu_replica_is_admitted_on_either_total() {
     for reported in [APU_CARVEOUT_MB, APU_TOTAL_MB] {
         let ledger = apu_ledger(vec![apu_device(0), dgpu.clone()]);
         let handle = loaded_rocm(Some("0000:03:00.0"), Some(reported));
-        let _admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
+        let _admission = register_item_worker(&ledger, "g/a", 4, &handle)
             .unwrap_or_else(|| panic!("a HIP total of {reported} MiB must admit"));
         assert_eq!(admitted_gpu(&ledger, 0).0, AMD_A);
         let gpu = ledger
@@ -523,27 +503,19 @@ fn an_apu_replica_is_admitted_on_either_total() {
     // A figure that is neither is still a refusal.
     let ledger = apu_ledger(vec![apu_device(0), dgpu.clone()]);
     assert!(
-        ledger
-            .register_worker(
-                "g/a",
-                item_cost(4),
-                &loaded_rocm(Some("0000:03:00.0"), Some(8192)),
-                None
-            )
-            .is_none(),
+        register_item_worker(
+            &ledger,
+            "g/a",
+            4,
+            &loaded_rocm(Some("0000:03:00.0"), Some(8192))
+        )
+        .is_none(),
         "8 GB is neither the carve-out nor the unified total"
     );
     // An absent total fails as everywhere else.
     let ledger = apu_ledger(vec![apu_device(0), dgpu]);
     assert!(
-        ledger
-            .register_worker(
-                "g/a",
-                item_cost(4),
-                &loaded_rocm(Some("0000:03:00.0"), None),
-                None
-            )
-            .is_none()
+        register_item_worker(&ledger, "g/a", 4, &loaded_rocm(Some("0000:03:00.0"), None)).is_none()
     );
 }
 
@@ -551,14 +523,13 @@ fn an_apu_replica_is_admitted_on_either_total() {
 #[test]
 fn the_either_of_window_is_bounded_at_both_candidates() {
     let admits = |reported: u64| {
-        apu_ledger(vec![apu_device(0)])
-            .register_worker(
-                "g/a",
-                item_cost(4),
-                &loaded_rocm(Some("0000:03:00.0"), Some(reported)),
-                None,
-            )
-            .is_some()
+        register_item_worker(
+            &apu_ledger(vec![apu_device(0)]),
+            "g/a",
+            4,
+            &loaded_rocm(Some("0000:03:00.0"), Some(reported)),
+        )
+        .is_some()
     };
     // The carve-out candidate: 512 MB, so the window is ±128 MB, not ±512.
     assert_eq!(total_tolerance_mb(APU_CARVEOUT_MB), 128);
@@ -585,9 +556,7 @@ fn the_either_of_window_is_bounded_at_both_candidates() {
 fn a_free_sample_whose_total_names_another_gpu_is_dropped() {
     let ledger = apu_ledger(vec![apu_device(0)]);
     let handle = loaded_rocm(Some("0000:03:00.0"), Some(APU_TOTAL_MB));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("admitted");
     assert!(!ledger.health()[0].external_known, "no reading yet");
 
     // 24 GB free of a 24 GB GPU, on a GPU the ledger knows as 64.5 GB.
@@ -622,9 +591,7 @@ fn well_behaved_samples_still_land_on_every_backend() {
     // CUDA.
     let cuda = ledger(32_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let _admission = cuda
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let _admission = register_item_worker(&cuda, "g/a", 4, &handle).expect("admitted");
     push_memory_with_total(&handle, 20_000, 0, Some(32_000), "nvml");
     cuda.ingest_all_for_test();
     assert_eq!(cuda.health()[0].external_mb, 32_000 - 20_000 - 1000);
@@ -645,9 +612,7 @@ fn well_behaved_samples_still_land_on_every_backend() {
             ..MemorySample::default()
         });
     }
-    let _admission = mps
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let _admission = register_item_worker(&mps, "g/a", 4, &handle).expect("admitted");
     let gpu = &mps.health()[0];
     assert!(
         gpu.external_known,
@@ -658,9 +623,7 @@ fn well_behaved_samples_still_land_on_every_backend() {
     // A flagged APU worker: carve+GTT on both sides.
     let apu = apu_ledger(vec![apu_device(0)]);
     let handle = loaded_rocm(Some("0000:03:00.0"), Some(APU_TOTAL_MB));
-    let _admission = apu
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let _admission = register_item_worker(&apu, "g/a", 4, &handle).expect("admitted");
     push_memory_with_total(&handle, 60_000, 0, Some(APU_TOTAL_MB), "amdgpu-sysfs");
     apu.ingest_all_for_test();
     let gpu = &apu.health()[0];
@@ -675,8 +638,7 @@ fn an_apus_total_is_never_adopted_from_a_worker() {
     // One GPU and a report with neither a UUID nor an address: the shape
     // that would adopt on MPS.
     let handle = loaded_rocm(None, Some(APU_CARVEOUT_MB));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle)
         .expect("the single-GPU fallback still admits it");
     assert_eq!(
         ledger.health()[0].total_mb,
@@ -720,9 +682,7 @@ fn a_deaths_halved_anchor_never_reaches_the_store() {
         }));
         Arc::new(StdMutex::new(telemetry)) as TelemetryHandle
     };
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("admitted");
     push_memory(&handle, 60_000, 0);
     for units in [4, 8, 16] {
         measured_window(&handle, &admission, units);
@@ -781,9 +741,7 @@ fn a_deaths_halved_anchor_never_reaches_the_store() {
 fn repeated_deaths_never_take_the_anchor_below_one() {
     let ledger = mps_ledger();
     let handle = loaded_mps(Some(MAC_RAM_MB / 4 * 3));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("admitted");
     push_memory(&handle, 60_000, 0);
     measured_window(&handle, &admission, 2);
     assert_eq!(ledger.health()[0].workers[0].max_units_measured, 2);
@@ -801,9 +759,7 @@ fn repeated_deaths_never_take_the_anchor_below_one() {
 
     let fresh = mps_ledger();
     let handle = loaded_mps(Some(MAC_RAM_MB / 4 * 3));
-    let admission = fresh
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let admission = register_item_worker(&fresh, "g/a", 4, &handle).expect("admitted");
     push_memory(&handle, 60_000, 0);
     admission
         .request_grant(u64::MAX, None, 1, 0)
@@ -839,9 +795,7 @@ fn metals_pool_ratio_is_learned_whole_where_cudas_ceiling_would_cut_it() {
 
     let mps = mps_ledger();
     let handle = loaded_mps(Some(MAC_RAM_MB / 4 * 3));
-    let admission = mps
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let admission = register_item_worker(&mps, "g/a", 4, &handle).expect("admitted");
     push_memory(&handle, 90_000, 0);
     for units in [1u64, 2, 4] {
         handle
@@ -867,9 +821,7 @@ fn metals_pool_ratio_is_learned_whole_where_cudas_ceiling_would_cut_it() {
     // The same measurements on a CUDA host stop at CUDA's ceiling.
     let cuda = ledger(1_000_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = cuda
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("admitted");
+    let admission = register_item_worker(&cuda, "g/a", 4, &handle).expect("admitted");
     push_memory(&handle, 900_000, 0);
     for units in [1u64, 2, 4] {
         handle
@@ -917,6 +869,53 @@ fn metals_pool_ratio_is_learned_whole_where_cudas_ceiling_would_cut_it() {
     assert!((on_heap - POOL_MARGIN_MAX_CUDA).abs() < 1e-9, "{on_heap}");
 }
 
+/// WD-ViT on an M3 Max. The pool grew by 1144 MiB at 12 items, but
+/// doubling to 24 took 4196 MiB, beyond the 3571 MiB available.
+#[test]
+fn a_smaller_metal_pool_ratio_does_not_authorize_an_unmeasured_doubling() {
+    // Each run has the same 3571 MiB for growth. Sampling may miss
+    // most of the tensor peak. A later 17 → 18 step needed a fresh
+    // heap and took the pool from 3128 to 5168 MiB.
+    for (size, peak, pool, held, limit) in [
+        (12, 600, 1144, 0, 17),
+        (12, 208, 1144, 1144, 12),
+        (17, 809, 3128, 3128, 17),
+    ] {
+        let ledger = mps_ledger();
+        let handle = loaded_mps(Some(MAC_TOTAL_MB));
+        let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
+        push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
+        for (units, allocated, reserved) in [
+            (4, 97, 356),
+            (8, 167, 800),
+            (2, 51, 128),
+            (6, 55, 356),
+            (size, peak, pool),
+        ] {
+            handle
+                .lock()
+                .unwrap()
+                .record_measurements(vec![BatchMeasurement {
+                    peak_reserved_mb: Some(reserved),
+                    ..measurement(units, 0, allocated)
+                }]);
+            clean_window(&admission);
+        }
+        push_ram(&handle, MAC_TOTAL_MB, 90_000, held, 0);
+        ledger.health();
+        let state = ledger.lock();
+        let entry = state.workers.values().next().unwrap();
+        let price = VramLedger::grant_price_locked(&state, entry).unwrap();
+        let affordable = price.units(3571);
+        assert_eq!(affordable, limit, "{price:?}");
+        assert!(price.cost_mb(limit) <= 3571 && price.cost_mb(limit + 1) > 3571);
+        if held == 0 {
+            assert_eq!(price.cost_mb(17), 3400);
+            assert_eq!(price.units(1200), 12, "a repeat keeps the measured price");
+        }
+    }
+}
+
 /// The CPU device ships with the cap off, like every other device: with no
 /// external usage its limit is RAM less its reserve.
 #[test]
@@ -951,7 +950,10 @@ fn a_configured_ceiling_caps_the_cpu_device() {
         ),
     );
     assert_eq!(per_gpu.health()[0].cap_fraction, Some(0.5));
-    assert_eq!(per_gpu.health()[0].limit_mb, CPU_RAM_MB / 2);
+    let partition = CPU_RAM_MB / 2;
+    let reserve = cpu::ram_reserve_mb(partition);
+    assert_eq!(per_gpu.health()[0].reserve_mb, reserve);
+    assert_eq!(per_gpu.health()[0].limit_mb, partition - reserve);
 
     let section_wide = cpu_ledger(VramBudget {
         margin: Some(0.0),
@@ -973,8 +975,7 @@ fn a_configured_ceiling_caps_the_cpu_device() {
 #[test]
 fn only_a_cpu_report_registers_against_the_ram_device() {
     let ledger = cpu_ledger(no_margin());
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &loaded_cpu(Some(CPU_RAM_MB)), None)
+    let _admission = register_item_worker(&ledger, "g/a", 4, &loaded_cpu(Some(CPU_RAM_MB)))
         .expect("a CPU worker");
     assert_eq!(
         admitted_gpu(&ledger, 0),
@@ -992,9 +993,7 @@ fn only_a_cpu_report_registers_against_the_ram_device() {
         }));
         let handle: TelemetryHandle = Arc::new(StdMutex::new(telemetry));
         assert!(
-            cpu_ledger(no_margin())
-                .register_worker("g/a", item_cost(4), &handle, None)
-                .is_none(),
+            register_item_worker(&cpu_ledger(no_margin()), "g/a", 4, &handle).is_none(),
             "{device_kind:?}"
         );
     }
@@ -1089,8 +1088,7 @@ fn a_cpu_devices_total_is_never_adopted_from_a_worker() {
     // Inside `(0, RAM]` and far outside the cross-check tolerance: the shape
     // that re-adopts on MPS.
     let handle = loaded_cpu(Some(CPU_RAM_MB / 2));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle)
         .expect("a CPU worker is placed by its device kind");
     assert_eq!(
         ledger.health()[0].total_mb,
@@ -1160,6 +1158,16 @@ fn a_death_mid_window_deflates_only_a_unified_device() {
             16,
         ),
         (
+            "a crash is not memory evidence on a unified device",
+            mps_ledger(),
+            loaded_mps(Some(MAC_RAM_MB / 4 * 3)),
+            MPS_GPU,
+            (60_000, None, "nvml"),
+            WindowOutcome::WorkerCrashed,
+            0,
+            16,
+        ),
+        (
             "an abort is not a death, even on a unified device",
             mps_ledger(),
             loaded_mps(Some(MAC_RAM_MB / 4 * 3)),
@@ -1173,9 +1181,7 @@ fn a_death_mid_window_deflates_only_a_unified_device() {
     for (label, ledger, handle, gpu, (free_mb, total_mb, source), outcome, deflation, anchor) in
         cases
     {
-        let admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .expect("admitted");
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("admitted");
         push_memory_with_total(&handle, free_mb, 0, total_mb, source);
         // A measured window moves the anchor to 16 units.
         measured_window(&handle, &admission, 16);
@@ -1256,9 +1262,7 @@ fn a_36gb_mac_admits_the_ram_that_is_free_and_not_the_leftovers_of_a_ceiling() {
     const NEIGHBOUR: u64 = 22 * 1024;
     let ledger = mac_ledger(RAM, RECOMMENDED_MAX);
     let handle = loaded_mps(Some(RECOMMENDED_MAX));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     let available = RAM - OS - NEIGHBOUR;
     push_basis(&handle, RECOMMENDED_MAX, RAM, available, 0, 0);
     admission
@@ -1301,9 +1305,7 @@ fn the_limit_is_the_ram_domains_room_under_the_allocators_own_ceiling() {
         MAC_RAM_MB - cpu::ram_reserve_mb(MAC_RAM_MB)
     );
     let handle = loaded_mps(Some(RECOMMENDED_MAX));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     // External 101 453 with a 99 968 MiB hog: the rest is macOS's own pages.
     let ours = 1_000u64;
     let available = MAC_RAM_MB - 101_453 - ours;
@@ -1532,9 +1534,8 @@ fn a_cpu_replica_leaves_an_apus_gtt_side_alone() {
     for route in ["frame", "pool refresh", "batch", "probe", "load report"] {
         let ledger = apu_host(vec![apu_device(0)], RAM, VramBudget::default());
         let apu_handle = loaded_rocm(Some("0000:03:00.0"), Some(APU_TOTAL_MB));
-        let on_apu = ledger
-            .register_worker("g/apu", item_cost(4), &apu_handle, None)
-            .expect("admitted on the APU");
+        let on_apu =
+            register_item_worker(&ledger, "g/apu", 4, &apu_handle).expect("admitted on the APU");
         let available = RAM - 1024 - (1_000 - APU_CARVEOUT_MB);
         push_apu(&apu_handle, 0, gtt_free, available, 0);
         ledger.ingest_all_for_test();
@@ -1591,9 +1592,7 @@ fn a_cpu_replica_leaves_an_apus_gtt_side_alone() {
                 let handle = loaded_rocm(Some("0000:03:00.0"), Some(APU_TOTAL_MB));
                 let sample = apu_sample(0, gtt_free - 1_000, available - 1_000, 0);
                 handle.lock().unwrap().load.as_mut().unwrap().value.memory = Some(sample);
-                ledger
-                    .register_worker("g/apu2", item_cost(4), &handle, None)
-                    .expect("admitted on the APU");
+                register_item_worker(&ledger, "g/apu2", 4, &handle).expect("admitted on the APU");
             }
         }
         let health = ledger.health();
@@ -1640,9 +1639,8 @@ fn an_apu_pool_leaves_the_cpu_devices_cap_alone() {
     let alone = ledger.headroom_mb(cpu::DEVICE_KEY);
 
     let apu_handle = loaded_rocm(Some("0000:03:00.0"), Some(APU_TOTAL_MB));
-    let _on_apu = ledger
-        .register_worker("g/apu", item_cost(4), &apu_handle, None)
-        .expect("admitted on the APU");
+    let _on_apu =
+        register_item_worker(&ledger, "g/apu", 4, &apu_handle).expect("admitted on the APU");
     let in_ram = 1_000 + POOL - APU_CARVEOUT_MB;
     let available = RAM - OTHERS - 1_000 - in_ram;
     push_memory_with_total(&cpu_handle, available, 0, Some(RAM), "ram");
@@ -1668,9 +1666,8 @@ fn an_apus_ram_floor_is_taken_within_the_cgroup_limit() {
     ] {
         let ledger = apu_host(vec![apu_device(0)], LIMIT, budget);
         let handle = loaded_rocm(Some("0000:03:00.0"), Some(APU_TOTAL_MB));
-        let admission = ledger
-            .register_worker("g/apu", item_cost(4), &handle, None)
-            .expect("admitted on the APU");
+        let admission =
+            register_item_worker(&ledger, "g/apu", 4, &handle).expect("admitted on the APU");
         push_apu(&handle, VRAM_FREE, 60 * 1024, ram, 0);
         ledger.ingest_all_for_test();
         let health = ledger.health();
@@ -1725,11 +1722,7 @@ async fn an_apus_load_is_refused_inside_the_ram_floor() {
         .expect("a load report")
         .value
         .base_mb = Some(120_000);
-    drop(
-        ledger
-            .register_worker("g/apu", item_cost(4), &handle, None)
-            .expect("registers"),
-    );
+    drop(register_item_worker(&ledger, "g/apu", 4, &handle).expect("registers"));
     let Err(refusal) = ledger
         .reserve_load("g/apu", item_cost(4), AMD_A, None)
         .await
@@ -1749,9 +1742,8 @@ fn an_apu_grant_reads_its_ram_first() {
     for device in [AMD_A, cpu::DEVICE_KEY] {
         let ledger = apu_host(vec![apu_device(0)], RAM, VramBudget::default());
         let apu_handle = loaded_rocm(Some("0000:03:00.0"), Some(APU_TOTAL_MB));
-        let on_apu = ledger
-            .register_worker("g/apu", item_cost(4), &apu_handle, None)
-            .expect("admitted on the APU");
+        let on_apu =
+            register_item_worker(&ledger, "g/apu", 4, &apu_handle).expect("admitted on the APU");
         let cpu_handle = loaded_on_cpu(Some(RAM));
         let on_cpu = ledger
             .register_worker("g/cpu", item_cost(4), &cpu_handle, Some(cpu::DEVICE_KEY))
@@ -1812,9 +1804,8 @@ fn an_apu_counts_in_host_ram_beyond_the_carve_out_it_can_use() {
         assert!(before > 0);
 
         let handle = loaded_rocm(Some("0000:03:00.0"), Some(apu.total_mb));
-        let on_apu = ledger
-            .register_worker("g/apu", item_cost(4), &handle, None)
-            .expect("admitted on the APU");
+        let on_apu =
+            register_item_worker(&ledger, "g/apu", 4, &handle).expect("admitted on the APU");
         // Without the GTT terms (a torch reading) all of the APU's charge
         // comes off the CPU device's room.
         push_pool(&handle, ram, pool, pool, "torch");
@@ -1976,9 +1967,7 @@ fn the_allocators_ceiling_binds_wherever_free_ram_is_the_looser_term() {
     const RECOMMENDED_MAX: u64 = 98_304;
     let ledger = mac_ledger(MAC_RAM_MB, RECOMMENDED_MAX);
     let handle = loaded_mps(Some(RECOMMENDED_MAX));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     let (mut ceiling_bound, mut room_bound) = (0u32, 0u32);
     for available in (16_384..=126_976).step_by(4_096) {
         push_basis(&handle, RECOMMENDED_MAX, MAC_RAM_MB, available, 0, 0);
@@ -2033,9 +2022,7 @@ fn the_netted_term_is_the_pool_and_carries_no_margin() {
             state.gpus.get_mut(MPS_GPU).expect("the GPU").unified_ram_mb = Some(MAC_RAM_MB);
         }
         let handle = loaded_mps(Some(RECMAX));
-        let admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .expect("registers");
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
         // Pool 2 000, live 40: the pool is the subtrahend, whatever is live.
         for (pool, live) in [(2_000u64, 40u64), (2_000, 1_800), (2_000, 0)] {
             push_basis(&handle, RECMAX, MAC_RAM_MB, available, pool, live);
@@ -2071,9 +2058,7 @@ fn the_pool_is_in_the_room_and_in_the_charge_so_only_free_ram_is_admitted() {
     );
     let ledger = mac_ledger(MAC_RAM_MB, RECMAX);
     let handle = loaded_mps(Some(RECMAX));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     // base 1 000 at load, so 1 244 of pool growth makes the 2 244.
     push_basis(&handle, RECMAX, MAC_RAM_MB, available, 1_244, 1_000);
     admission
@@ -2117,9 +2102,7 @@ fn ramped_mac_replica() -> (Arc<VramLedger>, TelemetryHandle, Admission) {
 /// [`ramped_mac_replica`] on `ledger`.
 fn ramped_mac_replica_on(ledger: Arc<VramLedger>) -> (Arc<VramLedger>, TelemetryHandle, Admission) {
     let handle = loaded_mps(Some(MAC_TOTAL_MB));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
     let ramped: Vec<u64> = (0..6)
         .map(|_| ramp_window(&handle, &admission, &MINILM_M3_MAX))
@@ -2397,9 +2380,7 @@ async fn while_the_mac_pages_a_load_is_priced_from_a_fresh_reading() {
     ] {
         let ledger = mps_ledger();
         let handle = loaded_mps(Some(MAC_TOTAL_MB));
-        let _admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .expect("registers");
+        let _admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
         ledger.set_memory_pressure_for_test(pressure);
         push_ram(&handle, MAC_TOTAL_MB, 9_000, 0, 0);
         ledger.health();
@@ -2501,6 +2482,8 @@ fn a_grant_paging_cuts_warns_once_per_model_and_episode() {
         runtime.block_on(load).expect("a reservation");
     };
     assert_eq!(warnings(&load), 1, "the load");
+    push_ram(&handle, MAC_TOTAL_MB, 0, 180, 0);
+    assert_eq!(warnings(&|| clean_window(&admission)), 0, "cut at warning");
     ledger.set_memory_pressure_for_test(Paging);
     push_ram(&handle, MAC_TOTAL_MB, 90_000, mac_reserve() + 1_400, 0);
     assert_eq!(warnings(&|| clean_window(&admission)), 0, "not cut");
@@ -2526,9 +2509,8 @@ fn a_grant_paging_cuts_warns_once_per_model_and_episode() {
 
 /// At warning, once the paging has stopped, the batch grows back by doubling
 /// to half the size our batch ran at when the paging began, and no further;
-/// each further episode our batch began at the bound, growing the pool past
-/// the largest one the episode held, halves it again. The full size returns
-/// only at normal.
+/// each further episode our batch began at the bound, growing the pool,
+/// halves it again. The full size returns only at normal.
 #[test]
 fn at_warning_after_paging_the_batch_regrows_to_half_the_size_paging_began_at() {
     use mps::MemoryPressure::{Normal, Paging, Warning};
@@ -2557,24 +2539,30 @@ fn at_warning_after_paging_the_batch_regrows_to_half_the_size_paging_began_at() 
         (Some(8), Some(64)),
         "a collapse earns no doubling"
     );
+    let token = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![measurement(8, 0, 180)]);
+    token.finish(WindowOutcome::Responded {
+        oom: Some(ErrorFrameOom::Marker),
+    });
+    assert_eq!(shown(&ledger), (Some(8), Some(64)), "nor does a failure");
+    for entry in ledger.lock().workers.values_mut() {
+        entry.deflation = 0;
+    }
     assert_eq!(
         ramp_windows(&handle, &admission, 5),
         [8, 16, 32, 64, 64],
         "half of the 128 the paging began under"
     );
-    let grew_past_1_380 = |units| measurement(units, 1_380, 1_380 + 10 * units);
-    assert_eq!(
-        window_that_began_paging_ran(&ledger, &handle, &admission, grew_past_1_380),
-        64
-    );
+    assert_eq!(window_that_began_paging(&ledger, &handle, &admission), 64);
     paging_windows(&ledger, &handle, &admission, Paging, 2);
     ledger.set_memory_pressure_for_test(Warning);
     assert_eq!(ramp_windows(&handle, &admission, 4), [8, 16, 32, 32]);
-    let grew_past_2_020 = |units| measurement(units, 2_020, 2_020 + 10 * units);
-    assert_eq!(
-        window_that_began_paging_ran(&ledger, &handle, &admission, grew_past_2_020),
-        32
-    );
+    assert_eq!(window_that_began_paging(&ledger, &handle, &admission), 32);
     paging_windows(&ledger, &handle, &admission, Paging, 1);
     ledger.set_memory_pressure_for_test(Warning);
     assert_eq!(ramp_windows(&handle, &admission, 3), [8, 16, 16]);
@@ -2595,11 +2583,11 @@ fn at_warning_after_paging_the_batch_regrows_to_half_the_size_paging_began_at() 
     assert_eq!(shown(&ledger), (None, None));
 }
 
-/// Only an episode our batch began, granted before the paging and growing
-/// our pool past the 1 000 MiB the paging windows held, lowers the bound:
-/// repeated episodes that began before the grant, or while our batch ran
-/// inside the pool it held, leave it, so they never walk the batch down. The
-/// bound lasts until the batch is back at what the ramp admits.
+/// Only an episode our batch began — granted before the paging, at the bound,
+/// and growing our pool — lowers the bound: repeated episodes that began
+/// before the grant, below the bound, or while our batch ran inside the pool
+/// it held leave it, so they never walk the batch down. The bound lasts until
+/// the batch is back at what the ramp admits.
 #[test]
 fn only_an_episode_our_batch_began_lowers_the_bound() {
     use mps::MemoryPressure::{Normal, Paging, Warning};
@@ -2616,27 +2604,24 @@ fn only_an_episode_our_batch_began_lowers_the_bound() {
     assert_eq!(ramp_window(&handle, &admission, &MINILM_M3_MAX), 64);
     ledger.set_memory_pressure_for_test(Warning);
     assert_eq!(ramp_windows(&handle, &admission, 2), [64, 64]);
+    assert_eq!(
+        window_that_began_paging_ran(&ledger, &handle, &admission, inside_its_pool),
+        64
+    );
 
     paging_windows(&ledger, &handle, &admission, Paging, 1);
     ledger.set_memory_pressure_for_test(Warning);
     assert_eq!(ramp_windows(&handle, &admission, 1), [8]);
-    assert_eq!(
-        window_that_began_paging_ran(&ledger, &handle, &admission, inside_its_pool),
-        16
-    );
+    assert_eq!(window_that_began_paging(&ledger, &handle, &admission), 16);
     paging_windows(&ledger, &handle, &admission, Paging, 1);
     ledger.set_memory_pressure_for_test(Warning);
     assert_eq!(
         ramp_windows(&handle, &admission, 4),
         [8, 16, 32, 64],
-        "began while our batch ran inside its pool"
+        "began inside our pool or below the bound"
     );
 
-    let grew_past_1_000 = |units| measurement(units, 1_000, 1_000 + 10 * units);
-    assert_eq!(
-        window_that_began_paging_ran(&ledger, &handle, &admission, grew_past_1_000),
-        64
-    );
+    assert_eq!(window_that_began_paging(&ledger, &handle, &admission), 64);
     paging_windows(&ledger, &handle, &admission, Paging, 1);
     ledger.set_memory_pressure_for_test(Warning);
     assert_eq!(ramp_windows(&handle, &admission, 4), [8, 16, 32, 32]);
@@ -2645,10 +2630,11 @@ fn only_an_episode_our_batch_began_lowers_the_bound() {
     assert_eq!(pressure_cap(&ledger), None, "back at what the ramp admits");
 }
 
-/// A window granted before the paging began that ran a batch at its budget
-/// and grew our pool past the largest pool the episode held lowers the bound
-/// to at most half that budget, whatever its settle changed; until then the
-/// bound is the largest size a paging window asked, whichever settles first.
+/// A window granted before the paging began that ran a batch at its budget,
+/// at least at the smaller of the bound and the size asked, and grew our pool
+/// lowers the bound to at most half that budget, whatever its settle changed;
+/// until then the bound is the largest size a paging window asked, whichever
+/// settles first.
 /// Rows: at warning, a replica that normal pressure would let double its
 /// working size, memory having granted nothing above it; a deflation the
 /// window's settle repaid; an out-of-memory failure whose middle batch of
@@ -2656,9 +2642,9 @@ fn only_an_episode_our_batch_began_lowers_the_bound() {
 /// paging began and settled first, beside two windows granted before it; a
 /// window right after a halving that ran inside its pool; a window whose
 /// batches ran below its budget, one collapsing; memory that cut the batch
-/// below the bound; a window that refilled a pool released after a paging
-/// cut; a batch at the budget whose throughput collapse the pressure
-/// suppressed, then one below it.
+/// below the bound (bound kept); a refill at the bound after a release that
+/// pages again (bound lowered); a batch at the budget whose throughput
+/// collapse the pressure suppressed, then one below it.
 #[test]
 fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
     use mps::MemoryPressure::{Paging, Warning};
@@ -2702,9 +2688,7 @@ fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
     };
     let two_replicas: Setup = |ledger, handle, admission| {
         let late = loaded_mps(Some(MAC_TOTAL_MB));
-        let late_admission = ledger
-            .register_worker("g/a", item_cost(4), &late, None)
-            .expect("registers");
+        let late_admission = register_item_worker(ledger, "g/a", 4, &late).expect("registers");
         ledger.set_memory_pressure_for_test(Warning);
         let early = admission
             .request_grant(u64::MAX, None, 1, 0)
@@ -2774,7 +2758,8 @@ fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
         paging_windows(ledger, handle, admission, Paging, 1);
         ledger.set_memory_pressure_for_test(Warning);
         assert_eq!(ramp_windows(handle, admission, 3), [8, 16, 32]);
-        // From 0 to 740 MiB, below the 1 380 MiB the 128 units held.
+        // Refill at the bound after a release (740 MiB < 1 380 MiB held before)
+        // that pages again lowers the bound.
         assert_eq!(window_that_began_paging(ledger, handle, admission), 64);
     };
     let collapsed: Setup = |ledger, handle, admission| {
@@ -2789,31 +2774,48 @@ fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
                 throughput_collapse: true,
                 ..measurement(64, 0, 740)
             },
-            inside_its_pool(32),
+            measurement(32, 740, 740),
         ]);
         token.finish(WindowOutcome::Responded { oom: None });
     };
-    for (setup, regrow_to, regrowth) in [
+    for (row, (setup, regrow_to, regrowth)) in [
         (room_cut, 32, [8, 16, 32, 32, 32]),
         (deflated, 32, [8, 16, 32, 32, 32]),
         (out_of_memory, 64, [8, 16, 32, 64, 64]),
         (two_replicas, 32, [8, 16, 32, 32, 32]),
         (ran_inside_its_pool, 32, [8, 16, 32, 32, 32]),
         (below_budget, 128, [8, 16, 32, 64, 64]),
-        (below_the_bound, 16, [8, 16, 16, 16, 16]),
-        (refilled, 64, [8, 16, 32, 64, 64]),
+        (below_the_bound, 128, [8, 16, 32, 64, 64]),
+        (refilled, 32, [8, 16, 32, 32, 32]),
         (collapsed, 32, [8, 16, 32, 32, 32]),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (ledger, handle, admission) = ramped_mac_replica();
         setup(&ledger, &handle, &admission);
         paging_windows(&ledger, &handle, &admission, Paging, 1);
         assert_eq!(
             pressure_cap(&ledger).map(|cap| cap.regrow_to),
-            Some(regrow_to)
+            Some(regrow_to),
+            "row {row}"
         );
         ledger.set_memory_pressure_for_test(Warning);
-        assert_eq!(ramp_windows(&handle, &admission, 5), regrowth);
+        assert_eq!(ramp_windows(&handle, &admission, 5), regrowth, "row {row}");
     }
+    // Granted at normal after a halving, at four times the bound.
+    let (ledger, handle, admission) = ramped_mac_replica();
+    for entry in ledger.lock().workers.values_mut() {
+        entry.deflation = 3;
+    }
+    assert_eq!(window_that_began_paging(&ledger, &handle, &admission), 16);
+    for entry in ledger.lock().workers.values_mut() {
+        entry.deflation = 0;
+    }
+    ledger.set_memory_pressure_for_test(mps::MemoryPressure::Normal);
+    assert_eq!(ramp_windows(&handle, &admission, 2), [8, 16]);
+    assert_eq!(window_that_began_paging(&ledger, &handle, &admission), 32);
+    assert_eq!(pressure_cap(&ledger).map(|cap| cap.regrow_to), Some(8));
 }
 
 /// A Mac CPU replica ramped 4 → 64 as [`ramped_mac_replica`] is.
@@ -2882,6 +2884,16 @@ fn on_the_cpu_device_a_window_at_the_bound_lowers_it() {
     assert_eq!(regrow_to(&ledger), Some(32));
     ran(&handle, before_halving);
     assert_eq!(regrow_to(&ledger), Some(32), "granted before it lowered");
+    for entry in ledger.lock().workers.values_mut() {
+        entry.deflation = 0;
+    }
+    let at_the_new_bound = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    ledger.set_paging_rise_for_test(ledger.pressure_read_at_for_test());
+    assert_eq!(at_the_new_bound.grant().unit_budget, 32);
+    ran(&handle, at_the_new_bound);
+    assert_eq!(regrow_to(&ledger), Some(16), "at the bound it lowered");
 
     let (ledger, handle, admission) = ramped_mac_cpu_replica();
     // Free memory for 32 units over the host RAM reserve.
@@ -2894,6 +2906,27 @@ fn on_the_cpu_device_a_window_at_the_bound_lowers_it() {
     assert_eq!(token.grant().unit_budget, 32);
     ran(&handle, token);
     assert_eq!(regrow_to(&ledger), Some(128), "below the 128 asked");
+
+    let (ledger, handle, admission) = ramped_mac_cpu_replica();
+    ledger.set_memory_pressure_for_test(mps::MemoryPressure::Warning);
+    let below_budget = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    for entry in ledger.lock().workers.values_mut() {
+        entry.deflation = 1;
+    }
+    let deflated = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    ledger.set_paging_rise_for_test(ledger.pressure_read_at_for_test());
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![measurement(16, 0, 260)]);
+    below_budget.finish(WindowOutcome::Responded { oom: None });
+    assert_eq!(regrow_to(&ledger), Some(64));
+    ran(&handle, deflated);
+    assert_eq!(regrow_to(&ledger), Some(16), "at the 32 it asked");
 }
 
 /// Halving the bound leaves at least one unit, or a one-unit batch that
@@ -2902,9 +2935,7 @@ fn on_the_cpu_device_a_window_at_the_bound_lowers_it() {
 fn the_bound_of_a_one_unit_batch_is_one_unit() {
     let ledger = mps_ledger();
     let handle = loaded_mps(Some(MAC_TOTAL_MB));
-    let admission = ledger
-        .register_worker("g/a", item_cost(1), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 1, &handle).expect("registers");
     ledger.set_memory_pressure_for_test(mps::MemoryPressure::Warning);
     push_ram(&handle, MAC_TOTAL_MB, 0, 0, 0);
     let token = admission
@@ -2931,9 +2962,7 @@ fn paging_that_began_at_the_grants_own_reading_counts_at_settle() {
     for before_grant in [false, true] {
         let ledger = mps_ledger();
         let handle = loaded_mps(Some(MAC_TOTAL_MB));
-        let admission = ledger
-            .register_worker("g/a", item_cost(1), &handle, None)
-            .expect("registers");
+        let admission = register_item_worker(&ledger, "g/a", 1, &handle).expect("registers");
         push_ram(&handle, MAC_TOTAL_MB, 0, 0, 0);
         let before = Instant::now() - Duration::from_millis(1);
         let token = admission
@@ -2961,9 +2990,7 @@ fn a_reloaded_replica_inherits_the_size_paging_left() {
     paging_windows(&ledger, &handle, &admission, mps::MemoryPressure::Paging, 1);
     ledger.set_memory_pressure_for_test(mps::MemoryPressure::Warning);
     let reloaded = loaded_mps(Some(MAC_TOTAL_MB));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &reloaded, None)
-        .expect("registers");
+    let _admission = register_item_worker(&ledger, "g/a", 4, &reloaded).expect("registers");
     let budgets: Vec<u64> = ledger.health()[0]
         .workers
         .iter()
@@ -2996,25 +3023,137 @@ fn a_paging_window_the_queue_sized_does_not_set_the_size_kept() {
     assert_eq!(ramp_figures(&ledger).3, 3);
 }
 
-/// A pre-fit Mac replica whose first window ran five batches of 8 units
-/// allocating 160 MiB, now asked for 16, holding 120 MiB of pool above the
-/// RAM reserve while macOS pages.
-fn paging_pre_fit_mac_replica() -> (Arc<VramLedger>, TelemetryHandle, Admission) {
+/// A short Metal operation can complete between sampler ticks. On M3 Max
+/// a 32 MiB batch grew the driver pool by 1024 MiB with a sampled peak of
+/// zero. Count the pool and completed work, but never train on that zero.
+#[test]
+fn a_missed_metal_peak_cannot_confirm_a_memory_fit() {
     let ledger = mps_ledger();
     let handle = loaded_mps(Some(MAC_TOTAL_MB));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
+    let token = admission.request_grant(20, None, 1, 0).unwrap();
+    handle.lock().unwrap().record_measurements(
+        [4, 4, 4, 2, 1]
+            .map(|n| BatchMeasurement {
+                reserved_after_mb: Some(1024),
+                peak_reserved_mb: Some(1024),
+                ..measurement(n, 0, if n == 4 { 64 } else { 0 })
+            })
+            .to_vec(),
+    );
+    token.finish(WindowOutcome::Responded { oom: None });
+    let worker = &ledger.health()[0].workers[0];
+    assert!(worker.fit.is_none());
+    assert_eq!(worker.max_units_measured, 4);
+    let state = ledger.lock();
+    let cal = &state.calibration[&("g/a".to_owned(), MPS_GPU.to_owned())];
+    assert_eq!((cal.local_samples, cal.samples.len()), (3, 1));
+}
+
+#[test]
+fn old_metal_profiles_with_missed_peaks_cannot_start_at_the_stored_size() {
+    let ledger = mps_ledger();
+    let mut state = ledger.lock();
+    let key = ("g/a".to_owned(), MPS_GPU.to_owned());
+    let mut seed = seeded_anchor(128, true);
+    seed.ring = vec![
+        FitSample {
+            units: 1,
+            delta_mb: 0,
+        },
+        FitSample {
+            units: 4,
+            delta_mb: 64,
+        },
+    ];
+    VramLedger::seed_calibration_locked(&mut state, &key, true, Some(seed), "g/a", MPS_GPU);
+    let cal = &state.calibration[&key];
+    assert!(cal.fit.is_none() && cal.knee_units.is_none());
+    assert_eq!(
+        (
+            cal.local_samples,
+            cal.samples.len(),
+            cal.samples[0].delta_mb
+        ),
+        (1, 1, 64)
+    );
+}
+
+#[test]
+fn the_metal_single_input_limit_uses_fitted_room_instead_of_the_packing_target() {
+    let ledger = mps_ledger();
+    let handle = loaded_mps(Some(MAC_TOTAL_MB));
+    let cost = CostDimension {
+        unit: CostUnit::Token,
+        aggregation: Some(CostAggregation::MaxTimesCount),
+        max_tokens: Some(256),
+        ..item_cost(4)
+    };
     let admission = ledger
-        .register_worker("g/a", item_cost(8), &handle, None)
-        .expect("registers");
+        .register_worker("g/text", cost, &handle, None)
+        .unwrap();
+    push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
+    let limit = || {
+        admission
+            .request_grant(1, None, 1, 0)
+            .unwrap()
+            .grant()
+            .max_input_units
+    };
+    assert_eq!(limit(), None, "no fit yet");
+    for units in [4, 8, 16, 32] {
+        measured_window(&handle, &admission, units);
+    }
+    assert!(
+        limit().unwrap() > 32,
+        "a small request can still fit a large input"
+    );
+    // At 56 estimated tokens, a string of digits plus its prompt may
+    // occupy all 256 positions. Its reservation must cover that case.
+    let booked = |largest| {
+        let token = admission
+            .request_grant_byte_bound(
+                WindowUnits {
+                    total: 256,
+                    largest,
+                },
+                None,
+                1,
+                0,
+                false,
+            )
+            .unwrap();
+        (token.grant().unit_budget, token.grant().mb)
+    };
+    assert_eq!(booked(56), booked(256));
+    assert!(booked(56).1 > booked(1).1);
+    push_ram(&handle, MAC_TOTAL_MB, 0, 0, 0);
+    assert_eq!(limit(), Some(0));
+}
+
+/// Five samples. A smaller tail confirms the margin without fitting a slope.
+fn pre_fit_mac_replica(tail: u64) -> (Arc<VramLedger>, TelemetryHandle, Admission) {
+    let ledger = mps_ledger();
+    let handle = loaded_mps(Some(MAC_TOTAL_MB));
+    let admission = register_item_worker(&ledger, "g/a", 8, &handle).expect("registers");
     push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
     let token = admission
         .request_grant(u64::MAX, None, 1, 0)
         .expect("granted");
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![measurement(8, 0, 160); 5]);
+    handle.lock().unwrap().record_measurements(
+        [8, 8, 8, 8, tail]
+            .map(|n| measurement(n, 0, 20 * n))
+            .to_vec(),
+    );
     token.finish(WindowOutcome::Responded { oom: None });
     admission.earn_next_size();
+    (ledger, handle, admission)
+}
+
+/// A pre-fit replica asked for 16, holding 120 MiB above the RAM reserve.
+fn paging_pre_fit_mac_replica() -> (Arc<VramLedger>, TelemetryHandle, Admission) {
+    let (ledger, handle, admission) = pre_fit_mac_replica(4);
     ledger.set_memory_pressure_for_test(mps::MemoryPressure::Paging);
     ledger.install_probe_stub(Some(vec![GpuMemory {
         uuid: MPS_GPU.to_owned(),
@@ -3044,7 +3183,7 @@ fn window_at_20_mib_a_unit(handle: &TelemetryHandle, admission: &Admission, work
 /// While macOS pages, a pre-fit replica alone on the Mac runs what the pool
 /// it holds covers at its pre-fit price, not its batch size: nothing beyond
 /// the pool is free. A window there that the queue sized, squeezed or not,
-/// sets no size kept. At warning with as little free, the size is held.
+/// sets no size kept. Warning also respects the measured cost of a cold batch.
 #[test]
 fn while_the_mac_pages_a_pre_fit_batch_fits_the_pool_held() {
     let (ledger, handle, admission) = paging_pre_fit_mac_replica();
@@ -3058,14 +3197,24 @@ fn while_the_mac_pages_a_pre_fit_batch_fits_the_pool_held() {
     let (ledger, handle, admission) = paging_pre_fit_mac_replica();
     let grant = window_at_20_mib_a_unit(&handle, &admission, 2);
     assert_eq!((grant.unit_budget, grant.squeezed), (2, true));
+    assert_eq!(
+        grant.mb, 40,
+        "only the two queued items at the observed price"
+    );
     assert_eq!(pressure_cap(&ledger), None, "2 units of work, a pool for 6");
 
-    let (ledger, handle, admission) = paging_pre_fit_mac_replica();
+    // One size provides a price for the pool, even without a measured rise.
+    let (ledger, handle, admission) = pre_fit_mac_replica(8);
     ledger.set_memory_pressure_for_test(mps::MemoryPressure::Warning);
     push_ram(&handle, MAC_TOTAL_MB, 40, 120, 0);
     ledger.health();
     let grant = window_at_20_mib_a_unit(&handle, &admission, u64::MAX);
-    assert_eq!(grant.unit_budget, 16, "at warning the batch size is held");
+    assert_eq!(grant.unit_budget, 6, "the held 120 MiB still cover six");
+    assert_eq!(
+        pressure_cap(&ledger),
+        None,
+        "warning alone sets no paging cap"
+    );
 }
 
 /// While macOS pages, a pre-fit batch fits the pool held less the deficit
@@ -3074,25 +3223,11 @@ fn while_the_mac_pages_a_pre_fit_batch_fits_the_pool_held() {
 /// only 40 MiB, 2 units; the pool held, not the share, sizes the batch.
 #[test]
 fn while_the_mac_pages_the_deficit_comes_off_the_pool_held_once() {
-    let ledger = mps_ledger();
-    let handle = loaded_mps(Some(MAC_TOTAL_MB));
-    let admission = ledger
-        .register_worker("g/a", item_cost(8), &handle, None)
-        .expect("registers");
-    push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
-    let token = admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![measurement(8, 0, 160); 5]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    admission.earn_next_size();
+    let (ledger, handle, admission) = pre_fit_mac_replica(4);
     // 100 MiB above the reserve before macOS pages: the window takes it.
     push_ram(&handle, MAC_TOTAL_MB, mac_reserve() + 100, 0, 0);
     ledger.health();
-    let out = admission.request_grant(2, None, 1, 0).expect("granted");
+    let out = admission.request_grant(5, None, 1, 0).expect("granted");
     assert_eq!(out.grant().mb, 100);
     ledger.set_memory_pressure_for_test(mps::MemoryPressure::Paging);
     ledger.install_probe_stub(Some(vec![GpuMemory {
@@ -3273,9 +3408,7 @@ fn a_death_cap_and_a_paging_cap_hold_the_smaller_batch() {
 
     // The model is reloaded while the Mac still pages.
     let handle = loaded_mps(Some(MAC_TOTAL_MB));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     let worker = |ledger: &Arc<VramLedger>| ledger.health().swap_remove(0).workers.swap_remove(0);
     assert_eq!(worker(&ledger).death_cap_units, Some(4));
     assert_eq!(worker(&ledger).unit_budget, 4, "the smaller of 4 and 8");
@@ -3283,5 +3416,9 @@ fn a_death_cap_and_a_paging_cap_hold_the_smaller_batch() {
     ledger.set_memory_pressure_for_test(mps::MemoryPressure::Normal);
     assert_eq!(ramp_windows(&handle, &admission, 4), [4, 4, 4, 4]);
     assert_eq!(pressure_cap(&ledger), None, "back at what is admitted");
-    assert_eq!(worker(&ledger).death_cap_units, Some(4), "until restart");
+    assert_eq!(
+        worker(&ledger).death_cap_units,
+        Some(4),
+        "four windows are too early to retry"
+    );
 }

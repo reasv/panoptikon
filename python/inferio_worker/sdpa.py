@@ -1,12 +1,11 @@
 """Keep grouped-query attention (GQA) off torch's math SDPA kernel.
 
 transformers calls SDPA with `enable_gqa=True` (fewer KV heads than query
-heads) whenever there is no attention mask. When no fused kernel of this torch
-build accepts a GQA call in the key's dtype on the device, SDPA falls back to
-the math kernel, which holds the full score matrix of every head. For those
-dtypes transformers is made to expand the KV heads (`repeat_kv`) before SDPA,
-so a fused kernel without GQA support (memory-efficient attention, which also
-takes fp32) takes the call instead.
+heads) whenever there is no attention mask. If fused GQA is unavailable, the math
+kernel holds the full score matrix of every head. Unless the fused GQA probe
+succeeds on the device in the key's dtype, have transformers expand the KV
+heads (`repeat_kv`) first. This lets SDPA use fused kernels without GQA
+support, including memory-efficient attention in fp32.
 """
 
 from __future__ import annotations
@@ -26,37 +25,30 @@ SDPA_MODULE = "transformers.integrations.sdpa_attention"
 # The dtypes tested after a load: those the models run attention in.
 TEST_DTYPES = ("float16", "bfloat16", "float32")
 
-# What torch raises when no enabled SDPA kernel takes a call.
-NO_KERNEL = "No available kernel"
-
 # What a dtype's test call decided, in the record
 # `expand_kv_heads_without_fused_gqa` returns.
 FUSED = "fused"  # a fused kernel takes GQA; transformers' answer stands
-EXPANDED = "expanded"  # no fused kernel takes GQA; the KV heads are expanded
-CHECK_FAILED = "check failed"  # undecided; also returned when the check raises
+EXPANDED = "expanded"  # the probe failed, so expand the KV heads
+CHECK_FAILED = "check failed"  # the check itself could not run
 # Returned instead of a record: no transformers, or the model is not on a GPU.
 NOT_APPLICABLE = "not applicable"
 
-# Key dtype -> whether a fused kernel took the GQA test call on the model's
-# device. A dtype is absent until a test call answers either way.
-_fused_gqa: dict[Any, bool] = {}
-# transformers' own `use_gqa_in_sdpa`, once the replacement is installed.
+# None means the probe was inconclusive. Use expansion for this load and
+# try again on the next one. A known kernel rejection stays cached.
+_fused_gqa: dict[tuple[Any, Any], bool | None] = {}
 _transformers_use_gqa: Any = None
 
 
 def _use_gqa_in_sdpa(attention_mask: Any, key: Any) -> bool:
-    """Replacement for `use_gqa_in_sdpa`: transformers' answer, except False
-    (expand the KV heads) for a key dtype no fused kernel takes GQA in."""
-    return _transformers_use_gqa(attention_mask, key) and _fused_gqa.get(
-        key.dtype, True
+    """Keep transformers' decision except for device/dtype pairs that failed."""
+    return _transformers_use_gqa(attention_mask, key) and (
+        _fused_gqa.get((key.device, key.dtype), True) is True
     )
 
 
 def fused_kernel_accepts_gqa(torch: Any, device: Any, dtype: Any) -> bool | None:
-    """Whether flash or memory-efficient attention takes a GQA call in `dtype`
-    on `device`, found by making one: head_dim 128, causal, no mask, as the
-    language models call it. None when the call fails for any other reason
-    than no kernel taking it (out of memory, for one): undecided.
+    """Only a successful fused call establishes support. A failed allocation
+    says nothing about kernel support, so it leaves the answer undecided.
     """
     try:
         from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -74,19 +66,8 @@ def fused_kernel_accepts_gqa(torch: Any, device: Any, dtype: Any) -> bool | None
                 )
         return True
     except Exception as e:
-        if NO_KERNEL in str(e):
-            logger.debug(
-                "GQA attention test call in %s on %s raised: %s", dtype, device, e
-            )
-            return False
-        logger.info(
-            "GQA attention test call in %s on %s failed: %s; testing again at "
-            "the next load",
-            dtype,
-            device,
-            e,
-        )
-        return None
+        logger.debug("Fused GQA probe in %s on %s failed: %s", dtype, device, e)
+        return False if "No available kernel" in str(e) else None
 
 
 def _model_device_index(torch: Any) -> int | None:
@@ -100,12 +81,9 @@ def _model_device_index(torch: Any) -> int | None:
 
 
 def expand_kv_heads_without_fused_gqa() -> dict[str, str] | str:
-    """After a model load: if transformers is imported and the load put memory
-    on a CUDA/HIP device, make the GQA test call in each dtype not decided yet,
-    and install `_use_gqa_in_sdpa` once some dtype has no fused kernel.
-    Returns each dtype's decision, this load's or an earlier one's
-    ({"float16": FUSED, ...}), else NOT_APPLICABLE, or CHECK_FAILED when the
-    check raised. Never creates a context; never raises.
+    """Probe undecided dtypes on the model's CUDA/HIP device after loading.
+    Return the decisions, NOT_APPLICABLE if no check is needed, or CHECK_FAILED
+    on a setup error. Never creates a context or raises.
     """
     global _transformers_use_gqa
     try:
@@ -121,37 +99,43 @@ def expand_kv_heads_without_fused_gqa() -> dict[str, str] | str:
         if index is None:
             return NOT_APPLICABLE
         device = torch.device("cuda", index)
-        expanded = []
-        record = {}
-        # Kernel selection reads the current device's properties.
-        with torch.cuda.device(index):
-            for name in TEST_DTYPES:
-                dtype = getattr(torch, name)
-                if dtype not in _fused_gqa:
-                    accepts = fused_kernel_accepts_gqa(torch, device, dtype)
-                    if accepts is not None:
-                        _fused_gqa[dtype] = accepts
-                    if accepts is False:
-                        expanded.append(name)
-                fused = _fused_gqa.get(dtype)
-                record[name] = {True: FUSED, False: EXPANDED}.get(fused, CHECK_FAILED)
-        if not expanded:
-            return record
-        if sdpa.use_gqa_in_sdpa is not _use_gqa_in_sdpa:
-            _transformers_use_gqa = sdpa.use_gqa_in_sdpa
-            sdpa.use_gqa_in_sdpa = _use_gqa_in_sdpa
-        # fp32 alone is the common case: flash attention takes no fp32.
-        level = logging.DEBUG if expanded == ["float32"] else logging.INFO
-        logger.log(
-            level,
-            "PyTorch %s has no fused grouped-query attention kernel in %s on "
-            "%s; such calls expand their key/value heads first (uses less GPU "
-            "memory)",
-            torch.__version__,
-            ", ".join(expanded),
-            device,
-        )
-        return record
+        dtypes = {name: getattr(torch, name) for name in TEST_DTYPES}
+        pending = [
+            dtype for dtype in dtypes.values() if _fused_gqa.get((device, dtype)) is None
+        ]
+        if pending:
+            # Kernel selection reads the current device's properties.
+            with torch.cuda.device(index):
+                results = {
+                    (device, dtype): fused_kernel_accepts_gqa(torch, device, dtype)
+                    for dtype in pending
+                }
+            expanded = {
+                dtype for (_, dtype), supported in results.items() if not supported
+            }
+            if expanded and sdpa.use_gqa_in_sdpa is not _use_gqa_in_sdpa:
+                _transformers_use_gqa = sdpa.use_gqa_in_sdpa
+                sdpa.use_gqa_in_sdpa = _use_gqa_in_sdpa
+            _fused_gqa.update(results)
+            if expanded:
+                # fp32 alone is common because flash attention lacks fp32.
+                level = (
+                    logging.DEBUG if expanded == {torch.float32} else logging.WARNING
+                )
+                logger.log(
+                    level,
+                    "PyTorch %s fused GQA probe failed for %s on %s; "
+                    "such calls expand their key/value heads first",
+                    torch.__version__,
+                    ", ".join(
+                        name for name, dtype in dtypes.items() if dtype in expanded
+                    ),
+                    device,
+                )
+        return {
+            name: FUSED if _fused_gqa[device, dtype] else EXPANDED
+            for name, dtype in dtypes.items()
+        }
     except Exception as e:
         logger.warning("GQA attention check failed: %s", e, exc_info=True)
         return CHECK_FAILED

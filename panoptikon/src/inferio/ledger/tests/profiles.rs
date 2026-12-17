@@ -1,6 +1,73 @@
 //! Stored profiles: what a seed confers, and what is written back.
 use super::*;
 
+#[test]
+fn opening_units_target_only_discrete_gpus_and_keep_the_seed_price() {
+    let cost = CostDimension {
+        opening_units: Some(64),
+        ..item_cost(4)
+    };
+    for (ledger, handle, expected) in [
+        (ledger(16_384, no_margin()), loaded(Some(1000), Some(0)), 64),
+        (cpu_ledger(no_margin()), loaded_cpu(Some(CPU_RAM_MB)), 4),
+        (mps_ledger(), loaded_mps(Some(MAC_RAM_MB * 3 / 4)), 4),
+    ] {
+        let admission = ledger.register_worker("g/a", cost, &handle, None).unwrap();
+        let state = ledger.lock();
+        let entry = &state.workers[&admission.worker_id()];
+        assert_eq!(
+            VramLedger::size_locked(&state, entry, mps::MemoryPressure::Normal),
+            expected
+        );
+        let price = VramLedger::pre_fit_price_locked(&state, entry);
+        let margin = if entry.gpu == MPS_GPU {
+            POOL_MARGIN_MAX_MPS
+        } else {
+            POOL_MARGIN_DEFAULT
+        };
+        let seed_mb = (SEED_BUDGET_MB as f64 * margin).ceil() as u64;
+        assert_eq!(price.units(seed_mb, 64), 4);
+    }
+}
+
+#[test]
+fn opening_units_without_rss_still_start_unpriced_at_the_seed() {
+    let ledger = ledger(16_384, no_margin());
+    let handle = loaded(Some(1000), Some(0));
+    let cost = CostDimension {
+        opening_units: Some(64),
+        ..item_cost(4)
+    };
+    let admission = ledger.register_worker("g/a", cost, &handle, None).unwrap();
+    push_memory(&handle, 15_000, 0);
+    for expected in [4, 8, 16, 32, 64] {
+        assert_eq!(window_at_the_rate(&handle, &admission, |_| 100.0), expected);
+    }
+}
+
+#[test]
+fn opening_units_yield_to_a_working_size_but_not_to_a_fit_alone() {
+    for (local, working) in [(false, None), (false, Some(16)), (true, Some(32))] {
+        let profiles = Arc::new(FakeProfiles {
+            seed: Some(ProfileSeed {
+                knee_units: working,
+                ..seeded_anchor(128, local)
+            }),
+            ..FakeProfiles::default()
+        });
+        let ledger = ledger_with(16_384, no_margin(), &profiles);
+        let handle = loaded(Some(1000), Some(0));
+        let cost = CostDimension {
+            opening_units: Some(64),
+            ..item_cost(4)
+        };
+        let admission = ledger.register_worker("g/a", cost, &handle, None).unwrap();
+        push_memory(&handle, 15_000, 0);
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert_eq!(token.grant().unit_budget, working.unwrap_or(64));
+    }
+}
+
 /// A **shipped** profile confers its anchor exactly as a local one does:
 /// growth is capped at `RATCHET_FACTOR x` it, and it confers no local
 /// confirmation or sample ring. Without a working size the run still opens
@@ -16,6 +83,7 @@ fn a_shipped_profiles_anchor_caps_growth_and_does_not_open_the_run() {
             knee_units: None,
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             local: false,
             fit_is_local: false,
             exact_torch: true,
@@ -30,9 +98,7 @@ fn a_shipped_profiles_anchor_caps_growth_and_does_not_open_the_run() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     ledger.ingest_all_for_test();
 
@@ -80,6 +146,7 @@ fn a_seeded_anchor_is_never_written_back_as_this_machines_own() {
             knee_units: Some(512),
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             local: false,
             fit_is_local: false,
             exact_torch: true,
@@ -91,9 +158,7 @@ fn a_seeded_anchor_is_never_written_back_as_this_machines_own() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     // A window granted at the seeded working size whose *content* was 8 units:
     // local evidence never reaches 512, so the anchor stays a claim.
@@ -125,9 +190,7 @@ fn a_host_that_cannot_reach_a_conferred_anchor_records_what_it_ran() {
     // window is squeezed to what this card's headroom affords.
     let ledger = ledger_with(4_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 3_000, 0);
     ledger.ingest_all_for_test();
 
@@ -165,9 +228,7 @@ fn a_locally_recorded_working_size_opens_the_next_start() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     ledger.ingest_all_for_test();
     assert_eq!(
@@ -193,9 +254,7 @@ fn a_batch_that_did_not_spend_its_budget_records_no_anchor() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     ledger.ingest_all_for_test();
 
@@ -223,6 +282,7 @@ fn an_oom_halves_a_seeded_anchor_but_not_a_measured_one() {
                 knee_units: None,
                 knee_trials: Default::default(),
                 knee_rates: Vec::new(),
+                ram: Default::default(),
                 local: true,
                 fit_is_local: true,
                 exact_torch: true,
@@ -237,9 +297,7 @@ fn an_oom_halves_a_seeded_anchor_but_not_a_measured_one() {
         let profiles = seed();
         let ledger = ledger_with(100_000, no_margin(), &profiles);
         let handle = loaded(Some(1000), Some(0));
-        let admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .unwrap();
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
         push_memory(&handle, 90_000, 0);
         ledger.ingest_all_for_test();
         assert_eq!(ledger.health()[0].workers[0].max_units_measured, 512);
@@ -269,9 +327,7 @@ fn a_clean_batch_in_a_failed_window_never_confirms_the_anchor() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     ledger.ingest_all_for_test();
     assert_eq!(ledger.health()[0].workers[0].max_units_measured, 512);
@@ -298,12 +354,19 @@ fn a_clean_batch_in_a_failed_window_never_confirms_the_anchor() {
     );
 }
 
-/// The backstop's three triggers, and the cancelled window, which reports no
-/// failure at all.
+/// A discrete GPU has its own memory. A host allocation failure, lost
+/// process or cancellation tells us nothing about the imported GPU size.
 #[test]
-fn every_out_of_memory_lowers_a_seeded_anchor_and_a_cancelled_window_does_not() {
+fn only_device_out_of_memory_lowers_a_discrete_gpus_seeded_anchor() {
     for (outcome, expected) in [
-        (WindowOutcome::WorkerDied, 256),
+        (WindowOutcome::WorkerDied, 512),
+        (WindowOutcome::WorkerCrashed, 512),
+        (
+            WindowOutcome::Responded {
+                oom: Some(ErrorFrameOom::HostRam),
+            },
+            512,
+        ),
         (WindowOutcome::Aborted, 512),
         (
             WindowOutcome::Responded {
@@ -318,9 +381,7 @@ fn every_out_of_memory_lowers_a_seeded_anchor_and_a_cancelled_window_does_not() 
         });
         let ledger = ledger_with(100_000, no_margin(), &profiles);
         let handle = loaded(Some(1000), Some(0));
-        let admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .unwrap();
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
         push_memory(&handle, 90_000, 0);
         ledger.ingest_all_for_test();
         let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
@@ -352,9 +413,7 @@ fn an_anchor_without_a_fit_confers_nothing() {
     // A 12 GB card.
     let ledger = ledger_with(12_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 11_000, 0);
     ledger.ingest_all_for_test();
     assert_eq!(
@@ -382,12 +441,8 @@ fn a_conferred_anchor_buys_no_appetite_this_card_cannot_run() {
     let ledger = ledger_with(12_000, no_margin(), &profiles);
     let mine = loaded(Some(1000), Some(0));
     let theirs = loaded(Some(1000), Some(0));
-    let a = ledger
-        .register_worker("g/a", item_cost(64), &mine, None)
-        .unwrap();
-    let b = ledger
-        .register_worker("g/b", item_cost(64), &theirs, None)
-        .unwrap();
+    let a = register_item_worker(&ledger, "g/a", 64, &mine).unwrap();
+    let b = register_item_worker(&ledger, "g/b", 64, &theirs).unwrap();
     push_memory(&mine, 10_000, 0);
     ledger.ingest_all_for_test();
     // The neighbour's anchor is what this card actually affords.
@@ -442,9 +497,7 @@ fn a_second_card_of_the_same_architecture_adopts_the_anchor_as_seeded() {
         Some(Arc::clone(&profiles) as Arc<dyn CalibrationProfiles>),
     );
     let handle = loaded_on(SMALL, Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 11_000, 0);
     ledger.ingest_all_for_test();
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
@@ -472,9 +525,7 @@ fn a_stored_working_size_opens_the_run_at_that_size() {
         });
         let ledger = ledger_with(1_000_000, no_margin(), &profiles);
         let handle = loaded(Some(1000), Some(0));
-        let admission = ledger
-            .register_worker("g/a", item_cost(64), &handle, None)
-            .unwrap();
+        let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
         push_memory(&handle, 900_000, 0);
         ledger.ingest_all_for_test();
         (ledger, handle, admission)
@@ -505,6 +556,7 @@ fn a_profile_from_another_sku_of_this_architecture_prices_and_opens_it() {
             knee_units: Some(4096),
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             // Measured on a 32 GB card of this architecture; this host's
             // card holds 12 GB. Not local: it is not this machine's own.
             local: false,
@@ -518,9 +570,7 @@ fn a_profile_from_another_sku_of_this_architecture_prices_and_opens_it() {
     });
     let ledger = ledger_with(12_288, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 11_000, 0);
     ledger.ingest_all_for_test();
 
@@ -566,9 +616,7 @@ fn a_worker_naming_another_architecture_is_reported_once_per_card() {
         .gpu_arch = Some("gfx1030".to_owned());
 
     for model in ["g/a", "g/b"] {
-        ledger
-            .register_worker(model, item_cost(4), &handle, None)
-            .expect("admitted");
+        register_item_worker(&ledger, model, 4, &handle).expect("admitted");
     }
 
     assert_eq!(
@@ -603,6 +651,7 @@ fn a_local_profile_resumes_the_measured_range() {
             knee_units: Some(64),
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             local: true,
             fit_is_local: true,
             exact_torch: true,
@@ -614,9 +663,7 @@ fn a_local_profile_resumes_the_measured_range() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     ledger.ingest_all_for_test();
 
@@ -648,6 +695,7 @@ fn seeding_happens_once_per_model_and_gpu() {
             knee_units: None,
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             local: true,
             fit_is_local: true,
             exact_torch: true,
@@ -662,13 +710,9 @@ fn seeding_happens_once_per_model_and_gpu() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let first = loaded(Some(1000), Some(0));
-    let _a = ledger
-        .register_worker("g/a", item_cost(4), &first, None)
-        .unwrap();
+    let _a = register_item_worker(&ledger, "g/a", 4, &first).unwrap();
     let second = loaded(Some(1000), Some(0));
-    let _b = ledger
-        .register_worker("g/a", item_cost(4), &second, None)
-        .unwrap();
+    let _b = register_item_worker(&ledger, "g/a", 4, &second).unwrap();
     assert_eq!(
         ledger.calibration_state("g/a", GPU).unwrap().samples.len(),
         1,
@@ -684,9 +728,7 @@ fn the_write_policy_fires_on_evidence_not_per_window() {
     let profiles = Arc::new(FakeProfiles::default());
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
 
     // Windows that measure nothing teach nothing, so they persist nothing.
@@ -759,6 +801,7 @@ fn a_fallback_matched_local_profile_confers_growth_but_not_confirmation() {
             knee_units: None,
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             local: true,
             fit_is_local: true,
             // The store fell back across torch builds to find this.
@@ -774,9 +817,7 @@ fn a_fallback_matched_local_profile_confers_growth_but_not_confirmation() {
     });
     let ledger = ledger_with(100_000, VramBudget::default(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 50_000, 0);
     ledger.ingest_all_for_test();
     let worker = &ledger.health()[0].workers[0];
@@ -827,9 +868,7 @@ fn a_reload_resumes_a_written_profile_without_duplicating_its_ring() {
         Some(Arc::clone(&store) as Arc<dyn CalibrationProfiles>),
     );
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     for units in [4, 8, 16] {
         measured_window(&handle, &admission, units);
@@ -846,9 +885,7 @@ fn a_reload_resumes_a_written_profile_without_duplicating_its_ring() {
     // TTL unload, then the same model loads again on the same GPU.
     drop(admission);
     let handle = loaded(Some(1000), Some(0));
-    let _admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let _admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     let after = ledger.calibration_state("g/a", GPU).expect("still there");
     assert_eq!(
         after.samples, before.samples,
@@ -858,6 +895,22 @@ fn a_reload_resumes_a_written_profile_without_duplicating_its_ring() {
         after.max_units_measured, 16,
         "and the anchor resumes rather than doubling back"
     );
+
+    // A new ledger must also keep the costly inputs after a cheap window.
+    let restarted =
+        VramLedger::for_test_with(&[(GPU, "TEST 9000", 100_000)], no_margin(), Some(store));
+    let fresh = loaded(Some(1000), Some(0));
+    let replica = register_item_worker(&restarted, "g/a", 4, &fresh).unwrap();
+    push_memory(&fresh, 90_000, 0);
+    let token = replica.request_grant(u64::MAX, None, 1, 0).unwrap();
+    fresh
+        .lock()
+        .unwrap()
+        .record_measurements([4, 8, 16].map(|n| measurement(n, 0, 5 * n + 50)).to_vec());
+    token.finish(WindowOutcome::Responded { oom: None });
+    let resumed = restarted.calibration_state("g/a", GPU).unwrap();
+    assert_eq!(resumed.samples, before.samples);
+    assert_eq!(resumed.fit.unwrap().slope_mb_per_unit, 10.0);
 }
 
 /// A seeded fit is never written back stamped with our generator: anchor,
@@ -874,6 +927,7 @@ fn a_seeded_fit_is_never_laundered_into_local_provenance() {
             knee_units: None,
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             // A shipped baseline: pricing, nothing else.
             local: false,
             fit_is_local: false,
@@ -886,9 +940,7 @@ fn a_seeded_fit_is_never_laundered_into_local_provenance() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
 
     // One local sample: the anchor advanced, so the entry is written —
@@ -954,9 +1006,7 @@ fn an_unkeyable_worker_is_never_persisted() {
         let mut telemetry = WorkerTelemetry::default();
         telemetry.load = Some(Timestamped::now(report));
         let handle: TelemetryHandle = Arc::new(StdMutex::new(telemetry));
-        let admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .unwrap();
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
         push_memory(&handle, 90_000, 0);
         measured_window(&handle, &admission, 4);
         assert!(
@@ -984,9 +1034,7 @@ fn an_unstated_dtype_still_keys_and_persists() {
         ..LoadReport::default()
     }));
     let handle: TelemetryHandle = Arc::new(StdMutex::new(telemetry));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     measured_window(&handle, &admission, 4);
 
@@ -1013,7 +1061,7 @@ fn an_unstated_dtype_still_keys_and_persists() {
 }
 
 /// A worker that cannot be keyed says why, once per model, GPU and reason,
-/// including a missing architecture on MPS and CPU.
+/// including a missing architecture on CPU or an unrecognized Mac.
 #[test]
 fn an_unpersistable_worker_says_why_once() {
     for (report, reason) in [
@@ -1069,15 +1117,13 @@ fn an_unpersistable_worker_says_why_once() {
         let profiles = Arc::new(FakeProfiles::default());
         let ledger = ledger_with(100_000, no_margin(), &profiles);
         if reason == "no_arch" {
-            // A host whose own probe cannot name one, as MPS and CPU are.
+            // A host whose own probe cannot name one, such as a CPU host.
             ledger.lock().gpus.get_mut(GPU).expect("the GPU").arch = None;
         }
         let mut telemetry = WorkerTelemetry::default();
         telemetry.load = Some(Timestamped::now(report));
         let handle: TelemetryHandle = Arc::new(StdMutex::new(telemetry));
-        let admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .unwrap();
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
         push_memory(&handle, 90_000, 0);
         // Several settles, because the write policy runs on every one.
         for _ in 0..5 {
@@ -1103,9 +1149,7 @@ fn an_unpersistable_worker_says_why_once() {
 fn calibration_state_exports_the_persistable_shape() {
     let ledger = ledger(100_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     assert!(
         ledger.calibration_state("g/a", GPU).is_none(),
@@ -1161,9 +1205,7 @@ fn a_local_profiles_ring_restores_the_fits_intercept() {
         });
         let ledger = ledger_with(100_000, no_margin(), &profiles);
         let handle = loaded(Some(1000), Some(0));
-        let admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .unwrap();
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
         push_memory(&handle, 90_000, 0);
         let fit = ledger.calibration_state("g/a", GPU).unwrap().fit.unwrap();
         assert_eq!(fit.intercept_mb, intercept_mb, "local: {local}");

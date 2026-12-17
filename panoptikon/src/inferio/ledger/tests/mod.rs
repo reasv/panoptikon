@@ -31,10 +31,21 @@ fn item_cost(seed: u32) -> CostDimension {
         aggregation: Some(CostAggregation::Count),
         epoch: 1,
         seed_units: Some(seed),
+        opening_units: None,
         degraded: false,
         canvas_pixels: None,
         max_tokens: None,
     }
+}
+
+/// Register an item-count worker without an expected GPU.
+fn register_item_worker(
+    ledger: &Arc<VramLedger>,
+    model: &str,
+    seed: u32,
+    handle: &TelemetryHandle,
+) -> Option<Admission> {
+    ledger.register_worker(model, item_cost(seed), handle, None)
 }
 
 /// The store query a replica registered with [`item_cost`] produces, as
@@ -237,6 +248,7 @@ fn seeded_anchor(anchor: u64, local: bool) -> ProfileSeed {
         knee_units: Some(anchor),
         knee_trials: Default::default(),
         knee_rates: Vec::new(),
+        ram: Default::default(),
         local,
         fit_is_local: local,
         exact_torch: true,
@@ -594,6 +606,7 @@ fn priced_ledger(total_mb: u64) -> Arc<VramLedger> {
             knee_units: None,
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             local: false,
             fit_is_local: false,
             exact_torch: true,
@@ -622,9 +635,7 @@ fn spilled_past_free(units: u64, units_per_sec: f64, free_mb: u64) -> BatchMeasu
 fn knee_capped(knee: u64) -> (Arc<VramLedger>, TelemetryHandle, Admission) {
     let ledger = ledger(200_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 190_000, 1000);
     // One measured window, so the anchor is 64 and the knee has something
     // to cap.
@@ -682,9 +693,8 @@ const MINILM_M3_MAX: [(u64, f64); 5] = [
 fn ramping_from_seed(seed: u32) -> (Arc<VramLedger>, TelemetryHandle, Admission) {
     let ledger = ledger(200_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(seed), &handle, None)
-        .expect("registers");
+    let admission = register_item_worker(&ledger, "g/a", seed, &handle).expect("registers");
+    admission.note_remaining_items(Some(u64::MAX));
     push_memory(&handle, 190_000, 1000);
     (ledger, handle, admission)
 }
@@ -703,6 +713,7 @@ fn window_at_the_rate(
     admission: &Admission,
     rate_at: impl Fn(u64) -> f64,
 ) -> u64 {
+    admission.note_remaining_items(Some(u64::MAX));
     queued_window_at_the_rate(handle, admission, u64::MAX, rate_at)
 }
 

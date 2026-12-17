@@ -331,7 +331,9 @@ limit) or `2g`; Caddy has no limit unless a `request_body { max_size … }`
 is set. A request can also wait minutes for its answer while the server is
 busy, and nginx's 60 s `proxy_read_timeout` then answers 504: set
 `proxy_read_timeout` and `proxy_send_timeout` to a large value such as
-`1h`.
+`1h`. If a prediction gets HTTP 504, Panoptikon stops retrying that item
+for this run. The server may still be working on it. Check **Failed Files →
+Job Errors** for the reason, then run the job again after adjusting the timeout.
 
 A server that stops answering (a frozen process) is noticed through the
 proxy too: once a request has waited 30 s, the gateway checks the server's
@@ -340,12 +342,14 @@ fails the waiting requests and the new ones until the server answers again.
 A running job then ends `partial`, or `failed` if no item had succeeded;
 either way its items are owed, and the next run retries them.
 
-The check goes through the proxy on a connection of its own, over HTTP/2 or
-HTTP/1.1 as the requests are. A proxy that caps its connections to the
-server (HAProxy `maxconn`, nginx `max_conns`) can queue the check behind
-predictions until it times out, and then a busy server is taken for frozen.
-Raise the cap well above the requests the gateway keeps in flight, or exempt
-`/api/inference/health`.
+The health check uses a separate connection through the proxy. At its
+connection limit the proxy may queue requests or reject them. If health
+checks cannot reach the server, the gateway can mistake a busy server for
+a frozen one. Reserve capacity for `/api/inference/health` and check that
+the proxy can also handle the prediction traffic. Exempting health checks
+alone still leaves predictions vulnerable to timeouts. Watch for 502 and
+504 responses during a busy job, especially if the proxy converts HTTP/2
+streams into separate HTTP/1.1 connections.
 
 See the configuration reference in
 [`panoptikon/README.md`](panoptikon/README.md) for every

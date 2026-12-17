@@ -77,6 +77,19 @@
             <div class="setting-row"><div class="setting-copy"><label for="search-cache-enabled">Enable result caching</label><small>Turn this off if you edit Panoptikon’s SQLite files by hand while the Server is running — the cache cannot detect external changes. If you only edit occasionally, a lighter alternative is to leave caching on and clear the cache after editing. Applies on Save and restart.</small></div><label class="switch icon-only"><input id="search-cache-enabled" type="checkbox" aria-label="Enable search result caching" /><span class="switch-control" aria-hidden="true"></span></label></div>
           </section>
           <div class="save-bar"><span id="server-configuration-status" class="success" aria-live="polite"></span><button id="save-server-configuration" class="primary">Save and restart Server</button></div>
+          <section id="accelerator" class="card" aria-labelledby="accelerator-title" hidden>
+            <div class="card-heading"><div><h3 id="accelerator-title">Accelerator setup</h3><p>Run separately after saving other changes. Setup restarts the local Server and can download several GB. Wait for running jobs to finish first.</p></div></div>
+            <div class="setting-row">
+              <div class="setting-copy"><label for="accelerator-choice">Python build</label><small>Auto checks this computer again. The selection applies to setup and may differ from the installed build.</small><small id="accelerator-source" class="source-label" hidden></small></div>
+              <select id="accelerator-choice" class="select-control"><option value="auto">Auto</option><option value="cpu">CPU</option><option value="cuda">NVIDIA CUDA</option><option value="rocm">AMD ROCm</option><option value="mps">Apple MPS</option></select>
+            </div>
+            <div class="setting-row" id="gfx-row" hidden>
+              <div class="setting-copy"><label for="gfx-override">ROCm GPU override (advanced)</label><small>HSA_OVERRIDE_GFX_VERSION makes ROCm treat your GPU as a different target. An incompatible target can crash workers or give incorrect results. Leave blank for normal detection. Clear the value and run setup to remove it.</small></div>
+              <input id="gfx-override" type="text" autocomplete="off" placeholder="N.N.N" maxlength="11" />
+            </div>
+            <button id="run-accelerator" class="primary">Save and run setup</button>
+            <p id="accelerator-status" class="command-status muted" role="status"></p>
+          </section>
         </div>
 
         <div id="panel-integration" class="tab-panel" role="tabpanel" aria-labelledby="tab-integration" data-panel="integration" hidden>

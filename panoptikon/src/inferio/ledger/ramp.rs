@@ -5,11 +5,11 @@
 use super::*;
 
 /// The most deflation levels worth holding: `ceil(log2(budget)) + 1`, where
-/// `budget` is the anchor, or the seed when the anchor is 0. Deeper levels
+/// `budget` is the larger of the anchor and opening size. Deeper levels
 /// change nothing but would still have to be repaid; the `+ 1` tells "fully
 /// deflated" apart from "one more negative just arrived".
-pub(super) fn deflation_cap(anchor: u64, seed_units: u64) -> u32 {
-    let budget = anchor.max(seed_units).max(1);
+pub(super) fn deflation_cap(anchor: u64, opening_units: u64) -> u32 {
+    let budget = anchor.max(opening_units).max(1);
     // `ceil(log2(budget))`.
     let levels = budget.ilog2() + u32::from(!budget.is_power_of_two());
     levels + 1
@@ -262,7 +262,7 @@ pub(super) fn placed(
 }
 
 impl VramLedger {
-    /// The batch size the gain rule asks for: the working size (the seed
+    /// The batch size the gain rule asks for: the working size (the opening
     /// until one is set), or the size a trial runs next. Twice the working
     /// size while memory has granted nothing above it
     /// ([`ModelCalibration::room_cut`]), once the working size has run in
@@ -273,7 +273,7 @@ impl VramLedger {
         entry: &WorkerEntry,
         pressure: mps::MemoryPressure,
     ) -> u64 {
-        let working = Self::knee_locked(state, entry).unwrap_or(entry.seed_units.max(1));
+        let working = Self::knee_locked(state, entry).unwrap_or(entry.opening_units);
         let Some(cal) = cal_locked(state, entry) else {
             return working;
         };
@@ -307,10 +307,21 @@ impl VramLedger {
         entry: &WorkerEntry,
         pressure: mps::MemoryPressure,
     ) -> u64 {
+        let anchor = Self::anchor_locked(state, entry);
+        let mut size = Self::size_locked(state, entry, pressure);
+        // Even without RSS telemetry, take the first unpriced measurement
+        // at most at the seed. The ratchet then bounds growth to the target.
+        if size > entry.seed_units
+            && anchor == 0
+            && Self::knee_locked(state, entry).is_none()
+            && Self::pricing_fit_locked(state, entry).is_none()
+        {
+            size = entry.seed_units;
+        }
         let admitted = admitted_units(
             entry,
-            Self::size_locked(state, entry, pressure),
-            Self::anchor_locked(state, entry),
+            size,
+            anchor,
             Self::batch_ceiling_locked(state, entry),
         );
         let cap = cal_locked(state, entry).and_then(|cal| cal.pressure_cap);
@@ -329,13 +340,12 @@ impl VramLedger {
     /// windows' grants asked. A window whose batch began the paging lowers
     /// the bound to at most half its unit budget (at least 1); after that
     /// only such a window moves it. A batch began the paging when its window
-    /// was granted before it, ran a batch at its budget (`ran_full`), and
-    /// grew our pool past the largest pool a paging window of the episode
-    /// left; on the CPU device, or without pool figures, when instead its
-    /// unit budget was at least the smaller of the bound and the size asked,
-    /// and it was granted after the last such window. So paging another
-    /// program began while our batches ran inside the pool they held, or
-    /// refilled it, leaves the bound.
+    /// was granted before it, ran a batch at its budget (`ran_full`), had a
+    /// unit budget of at least the smaller of the bound and the size asked,
+    /// and, given pool figures, grew our pool; on the CPU device, or without
+    /// pool figures, when instead it was granted after the last such window.
+    /// So paging another program began while our batches ran inside the pool
+    /// they held, or below the bound, leaves the bound.
     ///
     /// Otherwise a clean window that ran full doubles the cap: above normal up
     /// to that bound, at normal until it reaches the batch size admitted,
@@ -376,14 +386,10 @@ impl VramLedger {
                 Some(cap) if halved_at.is_some() => cap.regrow_to,
                 Some(cap) => cap.regrow_to.max(asked),
             };
-            let pool_mb = cap.and_then(|cap| cap.pool_mb);
+            let at_bound = charge.unit_budget >= bound.min(asked);
             let ours = match grew_pool {
-                // Past the episode's largest pool: `None` is below any pool.
-                Some(grew) => grew && ingested.pool_mb > pool_mb,
-                None => {
-                    charge.unit_budget >= bound.min(asked)
-                        && halved_at.is_none_or(|at| charge.granted_at >= at)
-                }
+                Some(grew) => grew && at_bound,
+                None => at_bound && halved_at.is_none_or(|at| charge.granted_at >= at),
             };
             let halves = ran_full && !paged_at_grant && ours;
             let regrow_to = if halves {
@@ -398,7 +404,6 @@ impl VramLedger {
                 units: units.min(regrow_to),
                 regrow_to,
                 halved_at: halves.then(Instant::now).or(halved_at),
-                pool_mb: pool_mb.max(ingested.pool_mb),
             })
         } else if let Some(cap) = cap {
             let grown = if ran_full && !negative {
@@ -445,16 +450,44 @@ impl VramLedger {
         let (Some(entry), Some(charge)) = (state.workers.get(&worker), charge) else {
             return;
         };
+        let pays = entry.can_repay_trial(charge.requests);
         let band = self.budgets.for_gpu(&entry.gpu).knee_dispersion_in_force();
         let deflated = entry.deflation > 0;
-        // With a host-RAM side a cold replica works up to the size asked
-        // under the item cap and the ratchet.
-        let working_up = entry.has_ram_side()
+        // Neither the cold item cap nor a step toward a larger opening
+        // target establishes a working size.
+        let working_up = (entry.has_ram_side() || entry.opening_units > entry.seed_units)
             && (charge.item_cap.is_some() || charge.unit_budget < charge.size_asked);
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         let Some(cal) = state.calibration.get_mut(&key) else {
             return;
         };
+        // A stored working size can be far above the batch that died.
+        // Reopen only one doubling, and prove that size twice before
+        // removing the ceiling. A new kill has already reset the wait.
+        if failed && cal.death_confirmations > 0 {
+            cal.death_cap_units = cal.death_cap_units.map(|units| units / 2);
+            cal.death_confirmations = 0;
+            cal.death_retest_after = RETEST_WINDOWS << cal.death_retests;
+        } else if !failed
+            && at_budget
+            && !charge.squeezed
+            && !charge.ram_bound
+            && charge.pressure == mps::MemoryPressure::Normal
+            && cal.death_cap_units == Some(charge.unit_budget)
+        {
+            if cal.death_confirmations > 0 {
+                cal.death_confirmations -= 1;
+                if cal.death_confirmations == 0 {
+                    cal.death_cap_units = None;
+                }
+            } else {
+                cal.death_retest_after = cal.death_retest_after.saturating_sub(1);
+                if cal.death_retest_after == 0 {
+                    cal.death_cap_units = Some(charge.unit_budget.saturating_mul(2));
+                    cal.death_confirmations = 2;
+                }
+            }
+        }
         let Some(working) = cal.knee_units.filter(|units| *units > 0) else {
             // The size this replica opens at: not one memory cut, nor one
             // on the way up from a cold start.
@@ -472,12 +505,13 @@ impl VramLedger {
             }
             let over = if failed { Over::Failed } else { Over::PutOff };
             if Self::end_trial(cal, &key, over) {
-                Self::flag_trial_trim_locked(state, worker);
+                Self::flag_trial_trims_locked(state, &key);
             }
             return;
         }
-        // A window the queue sized measures no batch size.
-        if !at_budget {
+        // A short job can inherit a pending trial. Keep its progress
+        // until there is enough work to resume the probe.
+        if !at_budget || (cal.trial.is_some() && !pays) {
             return;
         }
         let mut samples = comparable(&cal.throughput);
@@ -490,6 +524,7 @@ impl VramLedger {
             None if deflated => return,
             // Memory had granted nothing above the working size, and now has.
             None if cal.room_cut
+                && pays
                 && charge.unit_budget as f64 * SAME_SIZE_RATIO > working as f64 =>
             {
                 cal.room_cut = false;
@@ -503,7 +538,7 @@ impl VramLedger {
                     return;
                 }
                 cal.retest_after = cal.retest_after.saturating_sub(1);
-                if cal.retest_after > 0 {
+                if cal.retest_after > 0 || !pays {
                     return;
                 }
                 Trial::start(working, !cal.knee_is_local)
@@ -536,7 +571,7 @@ impl VramLedger {
             }
             Step::Over => {
                 if Self::end_trial(cal, &key, Over::Judged) {
-                    Self::flag_trial_trim_locked(state, worker);
+                    Self::flag_trial_trims_locked(state, &key);
                 }
             }
         }
@@ -548,17 +583,19 @@ impl VramLedger {
     /// and the pool it grew is released, [`TRIM_DEBOUNCE`] apart at most.
     /// Returns whether a trial is on.
     pub(super) fn note_queue_dry_locked(state: &mut LedgerState, worker: WorkerId) -> bool {
-        let Some(entry) = state.workers.get(&worker) else {
+        let Some(entry) = state.workers.get_mut(&worker) else {
             return false;
         };
+        entry.requests_since_dry = 0;
         let debounced = entry
             .last_trim_at
             .is_none_or(|at| at.elapsed() >= TRIM_DEBOUNCE);
         let key = (entry.inference_id.clone(), entry.gpu.clone());
-        let Some(cal) = state.calibration.get_mut(&key) else {
-            return false;
-        };
-        let Some(trial) = cal.trial else {
+        let Some((cal, trial)) = state
+            .calibration
+            .get_mut(&key)
+            .and_then(|cal| cal.trial.map(|trial| (cal, trial)))
+        else {
             return false;
         };
         let samples = comparable(&cal.throughput);

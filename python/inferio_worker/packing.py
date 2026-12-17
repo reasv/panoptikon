@@ -24,7 +24,14 @@ logger = logging.getLogger("inferio_worker.packing")
 # Prefix on a whole-batch OOM the impl's own halving loop did not absorb.
 OOM_WINDOW_PREFIX = "INFERENCE_OOM_WINDOW:"
 
-# The substring both of our own out-of-memory markers contain (case-sensitive).
+# Prefix on an OOM of host RAM, from a whole batch or from
+# `inferio.impl.utils` at one item.
+OOM_HOST_RAM_PREFIX = "INFERENCE_OOM_HOST_RAM:"
+
+# Device-OOM prefixes (outermost prefix decides a message's tier).
+OOM_DEVICE_PREFIXES = ("INFERENCE_OOM_BATCH_SIZE_1:", OOM_WINDOW_PREFIX)
+
+# The substring all of our own out-of-memory markers contain (case-sensitive).
 OOM_MARKER = "INFERENCE_OOM"
 
 # `oom_class.exception` for an OOM the impl's halving loop absorbed.
@@ -41,7 +48,6 @@ OOM_SOURCE_PATTERN = "message_pattern"
 # Lower-cased allocation-failure messages that do not say "out of memory".
 OOM_MESSAGE_PATTERNS = (
     "mps backend out of memory",
-    "enforce fail at alloc_cpu.cpp",
     "cublas_status_alloc_failed",
     "cudnn_status_alloc_failed",
     "cusolver_status_alloc_failed",
@@ -52,8 +58,10 @@ OOM_MESSAGE_PATTERNS = (
     "hiperrormemoryallocation",
 )
 
-# Two-part patterns: both fragments must appear in one message.
-OOM_MESSAGE_PAIRS = (("defaultcpuallocator", "allocate memory"),)
+# The CPU allocator's failures, which are host RAM's (two-part patterns: both
+# fragments must appear in one message).
+HOST_RAM_MESSAGE_PATTERNS = ("enforce fail at alloc_cpu.cpp",)
+HOST_RAM_MESSAGE_PAIRS = (("defaultcpuallocator", "allocate memory"),)
 
 # "out of memory" counts only beside a device-API token as a whole word; a
 # host allocator's bare "out of memory" is not a device OOM.
@@ -133,9 +141,10 @@ _non_comparable_streak = 0
 SHRINK_RATIO = 0.8
 SHRINK_WINDOWS = 2
 
-# Releasable slack a memory-blind window (`mb == 0`) needs before it counts as
-# a squeeze. Mirrors the host's `TRIM_SLACK_MB`.
-SHRINK_BLIND_SLACK_MB = 256
+# Minimum useful pool release. Less slack cannot trigger a memory-blind
+# squeeze, and a smaller release keeps the next batch's rate comparable.
+# Mirrors the host's `TRIM_SLACK_MB`.
+MIN_RELEASE_MB = 256
 
 # Set once a spill outlived its release, or had no release: later spills
 # release nothing (the next batch would only regrow the pool) and are logged
@@ -151,10 +160,10 @@ _blind_released = False
 SHRINK_RESIDUAL_HOLD_S = 30.0
 
 # `(slack_mb, monotonic time)` a shrink release left in the pool, when it left
-# at least `SHRINK_BLIND_SLACK_MB` or more than it returned (the pool is
+# at least `MIN_RELEASE_MB` or more than it returned (the pool is
 # fragmented where no counter says so, as on MPS). For
 # `SHRINK_RESIDUAL_HOLD_S` no shrink release runs unless the slack grows
-# `SHRINK_BLIND_SLACK_MB` past it.
+# `MIN_RELEASE_MB` past it.
 _unreleased_slack: tuple[int, float] | None = None
 
 
@@ -192,10 +201,10 @@ def reset_shrink_state() -> None:
 def note_trimmed() -> None:
     """Reset everything a completed `empty_cache()` invalidates; the throughput
     comparator is kept when the release returned less than
-    `SHRINK_BLIND_SLACK_MB`, too little to make the next batch's rate
+    `MIN_RELEASE_MB`, too little to make the next batch's rate
     incomparable."""
     released = memory.last_release()[0]
-    if released is None or released >= SHRINK_BLIND_SLACK_MB:
+    if released is None or released >= MIN_RELEASE_MB:
         reset_comparator()
     reset_shrink_state()
 
@@ -224,7 +233,7 @@ def maybe_shrink(grant_mb: int | None) -> bool:
 
     A memory-blind window (`mb == 0`) counts as a squeeze, so a pool that
     itself filled the device is released. It counts only above
-    `SHRINK_BLIND_SLACK_MB`, and only until the first release it causes, so a
+    `MIN_RELEASE_MB`, and only until the first release it causes, so a
     busy shared device does not release on every other window. After a release
     that left at least 256 MiB of its slack in the pool, or more than it
     returned, neither rule counts for 30 s unless the slack grows 256 MiB past
@@ -244,14 +253,14 @@ def maybe_shrink(grant_mb: int | None) -> bool:
     slack_mb = max(0, reserved_mb - allocated_mb - split_mb)
     if slack_mb <= 0 or (
         _unreleased_slack is not None
-        and slack_mb < _unreleased_slack[0] + SHRINK_BLIND_SLACK_MB
+        and slack_mb < _unreleased_slack[0] + MIN_RELEASE_MB
         and time.monotonic() - _unreleased_slack[1] < SHRINK_RESIDUAL_HOLD_S
     ):
         _under_grant_windows = 0
         return False
     _unreleased_slack = None
     if grant_mb == 0:
-        if _blind_released or slack_mb < SHRINK_BLIND_SLACK_MB:
+        if _blind_released or slack_mb < MIN_RELEASE_MB:
             _under_grant_windows = 0
             return False
     elif grant_mb >= SHRINK_RATIO * slack_mb:
@@ -280,9 +289,9 @@ def maybe_shrink(grant_mb: int | None) -> bool:
     _blind_released = grant_mb == 0
     if released is not None:
         left = slack_mb - released
-        if left >= SHRINK_BLIND_SLACK_MB or released < left:
+        if left >= MIN_RELEASE_MB or released < left:
             _unreleased_slack = (left, time.monotonic())
-    if released is not None and released < SHRINK_BLIND_SLACK_MB:
+    if released is not None and released < MIN_RELEASE_MB:
         logger.debug(
             "released the %d MiB allocator pool against %d MiB of releasable "
             "slack; it returned %d MiB, under 256 MiB, so the next batch's "
@@ -747,6 +756,28 @@ def executed_clamp(
     return clamped
 
 
+def _metal_token_units(
+    instance: Any, inputs: Sequence[Any], units: list[int]
+) -> list[int]:
+    """Raise byte estimates to the processed length for dense text. Use
+    the same price for packing and learning. Measuring a 3,600-token peak
+    as 900 tokens can make a repeat of that very input look too large."""
+    counter = getattr(instance, "processed_tokens", None)
+    if not callable(counter):
+        return units
+    try:
+        counts = list(counter(inputs))
+    except Exception as exc:
+        logger.debug("processed token count failed: %s", exc)
+        return units
+    if len(counts) != len(units):
+        return units
+    return [
+        max(price, _positive_int(count) or 0)
+        for price, count in zip(units, counts)
+    ]
+
+
 def _raw_token_units(inputs: Sequence[Any]) -> list[int]:
     """Every input's uncapped bytes-per-token price. Never zero."""
     return [
@@ -874,10 +905,11 @@ HOST_RAM_REASON = "host_ram"
 
 
 def _scaled(
-    unit_budget: int, spendable_mb: int, grant_mb: int, fixed_mb: int = 0
+    unit_budget: int, spendable_mb: int, grant_mb: int, fixed_mb: int = 0,
+    *, round_down: bool = False,
 ) -> int:
     """`unit_budget` scaled by `spendable / grant`, both taken above the
-    `fixed_mb` a batch of any size costs: rounded half up, at least one, never
+    `fixed_mb` a batch of any size costs: rounded half up (down for host bookings), at least one, never
     more than `unit_budget`."""
     if spendable_mb >= grant_mb:
         return unit_budget
@@ -885,6 +917,8 @@ def _scaled(
     if per_units_mb <= 0:
         return 1
     left_mb = max(spendable_mb - fixed_mb, 0)
+    if round_down:
+        return max(1, unit_budget * left_mb // per_units_mb)
     return min(unit_budget, max(1, int(unit_budget * left_mb / per_units_mb + 0.5)))
 
 
@@ -895,6 +929,8 @@ def clamp_to_live_memory(
     ram_grant_mb: int = 0,
     fixed_mb: int = 0,
     keep_pool: bool = False,
+    ram_held_mb: int = 0,
+    ram_fixed_mb: int = 0,
 ) -> LiveBudget:
     """Shrink the budget if the memory this batch can spend has fallen below
     what the grant assumed.
@@ -913,7 +949,10 @@ def clamp_to_live_memory(
     the grant says to keep the pool, as at macOS warning), in an
     APU's RAM term (its free VRAM and GTT do not shrink by it), and for a GPU
     worker whose grant books `ram_grant_mb` of host RAM, which is scaled the
-    same way against free RAM and runs at the smaller of the two budgets.
+    same way above its own fixed cost, rounding down to keep the reserve.
+    Run at the smaller of the two budgets.
+    While above the reserve, count the part of this booking the worker
+    already holds from earlier batches of this window.
     """
     reading = memory.free_total_reading()
     free_mb, free_source = reading.free_mb, reading.source
@@ -983,14 +1022,19 @@ def clamp_to_live_memory(
         host_free_mb, _ = memory.ram_free_total_mb()
         if host_free_mb is not None:
             spendable_mb = max(host_free_mb - ram_reserve_mb, 0)
-            host = _scaled(unit_budget, spendable_mb, ram_grant_mb)
+            credit_mb = min(ram_held_mb, ram_grant_mb) if spendable_mb else 0
+            host = _scaled(
+                unit_budget, spendable_mb + credit_mb, ram_grant_mb, ram_fixed_mb,
+                round_down=True,
+            )
             if host < shrunk:
                 logger.info(
                     "free host RAM fell to %d MiB above its %d MiB reserve "
-                    "against %d MiB booked; shrinking this batch's budget from "
-                    "%d to %d units",
+                    "with %d MiB held against %d MiB booked; shrinking this "
+                    "batch's budget from %d to %d units",
                     spendable_mb,
                     ram_reserve_mb,
+                    credit_mb,
                     ram_grant_mb,
                     unit_budget,
                     host,
@@ -1086,33 +1130,60 @@ def _typed_oom(error: BaseException) -> str | None:
     return None
 
 
-def _marker_oom(error: BaseException) -> str | None:
-    """The exception's name when it carries one of our own OOM markers (by type
-    name or text)."""
-    if type(error).__name__ == "InferenceOOMError":
-        return _qualified_name(type(error))
-    if OOM_MARKER in str(error):
-        return _qualified_name(type(error))
-    return None
-
-
-def _pattern_oom(error: BaseException) -> str | None:
-    """The exception's name when its text matches a device allocation failure.
-    A bare `out of memory` is not a match.
+def _host_ram_prefix(text: str) -> bool | None:
+    """True when `OOM_HOST_RAM_PREFIX` is the outermost OOM prefix in `text`,
+    False when a device OOM prefix is, None when none of those prefixes appear.
     """
-    lowered = str(error).lower()
-    for pattern in OOM_MESSAGE_PATTERNS:
-        if pattern in lowered:
-            return _qualified_name(type(error))
-    for first, second in OOM_MESSAGE_PAIRS:
-        if first in lowered and second in lowered:
-            return _qualified_name(type(error))
-    if OOM_DEVICE_PHRASE in lowered and OOM_DEVICE_TOKENS.search(lowered):
-        return _qualified_name(type(error))
+    host = text.find(OOM_HOST_RAM_PREFIX)
+    device = min(
+        (pos for prefix in OOM_DEVICE_PREFIXES if (pos := text.find(prefix)) != -1),
+        default=-1,
+    )
+    if host != -1 and (device == -1 or host < device):
+        return True
+    if device != -1:
+        return False
     return None
 
 
-def _chain(exc: BaseException | None) -> tuple[BaseException, ...]:
+class OomEvidence(NamedTuple):
+    source: str
+    exception: str
+    host_ram: bool
+
+
+def _oom_link(error: BaseException) -> OomEvidence | None:
+    """Classify a single exception. Only text on the same line can pair."""
+    if name := _typed_oom(error):
+        return OomEvidence(OOM_SOURCE_TYPED, name, isinstance(error, MemoryError))
+    text = str(error)
+    name = _qualified_name(type(error))
+    if type(error).__name__ == "InferenceOOMError" or OOM_MARKER in text:
+        return OomEvidence(OOM_SOURCE_MARKER, name, _host_ram_prefix(text) is True)
+    host = False
+    for line in text.lower().splitlines():
+        if any(pattern in line for pattern in OOM_MESSAGE_PATTERNS) or (
+            OOM_DEVICE_PHRASE in line and OOM_DEVICE_TOKENS.search(line)
+        ):
+            return OomEvidence(OOM_SOURCE_PATTERN, name, False)
+        host |= any(pattern in line for pattern in HOST_RAM_MESSAGE_PATTERNS) or any(
+            first in line and second in line for first, second in HOST_RAM_MESSAGE_PAIRS
+        )
+    return OomEvidence(OOM_SOURCE_PATTERN, name, True) if host else None
+
+
+def oom_evidence(chain: Sequence[BaseException]) -> OomEvidence | None:
+    """Shared by the retry helper and packer. Any device failure rules out
+    a host-only diagnosis. Retain the strongest source in the chain."""
+    tiers = (OOM_SOURCE_TYPED, OOM_SOURCE_MARKER, OOM_SOURCE_PATTERN)
+    evidence = [match for error in chain if (match := _oom_link(error))]
+    if not evidence:
+        return None
+    strongest = min(evidence, key=lambda match: tiers.index(match.source))
+    return strongest._replace(host_ram=all(match.host_ram for match in evidence))
+
+
+def exception_chain(exc: BaseException | None) -> tuple[BaseException, ...]:
     """The exception and its `__cause__`/`__context__` chain, nearest first,
     bounded and loop-safe. Libraries wrap the driver's exception several links
     down."""
@@ -1131,40 +1202,29 @@ def _chain(exc: BaseException | None) -> tuple[BaseException, ...]:
 
 
 def classify_oom(
-    exc: BaseException | None, absorbed: int = 0
+    exc: BaseException | None, absorbed: int = 0, absorbed_host_ram: int = 0
 ) -> dict[str, Any] | None:
     """`oom_class` for a batch, or `None` when nothing says out of memory.
 
     Each tier (typed, marker, pattern) is tried over the whole chain before the
     next. `absorbed` classifies a batch whose OOMs the impl's halving loop
-    absorbed. Never raises. See docs/inferio-worker-protocol.md "Memory
-    sensing".
+    absorbed. `host_ram` says the allocation that failed was exclusively host
+    RAM's, and every absorbed one too: a device OOM outranks host RAM. Never
+    raises. See docs/inferio-worker-protocol.md "Memory sensing".
     """
     try:
-        chain = _chain(exc)
-        found: tuple[str, str] | None = None
-        for source, probe in (
-            (OOM_SOURCE_TYPED, _typed_oom),
-            (OOM_SOURCE_MARKER, _marker_oom),
-            (OOM_SOURCE_PATTERN, _pattern_oom),
-        ):
-            for error in chain:
-                name = probe(error)
-                if name is not None:
-                    found = (source, name)
-                    break
-            if found is not None:
-                break
-        if found is None and absorbed > 0:
-            found = (OOM_SOURCE_MARKER, OOM_HALVING_WITNESS)
+        found = oom_evidence(exception_chain(exc))
         if found is None:
-            return None
+            if not absorbed:
+                return None
+            found = OomEvidence(OOM_SOURCE_MARKER, OOM_HALVING_WITNESS, True)
         free_mb = memory.free_at_failure_mb()
         return {
-            "source": found[0],
-            "exception": found[1],
+            "source": found.source,
+            "exception": found.exception,
             "free_mb_at_failure": free_mb,
             "device": memory.device_label(),
+            "host_ram": found.host_ram and absorbed_host_ram == absorbed,
         }
     except Exception as exc_inner:  # pragma: no cover - defensive
         logger.debug("out-of-memory classification failed: %s", exc_inner)
@@ -1404,6 +1464,8 @@ def run_window(
     ram_reserve_mb = int(ram_reserve_mb) if isinstance(ram_reserve_mb, int) else 0
     ram_grant_mb = grant.get("ram_mb")
     ram_grant_mb = int(ram_grant_mb) if isinstance(ram_grant_mb, int) else 0
+    ram_fixed_mb = grant.get("ram_fixed_mb")
+    ram_fixed_mb = max(0, int(ram_fixed_mb)) if isinstance(ram_fixed_mb, int) else 0
     fixed_mb = grant.get("fixed_mb")
     fixed_mb = max(0, int(fixed_mb)) if isinstance(fixed_mb, int) else 0
     keep_pool = grant.get("keep_pool") is True
@@ -1424,7 +1486,27 @@ def run_window(
 
     outputs: list[Any] = [None] * len(inputs)
     measurements: list[dict[str, Any]] = []
-    pending = list(range(len(inputs)))
+    # One input can legally exceed the packing target. A fitted Metal
+    # limit instead describes what would fit if that input ran alone.
+    # Preserve slot order and never train the ledger on work we skipped.
+    limit = grant.get("max_input_units")
+    if unit == "token" and (limit is not None or memory.device_kind() == "mps"):
+        units = _metal_token_units(instance, inputs, units)
+    pending = []
+    for index, price in enumerate(units):
+        if limit is not None and price > limit:
+            outputs[index] = {
+                "__error__": {
+                    "class": "transient",
+                    "message": (
+                        "This input is too large for the available memory on this Mac. "
+                        f"Estimated size in {unit}s is {price:,}, with room for {limit:,}. "
+                        "Close other applications or check the GPU-MPS limit and retry."
+                    ),
+                }
+            }
+        else:
+            pending.append(index)
     # The smallest priced units of a batch that failed on a shape ceiling.
     split_from: int | None = None
     # The priced units of every batch in this window that ran whole.
@@ -1433,6 +1515,9 @@ def run_window(
     # largest batch in this window that ran whole below the smallest batch that
     # failed; `from_units` is that smallest failed batch.
     split_clamp: dict[str, Any] | None = None
+    # A terminal index error invalidates all shape ceilings. Keep each
+    # affected measurement's original live limit, including host RAM.
+    shape_overrides: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
 
     def bound_split(clamp: dict[str, Any]) -> None:
         clamp["from_units"] = split_from
@@ -1441,25 +1526,40 @@ def run_window(
             (whole for whole in ran_whole if whole < split_from), default=0
         )
 
-    def record(measurement: dict[str, Any]) -> dict[str, Any]:
+    def record(measurement: dict[str, Any]) -> None:
         """Append a measurement; the first is stamped `trimmed` if the pool was
         released before it."""
         if trimmed and not measurements:
             measurement["trimmed"] = True
+        if measurement.get("clamped", {}).get("reason") == INDEX_LIMIT_REASON:
+            shape_overrides.append((measurement, live.clamped))
         measurements.append(measurement)
-        return measurement
 
+    # The grant already nets out earlier windows' resident growth. Like
+    # the ledger, estimate reuse from RSS (which can include live outputs).
+    # Count only growth left by a successful batch and still resident now.
+    rss_start = memory.ram_pool_mb()[1] if ram_grant_mb > 0 else None
+    rss_after = None
     while pending:
         # Re-plan per batch: the clamp can shrink the budget mid-window.
+        ram_held_mb = 0
+        if rss_start is not None and rss_after is not None:
+            _, rss_now = memory.ram_pool_mb()
+            if rss_now is not None:
+                ram_held_mb = max(0, min(rss_after, rss_now) - rss_start)
+        rss_after = None
         live = clamp_to_live_memory(
-            budget, grant_mb, ram_reserve_mb, ram_grant_mb, fixed_mb, keep_pool
+            budget, grant_mb, ram_reserve_mb, ram_grant_mb, fixed_mb, keep_pool,
+            ram_held_mb=ram_held_mb, ram_fixed_mb=ram_fixed_mb,
         )
+        # A dense sequence can fit on its own and still overrun the grant
+        # when every neighbour is padded to the same length.
         remaining_units = [units[index] for index in pending]
         remaining_raw = [raw_units[index] for index in pending]
         plan = plan_batches(
             remaining_units,
             aggregation,
-            live.units,
+            min(live.units, limit) if limit is not None else live.units,
             cap_items,
             tiebreak=remaining_raw,
         )
@@ -1504,6 +1604,7 @@ def run_window(
         try:
             retry_before = _oom_retry_record()
             halvings_before = _utils_total("total_oom_halvings")
+            host_ram_before = _utils_total("total_host_ram_halvings")
             index_limits_before = _utils_total("total_index_limit_events")
             started = time.perf_counter()
             try:
@@ -1513,7 +1614,14 @@ def run_window(
                 executed, absorbed = _batch_shape(
                     retry_before, len(batch), halvings_before
                 )
-                oom_class = classify_oom(exc, absorbed)
+                oom_class = classify_oom(
+                    exc,
+                    absorbed,
+                    max(
+                        _utils_total("total_host_ram_halvings") - host_ram_before,
+                        0,
+                    ),
+                )
                 oom = oom_class is not None
                 impl_cut = (
                     _utils_total("total_index_limit_events")
@@ -1569,16 +1677,38 @@ def run_window(
                 message = str(exc)
                 if oom and len(batch) > 1 and OOM_WINDOW_PREFIX not in message:
                     # The whole-window OOM signal; batch-1 has its own prefix.
+                    prefix, what = (
+                        (OOM_HOST_RAM_PREFIX, "host RAM")
+                        if oom_class["host_ram"]
+                        else (OOM_WINDOW_PREFIX, "GPU memory")
+                    )
                     message = (
-                        f"{OOM_WINDOW_PREFIX} out of GPU memory on a packed batch "
-                        f"of {len(batch)} inputs ({priced} {unit} units): {exc}"
+                        f"{prefix} out of {what} on a packed batch of "
+                        f"{len(batch)} inputs ({priced} {unit} units): {exc}"
+                    )
+                elif oom and oom_class["host_ram"] and OOM_MARKER not in message:
+                    # An impl that raised `MemoryError` itself at one item.
+                    message = (
+                        f"{OOM_HOST_RAM_PREFIX} out of host RAM on a single "
+                        f"input: {exc}"
+                    )
+                elif (
+                    oom
+                    and not oom_class["host_ram"]
+                    and _host_ram_prefix(message) is True
+                ):
+                    # A device OOM earlier in the batch outranks the host RAM
+                    # prefix carried by the final single-item error.
+                    message = (
+                        f"INFERENCE_OOM_BATCH_SIZE_1: out of GPU memory on a "
+                        f"single input: {exc}"
                     )
                 if _index_limit(exc):
-                    # Only a window that completes shows a batch-size ceiling.
-                    for done in measurements:
-                        reason = done.get("clamped", {}).get("reason")
-                        if reason == INDEX_LIMIT_REASON:
+                    for done, original in shape_overrides:
+                        if original is None:
                             del done["clamped"]
+                        else:
+                            done["clamped"] = original
                 raise WindowFailure(message, measurements, exc) from exc
             elapsed = time.perf_counter() - started
             if len(produced) != len(batch):
@@ -1612,10 +1742,12 @@ def run_window(
             ran = priceable and not absorbed_ooms
             if ran:
                 ran_whole.append(priced)
+            # A smaller live budget is reported on every batch. Only a
+            # batch below that limit ran independently of the clamp.
             split_ran = (
                 split_from is not None
                 and ran
-                and clamped is None
+                and (clamped is None or priced < clamped["to_units"])
                 and priced < split_from
             )
             impl_cut = (
@@ -1639,7 +1771,16 @@ def run_window(
                 items=len(batch),
                 units=priced if priceable else None,
                 oom=absorbed_ooms > 0,
-                oom_class=classify_oom(None, absorbed_ooms) if absorbed_ooms else None,
+                oom_class=classify_oom(
+                    None,
+                    absorbed_ooms,
+                    max(
+                        _utils_total("total_host_ram_halvings") - host_ram_before,
+                        0,
+                    ),
+                )
+                if absorbed_ooms
+                else None,
                 free_mb=live.free_mb,
                 free_source=live.free_source,
                 ram_mb=live.ram_mb,
@@ -1660,6 +1801,8 @@ def run_window(
             if _spilled(off_device_mb):
                 # A negative for this size; its outputs stand.
                 measurement["spilled"] = True
+            elif ran:
+                rss_after = measurement.get("rss_after_mb")
             if next_over_budget:
                 measurement["next_over_budget"] = True
             _note_throughput(measurement, priced if priceable else None, elapsed, len(batch), unit)

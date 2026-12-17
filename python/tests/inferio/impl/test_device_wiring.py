@@ -107,7 +107,11 @@ class TestEasyOcrDevice:
         assert self._load([torch.device(kind)])["gpu"] is False
 
     def test_a_cuda_device_turns_it_on(self):
-        assert self._load([torch.device("cuda")])["gpu"] is True
+        device = [torch.device("cuda")]
+        with mock.patch.object(torch.version, "hip", None):
+            assert self._load(device)["gpu"] is True
+        with mock.patch.object(torch.version, "hip", "7.2"):
+            assert self._load(device)["gpu"] == "cuda:0"
 
     def test_the_configured_gpu_false_still_wins(self):
         assert self._load([torch.device("cuda")], gpu=False)["gpu"] is False

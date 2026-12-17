@@ -227,9 +227,11 @@ frame). The harness:
   Python terminate-then-kill ladder.
 - Startup handshake deadline; a worker that dies or hangs during `load`
   surfaces the traceback in the load/predict HTTP error, like today.
-- Unexpected worker exit → model marked unloaded, all queued requests for it
-  fail with a clear error, LRU entries dropped. (Python's behavior on a dead
-  process is murkier; we make it explicit.)
+- A fatal worker exit retires the replica set. The failing request receives
+  the error. Other replicas may finish within `unload_grace`, except that a
+  possible OS memory kill calls for immediate teardown. After teardown the
+  manager reloads for queued requests whose callers still want the result.
+  Explicit unload or shutdown fails pending requests without a reload.
 
 ---
 

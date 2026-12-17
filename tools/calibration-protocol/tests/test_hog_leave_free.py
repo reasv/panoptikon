@@ -19,26 +19,15 @@ Run with the managed interpreter:
 from __future__ import annotations
 
 import argparse
-import importlib.util
-import sys
 import threading
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from calibration_test_support import load_script
+
 HOG = Path(__file__).resolve().parents[1] / "hog.py"
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("_calib_hog_leave_free", HOG)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-hog = _load()
+hog = load_script("_calib_hog_leave_free", HOG)
 
 # Captured on the M3 Max (128 GB, macOS 26.6.1) 55.2 s into a leg with a
 # `--target ram` hog holding a flat 24 576 MiB. Page counts as

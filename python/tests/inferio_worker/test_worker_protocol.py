@@ -879,10 +879,9 @@ def test_the_worker_holds_no_request_input_while_it_waits() -> None:
 
 
 def test_every_load_runs_the_attention_check_after_it_is_priced() -> None:
-    """The GQA check runs once per load, after `finish_load` and before the
-    reply: it looks at where the load put memory, its own allocation is no
-    part of the load's footprint, and a dtype it left undecided is tested
-    again at the next load."""
+    """Every load calls the GQA hook after pricing and before the reply.
+    The hook can then find the model's device without charging its probe
+    allocations to the model. It reuses cached decisions on repeat loads."""
     from unittest import mock
 
     from inferio_worker import __main__ as harness

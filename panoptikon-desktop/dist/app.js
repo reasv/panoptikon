@@ -315,6 +315,12 @@ function readGpuMargin() {
   return Number((percent / 100).toFixed(6));
 }
 function showSetting(id) {
+  if (id === 'accelerator') {
+    selectTab('server');
+    byId('accelerator').scrollIntoView({ block: 'center' });
+    byId('accelerator-choice').focus();
+    return;
+  }
   if (id !== 'gpu-memory') return;
   selectTab('server');
   byId('gpu-memory').scrollIntoView({ block: 'center' });
@@ -371,6 +377,19 @@ function updateLanVisibility() {
 }
 function renderServerConfiguration(configuration) {
   serverConfiguration = configuration;
+  byId('accelerator').hidden = !configuration.managed_python;
+  const choice = byId('accelerator-choice');
+  for (const option of choice.options) {
+    option.disabled = !configuration.accelerator_choices.includes(option.value);
+  }
+  choice.value = configuration.accelerator.value;
+  const source = configuration.accelerator.source;
+  byId('accelerator-source').hidden = source.type !== 'environment';
+  byId('accelerator-source').textContent = source.type === 'environment'
+    ? `Uses ${source.variable}. Setup preserves this reference and edits .env unless the launch environment controls it.`
+    : '';
+  byId('gfx-row').hidden = !configuration.accelerator_choices.includes('rocm');
+  byId('gfx-override').value = configuration.gfx_override;
   byId('local-port').value = configuration.local_port.value;
   renderSource('local-port-source', configuration.local_port);
   byId('prewarm-enabled').checked = configuration.performance.prewarm_enabled.value;
@@ -579,8 +598,47 @@ byId('lan-all-databases').addEventListener('change', updateLanDefaultOptions);
 byId('local-port').addEventListener('input', () => validatePortConflict('local-port'));
 byId('lan-port').addEventListener('input', () => validatePortConflict('lan-port'));
 byId('lan-enabled').addEventListener('change', () => validatePortConflict('lan-port'));
+function acceleratorEdited() {
+  return serverConfiguration && serverConfiguration.managed_python && (
+    byId('accelerator-choice').value !== serverConfiguration.accelerator.value ||
+    byId('gfx-override').value !== serverConfiguration.gfx_override
+  );
+}
+byId('run-accelerator').addEventListener('click', async () => {
+  const button = byId('run-accelerator');
+  const status = byId('accelerator-status');
+  if (serverConfigurationDirty) {
+    status.textContent = 'Save your other Server changes before running setup.';
+    return;
+  }
+  const accelerator = byId('accelerator-choice').value;
+  const gfxOverride = byId('gfx-override').value.trim();
+  if (!serverConfiguration.accelerator_choices.includes(accelerator)) {
+    status.textContent = 'Select a build available on this computer.';
+    return;
+  }
+  if (gfxOverride && gfxOverride !== serverConfiguration.gfx_override && !['rocm', 'auto'].includes(accelerator)) {
+    status.textContent = 'Select ROCm or Auto to set a new GPU override.';
+    return;
+  }
+  const warning = gfxOverride
+    ? ' HSA_OVERRIDE_GFX_VERSION will be set. An incompatible GPU target can crash workers or give incorrect results.'
+    : '';
+  if (!confirm(`Restart the Server and run ${accelerator} setup? This interrupts active jobs and may download several GB.${warning}`)) return;
+  try {
+    button.disabled = true;
+    status.textContent = 'Restarting the local Server…';
+    const saved = await invoke('setup_accelerator', { revision: serverConfiguration.revision, accelerator, gfxOverride });
+    renderServerConfiguration(saved);
+    status.textContent = 'Setup requested. Check Server status and logs for the result.';
+  } catch (error) {
+    status.textContent = String(error);
+  } finally { button.disabled = false; }
+});
 byId('save-server-configuration').addEventListener('click', async () => {
   const button = byId('save-server-configuration');
+  // Accelerator setup has its own confirmation. Preserve an unsaved draft.
+  const draft = acceleratorEdited() ? [byId('accelerator-choice').value, byId('gfx-override').value] : null;
   if (!validatePortConflict()) {
     byId(lastEditedPort).focus();
     return;
@@ -589,7 +647,10 @@ byId('save-server-configuration').addEventListener('click', async () => {
     button.disabled = true; button.textContent = 'Saving and restarting…';
     const saved = await invoke('set_server_configuration', { configuration: readServerConfiguration() });
     renderServerConfiguration(saved);
-    byId('server-configuration-status').textContent = 'Configuration saved; Server is restarting.';
+    if (draft) [byId('accelerator-choice').value, byId('gfx-override').value] = draft;
+    byId('server-configuration-status').textContent = draft
+      ? 'Server restarting. Accelerator changes still need Save and run setup.'
+      : 'Configuration saved. Server is restarting.';
   } catch (error) { fail(error); }
   finally { button.disabled = !validatePortConflict(); button.textContent = 'Save and restart Server'; }
 });

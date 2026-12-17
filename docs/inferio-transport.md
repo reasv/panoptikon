@@ -87,6 +87,11 @@ than an event — `reqwest`'s `pool_idle_timeout` is 90 s against nginx's
 default `keepalive_timeout` of 75 — and reading the first one as a protocol
 change costs every request in flight a probe of its own.
 
+The 90 s timeout determines when an idle connection expires. The pinned
+`hyper-util` pool also sweeps idle entries every 90 s. Without another
+checkout, an idle lane can therefore remain visible for roughly 90–180 s
+after a job ends. The peer may close it sooner.
+
 Non-predict calls funnel their send
 result through `checked_send` for the same rule, otherwise a memo can go stale
 *upward* — a peer remembered as h2c that reappears behind an HTTP/1.1-only
@@ -253,8 +258,8 @@ the number is worth reading.
 ### Retries
 
 `predict` owns a bounded retry loop (`PREDICT_MAX_RETRIES` = 3, exponential
-between `PREDICT_MIN_DELAY` and `PREDICT_MAX_DELAY`). It retries 429/502/503/
-504 and, through `should_retry_error`, connect, timeout, `REFUSED_STREAM` and
+between `PREDICT_MIN_DELAY` and `PREDICT_MAX_DELAY`). It retries 429/502/503
+and, through `should_retry_error`, connect, timeout, `REFUSED_STREAM` and
 the three shapes of a connection dying under a request that was already sent:
 hyper's `IncompleteMessage` (`is_connection_closed`), hyper's `is_canceled`,
 and an `io::Error` of kind `ConnectionReset` or `ConnectionAborted`
@@ -287,11 +292,15 @@ A load-failure cooldown (`LOAD_COOLDOWN_KIND`) is the one 503 that must not be
 retried: the server is naming when to come back, and a caller that keeps
 asking burns the whole cooldown window one request at a time.
 
+A prediction that receives 504 may still be running on the server. The
+client discards the proxy response body and returns a fixed explanation
+of the read timeout. The endpoint pool skips failover to avoid uploading the
+same work twice. Extraction skips both isolation and re-queue for this
+item. The job records the error and the next run may try the item again.
+
 The other endpoints have no loop of their own and run on the retry
 middleware, whose default calls every 5xx transient. It is narrowed to
-429/502/504 plus `should_retry_error`'s classes — the same ones `predict`
-retries, and the same transient errors the stock strategy would have
-retried — because from there the body is
+429/502/504 plus `should_retry_error`'s classes. The body is
 unread and neither final answer this surface gives can be recognised: a 503
 is the cooldown, and a 500 from `PUT /load` is a failed load — including one
 that just spent the worker's 600 s load deadline, where three more attempts
@@ -312,6 +321,7 @@ string detail (an older server, an unrelated 4xx/5xx).
 | `body_budget_exhausted` | 503 + `Retry-After` | server | the server had no room to read the body; clears as bodies ahead finish |
 | `request_too_large` | 413 | server | the body was over the per-request limit and was refused unread |
 | `load_cooldown` | 503 | server | the model is inside its per-model load-failure cooldown |
+| `gateway_timeout` | 504 | client, from the status | the upstream may still be processing the upload |
 | `transport` | 0 | **this client** | the predict ended before an answer was read, or read to its end |
 
 `request_incomplete` is the one 400 that must not be read as a verdict: the
@@ -468,10 +478,13 @@ health check when the connection cannot see it.
   no item had succeeded, with the items owed either way. A search fails with
   504 `Could not reach the inference server at …: it did not answer 2 health
   checks in a row`.
-- A check must reach the server on a new connection. A proxy that caps its
-  connections to the server (HAProxy `maxconn`, nginx `max_conns`) can queue
-  the check behind predicts until it times out, so a busy server can be
-  declared frozen; the README says how to avoid it.
+- A check must reach the server on a new connection. An upstream connection
+  cap can delay or reject checks and make a busy server appear frozen.
+  The gateway cannot see this cap. It can issue up to 256 concurrent HTTP/1.1
+  predictions per endpoint or 4,096 HTTP/2 streams over up to 64 connections.
+  A proxy serving HTTP/2 on one side and HTTP/1.1 on the other can need a
+  separate upstream connection for every active stream. Reserve capacity
+  for health checks and verify prediction traffic separately.
 - A predict with no response head also logs a WARN after `STALL_WARN_AFTER`
   (120 s) and again each time the wait doubles (240 s, 480 s, …).
 
@@ -559,9 +572,12 @@ server encodes must round-trip through it unchanged.
   detail strings for the 500s. The structured object detail below is
   additive; the string form is unchanged for every failure that had one.
 
-Additive query params: `max_batch` on predict (the dispatcher's per-request
-item cap) and `prewarm` on load and predict (the lazy-warm hint, absent =
-true). `GET /health` has no Python counterpart and lives on the nested
+Predict accepts `max_batch`, the per-request item cap, and an optional
+`remaining_items` estimate. The estimate includes the current source item,
+even when the client splits its inputs across several requests. It helps the
+server decide whether to test another batch size and never authorizes extra
+memory. Both load and predict accept `prewarm`, which defaults to true.
+`GET /health` has no Python counterpart and lives on the nested
 router, with the bare `/health` path also kept in standalone mode.
 
 ### Constants

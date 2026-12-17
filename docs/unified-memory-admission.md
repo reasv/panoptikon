@@ -291,7 +291,9 @@ Single synthetic device:
   may predate the paging; when the re-read is skipped (a probe of the
   device in flight or backing off), it records the device's free as 0 at
   that time instead. Every free reading it records, a worker's included, is
-  0. A load that starts then reserves its whole expected base.
+  0. The ledger marks that zero and rechecks it before a load when a probe
+  is available. Until a fresh reading replaces it, an admitted load reserves
+  its whole expected base. A measured zero still limits the reservation.
   `MemoryPressure` is the two facts together: `Normal`, `Warning`, `Paging`
   (warning while paging), `Critical`.
   - **Paging or critical: `ram_available` is 0.** macOS keeps file-backed
@@ -330,21 +332,16 @@ Single synthetic device:
     memory cut the batch below the queue. A window granted before a later
     paging window cut the cap does not raise it. The bound is how far the cap
     may grow back while the level is above normal: the largest size the
-    paging windows' grants asked. **A window whose batch began the paging
-    lowers the bound to at most half its unit budget (at least 1): it was
-    granted before the paging began, ran a batch at its budget, and grew our
-    pool past the largest pool a paging window of the episode left.** Growth
-    up to that pool refills memory the replica released, and is not new
-    memory. On the CPU device, whose pool figure is the peak resident set
-    since start, or without pool figures, its unit budget must instead be at
-    least the smaller of the bound and the size its grant asked, and it must
-    have been granted after the last window our batch began. After the first lowering only such a
-    window moves the bound. The size asked is read at the grant, so a
-    deflation the settle repays or adds does not change it. So a batch size
-    whose memory growth began the paging is not returned to above normal,
-    and paging that began before the grant, or while our batches ran inside
-    or refilled the pool they held, leaves the bound alone. A batch whose
-    throughput collapse the pressure suppressed still counts here.
+    paging windows' grants asked.
+    A window lowers that bound to at most half its unit budget (at least
+    one) when it began paging. It must have been granted before paging,
+    filled its budget and reached at least the smaller of the bound and the
+    size asked at grant time. With allocator measurements, the pool must
+    also have grown during the window. Regrowing a released pool counts.
+    On CPU or without pool figures, the grant must instead follow the last
+    reduction. Once reduced, the bound changes only on another qualifying
+    window. A batch whose throughput collapse pressure suppressed still
+    counts here.
   - **Growing back.** Each clean window that filled its budget doubles the
     cap: above normal up to that bound, at normal until it reaches what the
     ramp admits, where the cap lifts and the bound is forgotten. Above normal
@@ -361,12 +358,13 @@ Single synthetic device:
   The CPU device on a Mac reads the same RAM (`cpu.rs` delegates to `mps.rs`,
   the worker's `ram` source to `mac_available_bytes`), so CPU replicas follow
   the same rule; their batches have no pool to reuse and run at one unit
-  while the Mac pages. Linux and Windows readings are unchanged. Loads are
-  not refused under pressure: refusal on a unified device is judged against
-  capacity. A load that starts above normal logs one WARN per model and
+  while the Mac pages. Linux and Windows readings are unchanged. A
+  unified device checks a condemned working set against capacity. The Mac
+  also checks known Metal weights against current RAM headroom before load.
+  A load that starts above normal logs one WARN per model and
   device per episode (until a reading at normal), naming the level and what
-  it does; while paging it does not also log the VRAM-headroom WARN, whose
-  headroom then reads 0. A grant that paging cuts logs its own WARN once
+  it does. A zero from paging suppresses the VRAM-headroom WARN until
+  replaced. A grant that paging cuts logs its own WARN once
   per model, device and episode, naming the size it was cut to, so a model
   already running when the paging begins is named too.
 - **External usage is summed in the RAM domain.** `free` above is
@@ -829,8 +827,8 @@ The profile key is the **architecture**, not the card: kernel choice follows
 compute capability, so every SKU of one architecture shares an entry, and the
 name it was first measured on rides along as provenance (see
 docs/batch-calibration-design.md, "File format"). The host derives the
-architecture itself on CUDA and ROCm; on MPS and CPU it comes from the load
-report's `gpu_arch`.
+architecture itself on CUDA, ROCm and recognized Apple chips. On CPU
+and unrecognized hardware the first load report supplies `gpu_arch`.
 
 No existing key changes meaning; `mps` splits out of `cpu` before any Mac
 ever persisted a profile (nothing registers on MPS today, so nothing was

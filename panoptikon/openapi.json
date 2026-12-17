@@ -776,6 +776,22 @@
         }
       }
     },
+    "/api/desktop/accelerator-setting/open": {
+      "post": {
+        "tags": [
+          "desktop"
+        ],
+        "operationId": "open_desktop_accelerator_setting",
+        "responses": {
+          "204": {
+            "description": "Desktop settings opened at the accelerator setting"
+          },
+          "403": {
+            "description": "Same-origin browser request required"
+          }
+        }
+      }
+    },
     "/api/desktop/external-inputs": {
       "get": {
         "tags": [
@@ -1630,6 +1646,17 @@
             "required": false,
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "name": "remaining_items",
+            "in": "query",
+            "description": "Unfinished items in the caller's job, including this request's items.\nUsed to estimate whether a batch size probe will pay off.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
             }
           }
         ],
@@ -7974,7 +8001,7 @@
           "limit_mb": {
             "type": "integer",
             "format": "int64",
-            "description": "The admission budget: `min(total × cap_fraction, room − external −\nreserve_mb − the charges and load reservations of the other devices\nsharing the RAM)`, an APU's only beyond the carve-out it can still\nuse. The room is `total`; on an APU's RAM side carve-out plus host\nRAM, of which the reserve withholds at most the deliverable RAM.",
+            "description": "Admission budget after reserving space within both the configured\npartition and physical memory. External usage and RAM-domain peers\nreduce physical room. An APU can still use its dedicated carve-out.",
             "minimum": 0
           },
           "load_reservations_mb": {
@@ -7989,7 +8016,7 @@
           "reserve_mb": {
             "type": "integer",
             "format": "int64",
-            "description": "The reserve applied to this GPU on top of `external_mb`.",
+            "description": "Reserve for whichever limit binds, in MiB.",
             "minimum": 0
           },
           "reserve_rule": {
@@ -9017,7 +9044,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Half the batch a replica of this model was running here when its\nprocess died mid-window: caps `unit_budget` until the server restarts.",
+            "description": "Temporary limit after a likely memory kill. Starts at half the lost\nbudget, then doubles for two clean windows before it is removed.",
             "minimum": 0
           },
           "deflation": {

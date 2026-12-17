@@ -165,6 +165,16 @@ impl VramLedger {
         }
     }
 
+    /// The working size belongs to the model on this device. A sibling
+    /// that ran the larger step can still hold its pool after the trial.
+    pub(super) fn flag_trial_trims_locked(state: &mut LedgerState, key: &(String, String)) {
+        for entry in state.workers.values_mut() {
+            if entry.inference_id == key.0 && entry.gpu == key.1 {
+                entry.trial_trim_due |= entry.pool_growth_mb() >= TRIM_SLACK_MB;
+            }
+        }
+    }
+
     /// Queue one trim per candidate up to [`MAX_PENDING_TRIMS`], skipping any
     /// already queued. The only place a [`TrimRequest`] is created. The
     /// debounce starts when the replica answers, not here.

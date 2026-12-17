@@ -25,27 +25,17 @@ Run with the managed interpreter:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import subprocess
 import sys
 import types
 from pathlib import Path
 
+from calibration_test_support import load_script
+
 HOG = Path(__file__).resolve().parents[1] / "hog.py"
 MIB = 1024 * 1024
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("_calib_hog_touch", HOG)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-hog_mod = _load()
+hog_mod = load_script("_calib_hog_touch", HOG)
 
 
 # --- where it is on, and where it is not -----------------------------------

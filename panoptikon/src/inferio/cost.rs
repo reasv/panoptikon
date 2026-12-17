@@ -2,11 +2,12 @@
 //!
 //! Calibration learns `memory ≈ base + slope × units`; the unit is declared
 //! per model in the registry as `metadata.cost` (`unit`, `aggregation`,
-//! `epoch`, `seed_units`, `canvas_pixels`, `max_tokens`).
+//! `epoch`, `seed_units`, `opening_units`, `canvas_pixels`, `max_tokens`).
 //!
 //! - An inference id's `metadata.cost` overlays its group's key by key
 //!   (unlike `Registry::merge_metadata`). The scale-bound keys (`seed_units`,
-//!   `canvas_pixels`, `max_tokens`) are not inherited across a unit change.
+//!   `opening_units`, `canvas_pixels`, `max_tokens`) are not inherited across a
+//!   unit change.
 //! - A missing or unparseable declaration yields `(item, count)` with a
 //!   conservative seed and `degraded = true`, never an error.
 //!
@@ -114,6 +115,8 @@ pub struct CostDimension {
     pub epoch: u32,
     /// `None` exactly when `unit` is [`CostUnit::None`].
     pub seed_units: Option<u32>,
+    /// Discrete GPU opening target. Defaults to the seed.
+    pub opening_units: Option<u32>,
     /// True when the declaration was missing or unparseable (the fallback).
     pub degraded: bool,
     /// `metadata.cost.canvas_pixels`: per-item pixel cap, `None` for
@@ -132,6 +135,7 @@ impl CostDimension {
             aggregation: Some(CostAggregation::Count),
             epoch: DEFAULT_EPOCH,
             seed_units: Some(FALLBACK_SEED_UNITS),
+            opening_units: None,
             degraded: true,
             canvas_pixels: None,
             max_tokens: None,
@@ -208,6 +212,7 @@ impl CostDimension {
                 aggregation: None,
                 epoch,
                 seed_units: None,
+                opening_units: None,
                 degraded: false,
                 canvas_pixels: None,
                 max_tokens: None,
@@ -238,7 +243,26 @@ impl CostDimension {
             }
         };
 
-        let seed_units = resolve_seed_units(id_cost, group_cost, unit, full_inference_id);
+        // Batch sizes inherit only within the same unit, even if the id
+        // changes its aggregation.
+        let batch_units = |key: &str| {
+            let value = id_cost.and_then(|table| table.get(key)).or_else(|| {
+                group_cost
+                    .filter(|_| group_unit(group_cost) == unit)?
+                    .get(key)
+            })?;
+            match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) if n > 0 => Some(n),
+                _ => {
+                    tracing::warn!(
+                        inference_id = %full_inference_id,
+                        "metadata.cost.{key} {value} is not a positive integer; using the default"
+                    );
+                    None
+                }
+            }
+        };
+        let seed_units = batch_units("seed_units").or_else(|| unit.fallback_seed());
         let canvas_pixels = canvas_from_tables(id_cost, group_cost, unit, full_inference_id);
         let max_tokens = max_tokens_from_tables(id_cost, group_cost, unit, full_inference_id);
 
@@ -247,6 +271,7 @@ impl CostDimension {
             aggregation: Some(aggregation),
             epoch,
             seed_units,
+            opening_units: batch_units("opening_units"),
             degraded: false,
             canvas_pixels,
             max_tokens,
@@ -376,46 +401,6 @@ fn max_tokens_from_tables(
     parse(&value)
 }
 
-/// `seed_units` under the per-key overlay. Scale-bound: an id whose unit
-/// differs from the group's takes the class default, not the group's seed.
-fn resolve_seed_units(
-    id_cost: Option<&JsonMap<String, JsonValue>>,
-    group_cost: Option<&JsonMap<String, JsonValue>>,
-    unit: CostUnit,
-    full_inference_id: &str,
-) -> Option<u32> {
-    let parse = |value: &JsonValue| -> Option<u32> {
-        match value.as_u64().and_then(|seed| u32::try_from(seed).ok()) {
-            Some(seed) if seed >= 1 => Some(seed),
-            _ => {
-                tracing::warn!(
-                    inference_id = %full_inference_id,
-                    "metadata.cost.seed_units {value} is not a positive integer; \
-                     using the {} default",
-                    unit.as_str()
-                );
-                unit.fallback_seed()
-            }
-        }
-    };
-    if let Some(value) = id_cost.and_then(|table| table.get("seed_units")) {
-        return parse(value);
-    }
-    let Some(value) = group_cost.and_then(|table| table.get("seed_units")) else {
-        return unit.fallback_seed();
-    };
-    if group_unit(group_cost) != unit {
-        tracing::debug!(
-            inference_id = %full_inference_id,
-            "id overrides the group's cost unit, so the group's seed_units \
-             (a different scale) is replaced by the {} default",
-            unit.as_str()
-        );
-        return unit.fallback_seed();
-    }
-    parse(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::registry::{Registry, RegistryConfig};
@@ -449,7 +434,12 @@ unit = "item"
 aggregation = "count"
 epoch = 3
 seed_units = 8
+opening_units = 32
 [group.doctr.inference_ids.plain]
+[group.doctr.inference_ids.invalid]
+metadata.cost.opening_units = 0
+[group.doctr.inference_ids.small]
+metadata.cost.opening_units = 12
 [group.doctr.inference_ids.easyocr]
 metadata.cost.unit = "pixel"
 metadata.cost.aggregation = "max-times-count"
@@ -463,12 +453,22 @@ metadata.cost.unit = "none"
         assert_eq!(plain.aggregation, Some(CostAggregation::Count));
         assert_eq!(plain.epoch, 3);
         assert_eq!(plain.seed_units, Some(8));
+        assert_eq!(plain.opening_units, Some(32));
+        assert_eq!(
+            CostDimension::resolve(&registry, "doctr/invalid").opening_units,
+            None
+        );
+        assert_eq!(
+            CostDimension::resolve(&registry, "doctr/small").opening_units,
+            Some(12)
+        );
         assert!(!plain.degraded && plain.scales());
 
         let deviating = CostDimension::resolve(&registry, "doctr/easyocr");
         assert_eq!(deviating.unit, CostUnit::Pixel);
         assert_eq!(deviating.aggregation, Some(CostAggregation::MaxTimesCount));
         assert_eq!(deviating.seed_units, Some(4_000_000));
+        assert_eq!(deviating.opening_units, None);
         assert_eq!(deviating.epoch, 3, "epoch still inherited from the group");
         assert!(!deviating.degraded);
 
@@ -476,6 +476,7 @@ metadata.cost.unit = "none"
         assert_eq!(none.unit, CostUnit::None);
         assert_eq!(none.aggregation, None);
         assert_eq!(none.seed_units, None);
+        assert_eq!(none.opening_units, None);
         assert!(!none.degraded);
         assert!(!none.scales(), "none-class models are never priced");
     }

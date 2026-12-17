@@ -14,14 +14,7 @@ const HEADROOM_MB: u64 = CARD_MB - CLIP_BASE_MB - TAGS_BASE_MB;
 const SEED_BATCH_MB: u64 = 2560;
 
 fn pre_fit(ledger: &Arc<VramLedger>, model: &str, base_mb: u64, seed: u32) -> Admission {
-    ledger
-        .register_worker(
-            model,
-            item_cost(seed),
-            &loaded(Some(base_mb), Some(0)),
-            None,
-        )
-        .expect("registers")
+    register_item_worker(ledger, model, seed, &loaded(Some(base_mb), Some(0))).expect("registers")
 }
 
 fn window(admission: &Admission) -> GrantToken {
@@ -120,8 +113,7 @@ fn a_pre_fit_replica_joining_busy_fitted_ones_leaves_them_room_to_grow() {
     let fitted: Vec<(TelemetryHandle, Admission)> = (0..2)
         .map(|index| {
             let handle = loaded(Some(1000), Some(0));
-            let admission = ledger
-                .register_worker(&format!("g/fitted{index}"), item_cost(4), &handle, None)
+            let admission = register_item_worker(&ledger, &format!("g/fitted{index}"), 4, &handle)
                 .expect("registers");
             let series = (1..=6u64).map(|k| measurement(k * 4, 0, 400 * k * 4));
             handle.lock().unwrap().record_measurements(series.collect());
@@ -162,9 +154,7 @@ fn a_pre_fit_replica_joining_busy_fitted_ones_leaves_them_room_to_grow() {
 fn a_fitted_requester_is_not_held_to_an_equal_part_in_the_split() {
     let ledger = ledger(16_000, no_margin());
     let handle = loaded(Some(3000), Some(0));
-    let fitted = ledger
-        .register_worker("g/fitted", item_cost(4), &handle, None)
-        .expect("registers");
+    let fitted = register_item_worker(&ledger, "g/fitted", 4, &handle).expect("registers");
     // 1500 MiB per unit, 1875 with the default pool margin.
     ledger.install_fit_for_test(
         "g/fitted",
@@ -267,9 +257,7 @@ fn a_neighbours_unpriced_window_does_not_cut_the_batch() {
 fn measured(headroom: u64, batches: &[(u64, u64)]) -> (Arc<VramLedger>, Admission, Admission) {
     let ledger = ledger(headroom + 2000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let measured = ledger
-        .register_worker("g/measured", item_cost(8), &handle, None)
-        .expect("registers");
+    let measured = register_item_worker(&ledger, "g/measured", 8, &handle).expect("registers");
     let neighbour = pre_fit(&ledger, "g/neighbour", 1000, 8);
     ledger.record_free_for_test(GPU, headroom);
     let token = window(&measured);
@@ -287,6 +275,23 @@ fn measured(headroom: u64, batches: &[(u64, u64)]) -> (Arc<VramLedger>, Admissio
     (ledger, measured, neighbour)
 }
 
+/// Short and explicitly capped windows have a price even with too few
+/// distinct sizes for a fit. The next arrival can use the remaining room.
+#[test]
+fn repeating_measured_sizes_leaves_room_for_a_new_worker() {
+    for batches in [&[(2, 400)][..], &[(1, 200), (2, 400)]] {
+        let (ledger, measured, neighbour) = measured(16_000, batches);
+        drop(neighbour);
+        let before = ledger.headroom_mb(GPU);
+        for (queued, cap) in [(2, None), (128, Some(2))] {
+            let held = measured.request_grant(queued, cap, 1, 0).unwrap();
+            assert_eq!(held.grant().unit_budget, 2);
+            assert_eq!(held.grant().mb, 500);
+            assert_eq!(ledger.headroom_mb(GPU), before - 500);
+        }
+    }
+}
+
 /// A replica that has run a batch here is priced from its largest measured
 /// batch: each unit more at the design cost while one size is measured, at
 /// the rise between the two largest sizes once two are.
@@ -294,9 +299,12 @@ fn measured(headroom: u64, batches: &[(u64, u64)]) -> (Arc<VramLedger>, Admissio
 fn a_measured_replica_is_priced_from_its_largest_batch() {
     // (batches, headroom, the grant and unit budget beside a neighbour's window)
     type Case = (&'static [(u64, u64)], u64, (u64, u64));
-    let cases: [Case; 3] = [
+    let cases: [Case; 5] = [
         // One size: 1.25 x (1000 + 8 units at the design 256).
         (&[(8, 1000)], 8000, (3810, 16)),
+        // A cheap repeat cannot erase an expensive input at the same size.
+        (&[(8, 1000), (8, 100)], 8000, (3810, 16)),
+        (&[(8, 100), (8, 1000)], 8000, (3810, 16)),
         // Two sizes, 20 MiB a unit: 1.25 x (1000 + 8 x 20).
         (&[(3, 900), (8, 1000)], 4560, (1450, 16)),
         // 1100 MiB left: 880 allocated, which the line reaches at 2 units.
@@ -321,9 +329,7 @@ fn no_batch_is_priced_under_a_measured_batch_of_at_most_its_size() {
     for (window_units, mb) in [(u64::MAX, 2400), (4, 2400), (3, 2000)] {
         let ledger = ledger(7560, no_margin());
         let handle = loaded(Some(1000), Some(0));
-        let measured = ledger
-            .register_worker("g/measured", item_cost(8), &handle, None)
-            .expect("registers");
+        let measured = register_item_worker(&ledger, "g/measured", 8, &handle).expect("registers");
         let neighbour = pre_fit(&ledger, "g/neighbour", 1000, 8);
         ledger.record_free_for_test(GPU, 5560);
         let token = window(&measured);
@@ -382,13 +388,16 @@ fn the_rise_per_unit_is_taken_between_the_two_largest_sizes() {
 /// is no longer needed: 8 units allocated 4200 MiB, then 4 units 100. The
 /// next 16 units are priced from the 4-unit batch, 1.25 x (100 + 12 x 256).
 /// In the other order the 8-unit batch is the later measurement and stands:
-/// the 4000 MiB left cover 6 units, six eighths of its 4200 MiB.
+/// the 4000 MiB left cover 6 units. Six eighths of 4200 MiB at 1.25
+/// costs 3937.5 MiB, rounded up.
 #[test]
 fn a_batch_a_smaller_later_one_undercut_is_not_a_price() {
     type Batches = &'static [(u64, u64)];
-    let cases: [(Batches, (u64, u64)); 2] = [
+    let cases: [(Batches, (u64, u64)); 3] = [
         (&[(8, 4200), (4, 100)], (3965, 16)),
-        (&[(4, 100), (8, 4200)], (4000, 6)),
+        (&[(4, 100), (8, 4200)], (3938, 6)),
+        // A drop of 1 MiB per unit is no evidence of startup overhead.
+        (&[(8, 4200), (4, 2096)], (3938, 6)),
     ];
     for (batches, granted) in cases {
         let (_ledger, measured, neighbour) = measured(8000, batches);
@@ -405,9 +414,7 @@ fn a_batch_cut_to_a_measured_size_runs_a_smaller_one_until_three_are_measured() 
     let ledger = ledger(8192, no_margin());
     let first = pre_fit(&ledger, "g/a", 2000, 8);
     let handle = loaded(Some(2375), Some(0));
-    let second = ledger
-        .register_worker("g/b", item_cost(8), &handle, None)
-        .expect("registers");
+    let second = register_item_worker(&ledger, "g/b", 8, &handle).expect("registers");
     ledger.record_free_for_test(GPU, 3817);
     let _held = window(&first);
     for units in [3, 2, 1] {
@@ -452,9 +459,7 @@ fn a_replica_cut_to_its_one_measured_unit_stays_at_one() {
     const POOL_MB: u64 = 11_238;
     let ledger = ledger(4000 + POOL_MB + SEED_BATCH_MB, no_margin());
     let handle = loaded(Some(2000), Some(0));
-    let cut = ledger
-        .register_worker("g/cut", item_cost(8), &handle, None)
-        .expect("registers");
+    let cut = register_item_worker(&ledger, "g/cut", 8, &handle).expect("registers");
     let neighbour = pre_fit(&ledger, "g/neighbour", 2000, 8);
     ledger.record_free_for_test(GPU, POOL_MB + SEED_BATCH_MB);
     let token = cut.request_grant(1, None, 1, 0).expect("granted");
@@ -494,7 +499,6 @@ fn a_capped_replica_is_priced_at_the_capped_batch() {
                     units: 2,
                     regrow_to: 2,
                     halved_at: None,
-                    pool_mb: None,
                 });
             }
         }
@@ -534,11 +538,8 @@ fn memory_a_cpu_replica_keeps_is_not_reserved_again() {
         None,
     );
     let handle = loaded_cpu(Some(RAM_MB));
-    let keeping = ledger
-        .register_worker("g/keeping", item_cost(8), &handle, None)
-        .expect("registers");
-    let neighbour = ledger
-        .register_worker("g/neighbour", item_cost(8), &loaded_cpu(Some(RAM_MB)), None)
+    let keeping = register_item_worker(&ledger, "g/keeping", 8, &handle).expect("registers");
+    let neighbour = register_item_worker(&ledger, "g/neighbour", 8, &loaded_cpu(Some(RAM_MB)))
         .expect("registers");
     ledger.record_free_for_test(cpu::DEVICE_KEY, RAM_MB - 2000);
     let token = keeping.request_grant(1, None, 1, 0).expect("granted");
@@ -581,9 +582,7 @@ fn a_batch_that_measured_no_growth_leaves_the_design_price() {
     let ledger = ledger(8192, no_margin());
     let first = pre_fit(&ledger, "g/a", 2000, 8);
     let handle = loaded(Some(2375), Some(0));
-    let second = ledger
-        .register_worker("g/b", item_cost(8), &handle, None)
-        .expect("registers");
+    let second = register_item_worker(&ledger, "g/b", 8, &handle).expect("registers");
     ledger.record_free_for_test(GPU, 3817);
     let token = window(&second);
     let flat = vec![measurement(8, 0, 0)];
@@ -602,9 +601,7 @@ fn a_batch_that_measured_no_growth_leaves_the_design_price() {
 fn a_cold_model_on_a_nearly_full_card_runs_its_seed_batch_first() {
     let ledger = ledger(8192, no_margin());
     let large = loaded(Some(5000), Some(0));
-    let asking = ledger
-        .register_worker("g/large", item_cost(4), &large, None)
-        .expect("registers");
+    let asking = register_item_worker(&ledger, "g/large", 4, &large).expect("registers");
     let neighbour = pre_fit(&ledger, "g/neighbour", 2000, 4);
 
     // 392 MiB of headroom and 800 MiB of the requester's own pool.
@@ -626,9 +623,7 @@ fn a_cold_model_on_a_nearly_full_card_runs_its_seed_batch_first() {
 fn a_replica_whose_pool_covers_its_batch_still_reserves_the_floor() {
     let ledger = ledger(10_392, no_margin());
     let large = loaded(Some(5000), Some(0));
-    let asking = ledger
-        .register_worker("g/large", item_cost(4), &large, None)
-        .expect("registers");
+    let asking = register_item_worker(&ledger, "g/large", 4, &large).expect("registers");
     let neighbour = pre_fit(&ledger, "g/neighbour", 2000, 4);
 
     // 392 MiB of headroom and 3000 MiB of the requester's own pool.
@@ -653,8 +648,7 @@ fn two_pre_fit_cpu_replicas_each_reserve_a_part_of_the_ram() {
     let replicas: Vec<Admission> = ["g/a", "g/b"]
         .iter()
         .map(|model| {
-            ledger
-                .register_worker(model, item_cost(4), &loaded_cpu(Some(CPU_RAM_MB)), None)
+            register_item_worker(&ledger, model, 4, &loaded_cpu(Some(CPU_RAM_MB)))
                 .expect("registers")
         })
         .collect();
@@ -686,9 +680,7 @@ fn a_pre_fit_cpu_share_is_a_part_of_the_headroom_under_the_ram_reserve() {
     let replicas: Vec<Admission> = ["g/a", "g/b"]
         .iter()
         .map(|model| {
-            ledger
-                .register_worker(model, item_cost(4), &loaded_cpu(Some(RAM_MB)), None)
-                .expect("registers")
+            register_item_worker(&ledger, model, 4, &loaded_cpu(Some(RAM_MB))).expect("registers")
         })
         .collect();
     ledger.record_free_for_test(cpu::DEVICE_KEY, RAM_MB - 2000);
@@ -706,9 +698,7 @@ fn a_measured_pre_fit_batch_is_cut_to_the_room_when_alone() {
     for (room, expected) in [(1_500, 18), (8_000, 24)] {
         let ledger = ledger(554 + room, no_margin());
         let handle = loaded(Some(554), Some(0));
-        let alone = ledger
-            .register_worker("g/alone", item_cost(64), &handle, None)
-            .expect("registers");
+        let alone = register_item_worker(&ledger, "g/alone", 64, &handle).expect("registers");
         ledger.record_free_for_test(GPU, room);
         let unmeasured = window(&alone);
         assert_eq!(
@@ -743,4 +733,28 @@ fn a_measured_pre_fit_batch_is_cut_to_the_room_when_alone() {
         assert_eq!(grant.squeezed, expected < 24);
         assert!(PER_UNIT_MB * grant.unit_budget <= room);
     }
+}
+
+#[test]
+fn a_new_replica_cannot_reclassify_an_older_peak_as_startup() {
+    let (ledger, old, _) = measured(8000, &[(8, 1000)]);
+    drop(old);
+    let handle = loaded(Some(1000), Some(0));
+    let replica = register_item_worker(&ledger, "g/measured", 8, &handle).unwrap();
+    for _ in 0..2 {
+        let token = window(&replica);
+        handle.lock().unwrap().record_measurements(vec![
+            BatchMeasurement {
+                peak_allocated_mb: Some(100),
+                reserved_after_mb: Some(1250),
+                ..measurement(8, 1250, 1250)
+            };
+            2
+        ]);
+        token.finish(WindowOutcome::Responded { oom: None });
+    }
+    assert_eq!(
+        ledger.calibration_state("g/measured", GPU).unwrap().samples[0].delta_mb,
+        1000
+    );
 }

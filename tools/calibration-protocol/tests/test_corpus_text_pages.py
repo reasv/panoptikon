@@ -21,24 +21,13 @@ Run with the managed interpreter:
 
 from __future__ import annotations
 
-import importlib.util
 import random
-import sys
 from pathlib import Path
 
+from calibration_test_support import load_script
+
 CORPUS = Path(__file__).resolve().parents[1] / "corpus.py"
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("_calib_corpus", CORPUS)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-corpus = _load()
+corpus = load_script("_calib_corpus", CORPUS)
 
 
 # --- the tier carries both routes ------------------------------------------

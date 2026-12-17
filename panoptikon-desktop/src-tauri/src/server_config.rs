@@ -36,6 +36,17 @@ pub struct ServerConfigurationView {
     pub performance: PerformanceConfigurationView,
     pub search_cache: SearchCacheConfigurationView,
     pub databases: Vec<String>,
+    /// `[inference_local.python_env] accelerator`, resolved the way the
+    /// Server resolves it (inherited environment first, then `.env`).
+    pub accelerator: ConfigField<String>,
+    pub accelerator_choices: Vec<&'static str>,
+    /// `HSA_OVERRIDE_GFX_VERSION` as Desktop's managed `.env` sets it; empty
+    /// when absent. Never read from the inherited environment.
+    pub gfx_override: String,
+    /// True when the Server manages the Python environment itself: local
+    /// inference enabled, no explicit `python` interpreter, `auto_setup` on.
+    /// Any of those keys that does not resolve reads as unmanaged.
+    pub managed_python: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,6 +137,9 @@ pub struct PerformanceConfigurationUpdate {
 }
 
 const GPU_MARGIN_PATH: [&str; 3] = ["inference_local", "vram", "margin"];
+const ACCELERATOR_PATH: [&str; 3] = ["inference_local", "python_env", "accelerator"];
+const GFX_OVERRIDE_VARIABLE: &str = "HSA_OVERRIDE_GFX_VERSION";
+const ACCELERATORS: [&str; 5] = ["auto", "cpu", "cuda", "rocm", "mps"];
 
 pub fn load(server_root: &Path, config_path: &Path) -> Result<ServerConfigurationView> {
     let source = fs::read_to_string(config_path).with_context(|| {
@@ -320,6 +334,7 @@ pub fn save(
         &before,
         &after,
         &env_updates,
+        &BTreeSet::new(),
     )
 }
 
@@ -363,6 +378,7 @@ pub fn save_search_cache_size(
         &before,
         &after,
         &env_updates,
+        &BTreeSet::new(),
     )
 }
 
@@ -376,12 +392,13 @@ fn commit_and_reload(
     before: &toml::Value,
     after: &toml::Value,
     env_updates: &BTreeMap<String, String>,
+    env_removals: &BTreeSet<String>,
 ) -> Result<ServerConfigurationView> {
     let mut document = TomlDocument::parse(source)?;
     document.patch_values(before, after)?;
     let rendered = document.to_string();
     let mut dotenv = DotenvDocument::parse(dotenv_source);
-    dotenv.apply(env_updates, &BTreeSet::new());
+    dotenv.apply(env_updates, env_removals);
     let rendered_dotenv = dotenv.to_string();
 
     if rendered != source {
@@ -505,6 +522,31 @@ fn view_from_value(
     }
     databases.sort();
     databases.dedup();
+    let dotenv_values = panoptikon_config::parse_dotenv(dotenv_source).values;
+    let gfx_override = dotenv_values
+        .iter()
+        .rev()
+        .find(|(key, _)| key == GFX_OVERRIDE_VARIABLE)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    // A custom template can point at an arbitrary environment variable.
+    // Never return its contents unless they name a known accelerator.
+    let mut accelerator = accelerator_field(value, &dotenv_values).unwrap_or(ConfigField {
+        value: String::new(),
+        source: ConfigFieldSource::Toml,
+    });
+    if !ACCELERATORS.contains(&accelerator.value.as_str()) {
+        accelerator.value.clear();
+    }
+    let accelerator_choices = ACCELERATORS
+        .into_iter()
+        .filter(|choice| validate_accelerator(choice).is_ok())
+        .collect();
+    // Server startup (including the enabled and auto_setup gates) gives
+    // inherited variables precedence over the managed file.
+    let mut startup_environment = dotenv_values.into_iter().collect::<BTreeMap<_, _>>();
+    startup_environment.extend(std::env::vars());
+    let managed_python = managed_python(value, &startup_environment);
     Ok(ServerConfigurationView {
         revision: revision(source, dotenv_source),
         local_port,
@@ -512,7 +554,235 @@ fn view_from_value(
         performance,
         search_cache,
         databases,
+        accelerator,
+        accelerator_choices,
+        gfx_override,
+        managed_python,
     })
+}
+
+/// Persist the managed Python environment's accelerator and, on Linux, the
+/// `.env` `HSA_OVERRIDE_GFX_VERSION` (empty removes it). Only writes; the
+/// caller runs setup and restarts. Unchanged values are left as written.
+pub fn save_accelerator(
+    server_root: &Path,
+    config_path: &Path,
+    revision: &str,
+    accelerator: &str,
+    gfx_override: &str,
+) -> Result<ServerConfigurationView> {
+    let accelerator = accelerator.trim();
+    let gfx_override = gfx_override.trim();
+    validate_accelerator(accelerator)?;
+    if !gfx_override.is_empty() && !valid_gfx_version(gfx_override) {
+        bail!("the GFX version override must look like 10.3.0 (three numbers)");
+    }
+    let source = fs::read_to_string(config_path).with_context(|| {
+        format!(
+            "failed to read Server configuration '{}'",
+            config_path.display()
+        )
+    })?;
+    let before: toml::Value = toml::from_str(&source)
+        .with_context(|| format!("invalid Server configuration '{}'", config_path.display()))?;
+    let env_path = server_root.join(".env");
+    let dotenv_source = fs::read_to_string(&env_path).unwrap_or_default();
+    let environment = environment_values(&env_path)?;
+    let current = view_from_value(server_root, &source, &dotenv_source, &before, &environment)?;
+    if current.revision != revision {
+        bail!("Server configuration changed on disk; reload it before saving");
+    }
+    if !current.managed_python {
+        bail!(
+            "the Python environment is not managed by the Server (local inference off, an \
+             explicit python interpreter, or auto_setup disabled); edit the TOML file directly"
+        );
+    }
+
+    let mut after = before.clone();
+    let mut env_updates = BTreeMap::new();
+    let mut env_removals = BTreeSet::new();
+    if accelerator != current.accelerator.value {
+        match lookup(&before, &ACCELERATOR_PATH) {
+            None => insert_path(
+                &mut after,
+                &ACCELERATOR_PATH,
+                toml::Value::String(accelerator.into()),
+            )?,
+            Some(toml::Value::String(raw)) => match whole_value_env_binding(raw) {
+                None if raw.contains("${") => {
+                    bail!(
+                        "the accelerator uses a partial environment template; edit the TOML file directly"
+                    )
+                }
+                None => insert_path(
+                    &mut after,
+                    &ACCELERATOR_PATH,
+                    toml::Value::String(accelerator.into()),
+                )?,
+                Some(binding) => {
+                    let variable = binding.variable;
+                    if variable == GFX_OVERRIDE_VARIABLE || env_binding_count(&before, variable) > 1
+                    {
+                        bail!(
+                            "the accelerator's variable {variable} also sets other settings; \
+                             edit the TOML file directly"
+                        );
+                    }
+                    if std::env::var_os(variable).is_some() {
+                        bail!(
+                            "the accelerator is set by {variable} in the environment Panoptikon \
+                             was started with, which overrides .env; change it there"
+                        );
+                    }
+                    env_updates.insert(variable.to_owned(), accelerator.to_owned());
+                }
+            },
+            Some(_) => {
+                bail!("the accelerator setting is not a string; edit the TOML file directly")
+            }
+        }
+    }
+    if gfx_override != current.gfx_override {
+        if !gfx_override.is_empty() {
+            validate_accelerator("rocm")?;
+            if !matches!(accelerator, "auto" | "rocm") {
+                bail!("a new GFX override requires ROCm or Auto");
+            }
+        }
+        if env_binding_count(&before, GFX_OVERRIDE_VARIABLE) > 0 {
+            bail!("{GFX_OVERRIDE_VARIABLE} also sets a Server setting; edit .env directly");
+        }
+        if std::env::var_os(GFX_OVERRIDE_VARIABLE).is_some() {
+            bail!(
+                "{GFX_OVERRIDE_VARIABLE} is set in the environment Panoptikon was started \
+                 with, which overrides .env; change it there"
+            );
+        }
+        if gfx_override.is_empty() {
+            env_removals.insert(GFX_OVERRIDE_VARIABLE.to_owned());
+        } else {
+            env_updates.insert(GFX_OVERRIDE_VARIABLE.to_owned(), gfx_override.to_owned());
+        }
+    }
+    commit_and_reload(
+        server_root,
+        config_path,
+        &env_path,
+        &source,
+        &dotenv_source,
+        &before,
+        &after,
+        &env_updates,
+        &env_removals,
+    )
+}
+
+fn validate_accelerator(accelerator: &str) -> Result<()> {
+    if !ACCELERATORS.contains(&accelerator) {
+        bail!("the accelerator must be one of auto, cpu, cuda, rocm or mps");
+    }
+    let supported = match accelerator {
+        "cuda" => cfg!(any(target_os = "linux", target_os = "windows")),
+        "rocm" => cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        "mps" => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        _ => true,
+    };
+    if !supported {
+        bail!("the {accelerator} accelerator is not available on this platform");
+    }
+    Ok(())
+}
+
+fn valid_gfx_version(value: &str) -> bool {
+    let parts = value.split('.').collect::<Vec<_>>();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| (1..=3).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The accelerator as the Server resolves it: an inherited variable wins
+/// over `.env` (`load_process_dotenv` never overrides one).
+fn accelerator_field(
+    root: &toml::Value,
+    dotenv_values: &[(String, String)],
+) -> Result<ConfigField<String>> {
+    let Some(raw) = lookup(root, &ACCELERATOR_PATH) else {
+        return Ok(ConfigField {
+            value: "auto".into(),
+            source: ConfigFieldSource::Toml,
+        });
+    };
+    let text = raw
+        .as_str()
+        .context("inference_local.python_env.accelerator is not a string")?;
+    let Some(binding) = whole_value_env_binding(text) else {
+        return Ok(ConfigField {
+            value: text.into(),
+            source: ConfigFieldSource::Toml,
+        });
+    };
+    let configured = std::env::var(binding.variable).ok().or_else(|| {
+        dotenv_values
+            .iter()
+            .rev()
+            .find(|(key, _)| key == binding.variable)
+            .map(|(_, value)| value.clone())
+    });
+    let value = match configured {
+        Some(value) if !(binding.fallback_on_empty && value.is_empty()) => value,
+        _ => binding
+            .fallback
+            .with_context(|| {
+                format!(
+                    "environment variable {} is not configured",
+                    binding.variable
+                )
+            })?
+            .into(),
+    };
+    Ok(ConfigField {
+        value,
+        source: ConfigFieldSource::Environment {
+            variable: binding.variable.into(),
+        },
+    })
+}
+
+fn managed_python(root: &toml::Value, environment: &BTreeMap<String, String>) -> bool {
+    let enabled = resolved_field(root, &["inference_local", "enabled"], false, environment)
+        .is_ok_and(|field| field.value);
+    let auto_setup = resolved_field(
+        root,
+        &["inference_local", "python_env", "auto_setup"],
+        true,
+        environment,
+    )
+    .is_ok_and(|field| field.value);
+    enabled && auto_setup && lookup(root, &["inference_local", "python"]).is_none()
+}
+
+/// How many string values in the TOML are whole-value bindings of `variable`
+/// or mention it in any template.
+fn env_binding_count(value: &toml::Value, variable: &str) -> usize {
+    match value {
+        toml::Value::String(text) => usize::from(
+            text.contains(&format!("${{{variable}}}"))
+                || text.contains(&format!("${{{variable}:"))
+                || text.contains(&format!("${{{variable}-"))
+                || text.contains(&format!("${variable}")),
+        ),
+        toml::Value::Array(items) => items
+            .iter()
+            .map(|item| env_binding_count(item, variable))
+            .sum(),
+        toml::Value::Table(table) => table
+            .values()
+            .map(|item| env_binding_count(item, variable))
+            .sum(),
+        _ => 0,
+    }
 }
 
 fn validate_update(update: &ServerConfigurationUpdate) -> Result<()> {
@@ -1368,6 +1638,239 @@ mod tests {
             .to_string();
         assert!(error.contains("unavailable"), "{error}");
         assert_eq!(fs::read_to_string(config).unwrap(), fixture());
+    }
+
+    #[test]
+    fn accelerator_choices_and_config_do_not_expose_unrelated_values() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace("${PANOPTIKON_ACCELERATOR:-auto}", "${PK_TEST_OTHER}");
+        fs::write(&config, source).unwrap();
+        fs::write(root.path().join(".env"), "PK_TEST_OTHER=unrelated").unwrap();
+        let view = load(root.path(), &config).unwrap();
+        assert!(view.accelerator.value.is_empty());
+        assert!(view.accelerator_choices.contains(&"auto"));
+        assert_eq!(
+            view.accelerator_choices.contains(&"rocm"),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
+        assert_eq!(
+            view.accelerator_choices.contains(&"mps"),
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        );
+        assert!(save_accelerator(root.path(), &config, &view.revision, "cpu", "10.3.0").is_err());
+    }
+
+    #[test]
+    fn accelerator_view_reads_toml_and_managed_dotenv_only() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace(
+            "${PANOPTIKON_ACCELERATOR:-auto}",
+            "${PK_TEST_ACC_VIEW:-auto}",
+        );
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert_eq!(current.accelerator.value, "auto");
+        assert!(matches!(
+            &current.accelerator.source,
+            ConfigFieldSource::Environment { variable } if variable == "PK_TEST_ACC_VIEW"
+        ));
+        assert_eq!(current.gfx_override, "");
+        assert!(current.managed_python);
+
+        fs::write(
+            root.path().join(".env"),
+            "# keep\nPK_TEST_ACC_VIEW=cpu\nHSA_OVERRIDE_GFX_VERSION=10.3.0\n",
+        )
+        .unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert_eq!(current.accelerator.value, "cpu");
+        assert_eq!(current.gfx_override, "10.3.0");
+
+        for unmanaged in [
+            source.replace(
+                "[inference_local]\nenabled = true",
+                "[inference_local]\nenabled = false",
+            ),
+            source.replace("# auto_setup = true", "auto_setup = false"),
+            source.replace(
+                "[inference_local]\nenabled = true",
+                "[inference_local]\nenabled = true\npython = \"/usr/bin/python3\"",
+            ),
+            source.replace(
+                "# auto_setup = true",
+                "auto_setup = \"${PK_TEST_UNSET_AUTO}\"",
+            ),
+        ] {
+            assert_ne!(unmanaged, source);
+            fs::write(&config, &unmanaged).unwrap();
+            let current = load(root.path(), &config).unwrap();
+            assert!(!current.managed_python, "{unmanaged}");
+            let error =
+                save_accelerator(root.path(), &config, &current.revision, "cpu", "").unwrap_err();
+            assert!(error.to_string().contains("not managed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn accelerator_save_writes_bound_variable_and_preserves_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace(
+            "${PANOPTIKON_ACCELERATOR:-auto}",
+            "${PK_TEST_ACC_BOUND:-auto}",
+        );
+        fs::write(&config, &source).unwrap();
+        fs::write(root.path().join(".env"), "# comment\nOTHER=1\n").unwrap();
+        let current = load(root.path(), &config).unwrap();
+        let saved = save_accelerator(root.path(), &config, &current.revision, "cpu", "").unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+        assert_eq!(fs::read_to_string(&config).unwrap(), source);
+        assert_eq!(
+            fs::read_to_string(root.path().join(".env")).unwrap(),
+            "# comment\nOTHER=1\nPK_TEST_ACC_BOUND=\"cpu\"\n"
+        );
+
+        // A stale revision writes nothing.
+        let error =
+            save_accelerator(root.path(), &config, &current.revision, "auto", "").unwrap_err();
+        assert!(error.to_string().contains("changed on disk"), "{error}");
+
+        // Invalid inputs are rejected before anything is read.
+        for bad in ["", "AUTO", "cu128", "rocm6"] {
+            assert!(save_accelerator(root.path(), &config, &saved.revision, bad, "").is_err());
+        }
+        for bad in [
+            "10.3",
+            "10.3.0.1",
+            "a.b.c",
+            "10.3.0;rm",
+            "1000.0.0",
+            "-1.0.0",
+        ] {
+            let error =
+                save_accelerator(root.path(), &config, &saved.revision, "auto", bad).unwrap_err();
+            assert!(error.to_string().contains("GFX"), "{bad}: {error}");
+        }
+        if !cfg!(target_os = "macos") {
+            assert!(save_accelerator(root.path(), &config, &saved.revision, "mps", "").is_err());
+        }
+
+        // An ordinary save still works and keeps the accelerator.
+        let mut update = unchanged_update(&saved);
+        update.performance.loader_concurrency += 1;
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+    }
+
+    #[test]
+    fn accelerator_save_writes_literal_or_inserts_missing_key() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace("\"${PANOPTIKON_ACCELERATOR:-auto}\"", "\"auto\"");
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        let saved = save_accelerator(root.path(), &config, &current.revision, "cpu", "").unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+        let text = fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            text,
+            source.replace("accelerator = \"auto\"", "accelerator = \"cpu\"")
+        );
+        assert!(!root.path().join(".env").exists());
+
+        let source = fixture().replace("accelerator = \"${PANOPTIKON_ACCELERATOR:-auto}\"", "");
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert_eq!(current.accelerator.value, "auto");
+        let saved = save_accelerator(root.path(), &config, &current.revision, "cpu", "").unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+        assert!(
+            fs::read_to_string(&config)
+                .unwrap()
+                .starts_with("# Panoptikon Server configuration")
+        );
+    }
+
+    #[test]
+    fn accelerator_save_rejects_unsafe_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        for source in [
+            // The variable also binds another setting.
+            fixture()
+                .replace(
+                    "${PANOPTIKON_ACCELERATOR:-auto}",
+                    "${PK_TEST_ACC_ALIAS:-auto}",
+                )
+                .replace("port = 6342", "port = \"${PK_TEST_ACC_ALIAS:-6342}\""),
+            // Bound to the GFX override itself.
+            fixture().replace(
+                "${PANOPTIKON_ACCELERATOR:-auto}",
+                "${HSA_OVERRIDE_GFX_VERSION:-auto}",
+            ),
+            // A partial template.
+            fixture().replace(
+                "${PANOPTIKON_ACCELERATOR:-auto}",
+                "${PK_TEST_ACC_ALIAS:-au}to",
+            ),
+        ] {
+            fs::write(&config, &source).unwrap();
+            let current = load(root.path(), &config).unwrap();
+            assert!(
+                save_accelerator(root.path(), &config, &current.revision, "cpu", "").is_err(),
+                "{source}"
+            );
+            assert_eq!(fs::read_to_string(&config).unwrap(), source);
+            assert!(!root.path().join(".env").exists());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gfx_override_is_set_and_cleared_in_dotenv() {
+        if std::env::var_os(GFX_OVERRIDE_VARIABLE).is_some() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace(
+            "${PANOPTIKON_ACCELERATOR:-auto}",
+            "${PK_TEST_ACC_GFX:-auto}",
+        );
+        fs::write(&config, &source).unwrap();
+        fs::write(root.path().join(".env"), "# comment\nOTHER=1\n").unwrap();
+        let current = load(root.path(), &config).unwrap();
+        let saved =
+            save_accelerator(root.path(), &config, &current.revision, "rocm", " 10.3.0 ").unwrap();
+        assert_eq!(saved.gfx_override, "10.3.0");
+        assert_eq!(saved.accelerator.value, "rocm");
+        let dotenv = fs::read_to_string(root.path().join(".env")).unwrap();
+        assert!(dotenv.starts_with("# comment\nOTHER=1\n"), "{dotenv}");
+        assert!(
+            dotenv.contains("HSA_OVERRIDE_GFX_VERSION=\"10.3.0\""),
+            "{dotenv}"
+        );
+
+        let saved = save_accelerator(root.path(), &config, &saved.revision, "rocm", "").unwrap();
+        assert_eq!(saved.gfx_override, "");
+        assert_eq!(
+            fs::read_to_string(root.path().join(".env")).unwrap(),
+            "# comment\nOTHER=1\nPK_TEST_ACC_GFX=\"rocm\"\n"
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), source);
+
+        // A TOML setting bound to the override variable blocks changing it.
+        let aliased = source.replace(
+            "port = 6342",
+            "port = \"${HSA_OVERRIDE_GFX_VERSION:-6342}\"",
+        );
+        fs::write(&config, &aliased).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert!(
+            save_accelerator(root.path(), &config, &current.revision, "rocm", "11.0.0").is_err()
+        );
     }
 
     #[test]

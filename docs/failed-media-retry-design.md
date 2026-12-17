@@ -334,8 +334,14 @@ Adopted from PR #25 (its best part), reworked onto the ledger:
   - some successes → normal completion (unchanged);
   - all attempted failed, all input-side → **complete with warning**
     ("N items failed on input media"), `data_log` finishes normally;
-  - all attempted failed, any non-input → hard fail with the existing
-    "check the inference server" error, log row left unfinished.
+  - all attempted failed, any non-input → hard fail, log row left unfinished.
+
+Partial jobs and jobs that fail this last check direct users to **Failed
+Files → Job Errors**. The tab reads `job_failures` with its own offset and
+count. It includes a worker's transient refusal when an input exceeds
+available memory. A transient slot holds back the whole item's results
+until a later run can process it. Recording the reason here never puts
+the file on the skip list.
 - `data_log` gains an `input_errors INTEGER NOT NULL DEFAULT 0` column
   (migration) so job history shows "errors: 12 (9 input)" — per-job audit
   without a join.
@@ -363,8 +369,8 @@ Three changes, none of which touch the ledger's rule:
    `InferenceFailure` the job matches on. The items in a died-on request were
    never attempted, so `run_item_inference` re-submits that item's work
    **once**; the next predict is what respawns the worker, so there is nothing
-   to wait for. One retry per item per job, so a job of N items can cost at
-   most 2N requests however many times the worker dies. A model that fails to
+   to wait for. Each item gets at most two whole-item attempts per job.
+   Each attempt can involve several chunks and transport retries. A model that fails to
    *load* surfaces as a load failure, not a death, so this cannot spin.
 
    **That one-shot budget now covers every way an item's work is left undone,
@@ -482,6 +488,16 @@ multi-unit chunk re-submits its units one at a time, once, and a unit that
 still fails alone fails the whole item transiently rather than writing partial
 data (an unclassified failure leaves the item selectable, so it is reprocessed
 in full next run).
+
+Failures eligible for whole-item re-queue skip isolation. This includes
+incomplete requests and body-budget refusals. If isolation for another
+failure encounters HTTP 413 on a single input, it records the same
+`resource` verdict as a single-input request refused outright.
+
+HTTP 504 skips isolation and re-queue. The proxy may have given up while
+the inference server was still processing the original request. Sending
+each input again could duplicate all that work. The item stays eligible
+for a later run and the job records the timeout.
 
 *Partial typed failures.* **All-`input` partials proceed**: an item where only
 some inputs came back as typed slots, *and every one of those slots is class

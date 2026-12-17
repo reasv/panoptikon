@@ -307,6 +307,8 @@ pub struct OomClass {
     /// `"typed_exception"`, `"message_pattern"` or `"marker"`.
     pub source: String,
     pub exception: String,
+    /// A confirmed host allocation failure, even on a discrete GPU.
+    pub host_ram: bool,
     /// Corroborates a message-pattern match.
     pub free_mb_at_failure: Option<u64>,
     pub device: String,
@@ -544,6 +546,17 @@ impl fmt::Display for DeathAttribution {
 }
 
 impl WorkerDeath {
+    /// An external SIGKILL can be a kernel memory kill. Windows reports
+    /// STATUS_NO_MEMORY or STATUS_COMMITMENT_LIMIT instead.
+    pub(super) fn possible_memory_kill(&self) -> bool {
+        !self.attribution.killed_by_gateway()
+            && (self.signal == Some(9)
+                || self
+                    .status
+                    .and_then(|status| status.code())
+                    .is_some_and(|code| matches!(code as u32, 0xC000_0017 | 0xC000_012D)))
+    }
+
     fn status_text(&self) -> String {
         match self.status {
             Some(status) => status.to_string(),
@@ -1534,9 +1547,7 @@ impl Worker {
         }
     }
 
-    /// The recorded death, if this worker has died. Test hook: production
-    /// reads a death through the WARN line or [`Self::reap_if_exited`].
-    #[cfg(test)]
+    /// The recorded death, including the attribution before our own signals.
     pub(crate) fn last_death(&self) -> Option<&WorkerDeath> {
         self.death.as_ref()
     }
@@ -1904,6 +1915,7 @@ impl OomClass {
         Some(Self {
             source: field_string(map, "source")?,
             exception: field_string(map, "exception").unwrap_or_default(),
+            host_ram: field_bool(map, "host_ram"),
             free_mb_at_failure: field_u64(map, "free_mb_at_failure"),
             device: field_string(map, "device").unwrap_or_default(),
         })
@@ -1919,6 +1931,10 @@ fn field_bool(map: &[(Value, Value)], key: &str) -> bool {
 fn encode_grant(grant: &Grant) -> Value {
     Value::Map(vec![
         (Value::from("unit_budget"), Value::from(grant.unit_budget)),
+        (
+            Value::from("max_input_units"),
+            grant.max_input_units.map_or(Value::Nil, Value::from),
+        ),
         (Value::from("mb"), Value::from(grant.mb)),
         (Value::from("unit"), Value::from(grant.unit.as_str())),
         (
@@ -1949,6 +1965,7 @@ fn encode_grant(grant: &Grant) -> Value {
         ),
         (Value::from("fixed_mb"), Value::from(grant.fixed_mb)),
         (Value::from("ram_mb"), Value::from(grant.ram_mb)),
+        (Value::from("ram_fixed_mb"), Value::from(grant.ram_fixed_mb)),
         (
             Value::from("ram_reserve_mb"),
             Value::from(grant.ram_reserve_mb),
@@ -2170,6 +2187,7 @@ mod tests {
     fn item_grant(unit_budget: u64) -> Grant {
         Grant {
             unit_budget,
+            max_input_units: None,
             mb: 1024,
             unit: super::super::cost::CostUnit::Item,
             aggregation: super::super::cost::CostAggregation::Count,
@@ -2179,6 +2197,7 @@ mod tests {
             squeezed: false,
             fixed_mb: 0,
             ram_mb: 0,
+            ram_fixed_mb: 0,
             ram_reserve_mb: 0,
             keep_pool: false,
         }
@@ -2506,6 +2525,34 @@ mod tests {
         worker.shutdown().await.expect("graceful shutdown");
     }
 
+    #[tokio::test]
+    async fn host_allocator_failure_reaches_the_ledger_on_both_channels() {
+        use super::super::ledger::{ErrorFrameOom, message_oom_tier};
+        let mut worker = loaded("test/cpualloc", "cpu_alloc_oom_test").await;
+        let err = worker
+            .predict(&one(json!(1)), Some(&item_grant(4)), None)
+            .await
+            .expect_err("the fixture fails every allocation");
+        let message = &err.downcast_ref::<WorkerError>().unwrap().message;
+        assert_eq!(
+            message_oom_tier(message),
+            Some(ErrorFrameOom::HostRam),
+            "{message}"
+        );
+        let telemetry = worker.telemetry();
+        let batch = telemetry
+            .lock()
+            .unwrap()
+            .measurements()
+            .last()
+            .unwrap()
+            .measurement
+            .clone();
+        assert_eq!(batch.items, Some(1));
+        assert!(batch.oom && batch.oom_class.unwrap().host_ram);
+        worker.shutdown().await.unwrap();
+    }
+
     /// The negative-sample path end to end: a granted window whose second GPU
     /// batch OOMs fails as a whole while the worker stays alive, and still
     /// reports both measurements on the error frame, the failing one flagged
@@ -2655,6 +2702,7 @@ mod tests {
         {
             // The hook SIGKILLs, the shape an out-of-memory kill takes.
             assert_eq!(death.signal, Some(9), "{death}");
+            assert!(death.possible_memory_kill());
             assert!(!death.core_dumped);
         }
         // Already gone and reapable when the fatal path reached it, so the
@@ -2684,6 +2732,7 @@ mod tests {
             .expect("the desync poisoned the worker, which is a recorded death");
         assert_eq!(death.attribution, DeathAttribution::StillRunning, "{death}");
         assert!(death.attribution.killed_by_gateway());
+        assert!(!death.possible_memory_kill());
         #[cfg(unix)]
         assert_eq!(death.signal, Some(9), "our SIGKILL, in the status: {death}");
     }
@@ -3331,6 +3380,7 @@ mod tests {
     fn the_grant_states_the_models_per_item_caps() {
         let grant = |canvas_pixels, max_tokens| Grant {
             unit_budget: 8,
+            max_input_units: None,
             mb: 512,
             unit: super::super::cost::CostUnit::Pixel,
             aggregation: super::super::cost::CostAggregation::Sum,
@@ -3340,6 +3390,7 @@ mod tests {
             squeezed: false,
             fixed_mb: 0,
             ram_mb: 0,
+            ram_fixed_mb: 0,
             ram_reserve_mb: 0,
             keep_pool: false,
         };
@@ -3372,8 +3423,10 @@ mod tests {
         // The fixed part of the price, the host RAM a window may take, the
         // reserve its clamp keeps and whether it keeps its pool.
         let encoded = encode_grant(&Grant {
+            max_input_units: Some(0),
             fixed_mb: 35,
             ram_mb: 4_100,
+            ram_fixed_mb: 800,
             ram_reserve_mb: 6_553,
             keep_pool: true,
             ..grant(None, None)
@@ -3381,7 +3434,9 @@ mod tests {
         let Value::Map(map) = &encoded else {
             panic!("a grant encodes as a map, got {encoded:?}");
         };
+        assert_eq!(map_get(map, "max_input_units"), Some(&Value::from(0u64)));
         assert_eq!(map_get(map, "fixed_mb"), Some(&Value::from(35u64)));
+        assert_eq!(map_get(map, "ram_fixed_mb"), Some(&Value::from(800u64)));
         assert_eq!(map_get(map, "ram_mb"), Some(&Value::from(4_100u64)));
         assert_eq!(map_get(map, "ram_reserve_mb"), Some(&Value::from(6_553u64)));
         assert_eq!(map_get(map, "keep_pool"), Some(&Value::Boolean(true)));

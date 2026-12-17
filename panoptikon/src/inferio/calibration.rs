@@ -13,6 +13,7 @@
 //! are debounced ([`WRITE_DEBOUNCE`]) and run on a blocking thread.
 
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, Weak};
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
 use super::cost::{CostAggregation, CostDimension, DEFAULT_EPOCH};
-use super::ledger::FitSample;
+use super::ledger::{FitSample, push_fit_sample};
 use super::registry::Registry;
 
 /// File format version. A file with any other schema is ignored whole (no
@@ -117,6 +118,16 @@ pub struct CalibrationProfile {
     pub knee_rate_units: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub knee_rates: Vec<f64>,
+    /// Host RAM growth above a discrete GPU worker's baseline, in parallel
+    /// arrays. Also keep the two first-batch terms needed to reprice it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ram_units: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ram_delta_mb: Vec<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ram_startup_mb: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ram_first_units: u64,
     /// The fit sample ring as parallel arrays: `sample_units[i]` units
     /// allocated `sample_delta_mb[i]` MiB over `allocated_at_load`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -175,6 +186,10 @@ impl CalibrationProfile {
         self.knee_retest_after = 0;
         self.knee_rate_units.clear();
         self.knee_rates.clear();
+        self.ram_units.clear();
+        self.ram_delta_mb.clear();
+        self.ram_startup_mb = 0;
+        self.ram_first_units = 0;
         self.sample_units.clear();
         self.sample_delta_mb.clear();
     }
@@ -227,6 +242,28 @@ impl CalibrationProfile {
             samples.drain(..samples.len() - SAMPLE_RING);
         }
         samples
+    }
+
+    /// Host RAM evidence stays local to the same build. The caller also
+    /// checks the full profile key, including the exact torch version.
+    fn ram_evidence(&self, generator: &str) -> RamEvidence {
+        if generator.is_empty()
+            || self.generator != generator
+            || self.ram_units.len() != self.ram_delta_mb.len()
+        {
+            return RamEvidence::default();
+        }
+        let mut ring = VecDeque::new();
+        for (&units, &delta_mb) in self.ram_units.iter().zip(&self.ram_delta_mb) {
+            if units > 0 && delta_mb > 0 {
+                push_fit_sample(&mut ring, FitSample { units, delta_mb });
+            }
+        }
+        RamEvidence {
+            ring,
+            startup_mb: self.ram_startup_mb,
+            first_units: self.ram_first_units,
+        }
     }
 
     /// Zero a negative or non-finite slope/residual (TOML cannot hold
@@ -292,6 +329,15 @@ pub struct TrialCadence {
     pub retest_after: u32,
 }
 
+/// Host RAM cost inputs shared by replicas. Each replica still measures
+/// its own resident set at load and after every batch.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RamEvidence {
+    pub ring: VecDeque<FitSample>,
+    pub startup_mb: u64,
+    pub first_units: u64,
+}
+
 /// What a matched profile seeds in the ledger.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileSeed {
@@ -306,6 +352,7 @@ pub struct ProfileSeed {
     /// An unfinished trial's observations, `(units, units/sec)`. Empty
     /// unless `local`.
     pub knee_rates: Vec<(u64, f64)>,
+    pub ram: RamEvidence,
     /// True only for an entry from the local store.
     pub local: bool,
     /// Whether the fit fields came from a local entry; differs from `local`
@@ -346,6 +393,7 @@ pub struct ProfileUpdate {
     /// An unfinished trial's observations, `(units, units/sec)`; replaces
     /// the stored ones.
     pub knee_rates: Vec<(u64, f64)>,
+    pub ram: RamEvidence,
     pub max_units_measured: u64,
     pub local_samples: u32,
     pub ring: Vec<FitSample>,
@@ -716,6 +764,10 @@ impl CalibrationStore {
                 knee_retest_after: update.knee_trials.retest_after,
                 knee_rate_units: update.knee_rates.iter().map(|(units, _)| *units).collect(),
                 knee_rates: update.knee_rates.iter().map(|(_, rate)| *rate).collect(),
+                ram_units: Vec::new(),
+                ram_delta_mb: Vec::new(),
+                ram_startup_mb: update.ram.startup_mb,
+                ram_first_units: update.ram.first_units,
                 samples: update.samples.min(u32::MAX as usize) as u32,
                 residual_mb: update.residual_mb,
                 measured_at: now_rfc3339(),
@@ -730,6 +782,23 @@ impl CalibrationStore {
                 .local
                 .iter_mut()
                 .find(|existing| existing.same_entry(&profile));
+            // Cards sharing an architecture can update the same row. Keep
+            // the larger peaks and first-batch terms even when one replica
+            // has yet to report host RAM. Never relabel another build's data.
+            let prior = slot
+                .as_ref()
+                .map(|old| old.ram_evidence(&profile.generator))
+                .unwrap_or_default();
+            profile.ram_startup_mb = profile.ram_startup_mb.max(prior.startup_mb);
+            profile.ram_first_units = profile.ram_first_units.max(prior.first_units);
+            let mut ram = prior.ring;
+            for sample in update.ram.ring {
+                if sample.units > 0 && sample.delta_mb > 0 {
+                    push_fit_sample(&mut ram, sample);
+                }
+            }
+            (profile.ram_units, profile.ram_delta_mb) =
+                ram.into_iter().map(|s| (s.units, s.delta_mb)).unzip();
             match slot {
                 Some(slot) => {
                     // Merge: monotone quantities take the maximum, so GPUs
@@ -945,6 +1014,11 @@ impl CalibrationProfiles for CalibrationStore {
                 let rates = profile.knee_rates.iter().copied();
                 profile.knee_rate_units.iter().copied().zip(rates).collect()
             },
+            ram: if state.local_loaded && best.local && best.exact_torch {
+                best.profile.ram_evidence(&self.env.generator)
+            } else {
+                RamEvidence::default()
+            },
             local: best.local,
             fit_is_local: donor.is_some_and(|donor| donor.local),
             exact_torch: best.exact_torch,
@@ -984,7 +1058,7 @@ pub struct KnownProfile {
 
 /// Add a `calibration` object to every priced inference id of a `/metadata`
 /// body, for the default GPU. Nothing is added without a GPU inventory; with
-/// no `arch` yet (MPS and CPU before their first load), every id reads
+/// no host-reported `arch` (for example on CPU), every id reads
 /// `uncalibrated`. Figures come from the store, not the live ledger (see
 /// `/health` for the fit in force); a registry-declared `calibration` key is
 /// overwritten.
@@ -1279,6 +1353,7 @@ mod tests {
             knee_units: None,
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             max_units_measured: 1024,
             local_samples: 12,
             ring: (1..=4).map(|k| sample(k * 8)).collect(),
@@ -2106,22 +2181,20 @@ sample_delta_mb = [80, 160]
             waited += Duration::from_millis(20);
         }
         assert!(path.exists(), "the first update reaches disk");
-        assert!(fs::read_to_string(&path).unwrap().contains("0.79"));
+        let on_disk = || read_file(&path).unwrap()[0].slope_mb_per_unit;
+        approx(on_disk(), 0.79);
 
         // The next one is inside the debounce window: in memory now, on disk
         // later.
         store.record(update("clip/vit", "fp16", 0.5));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            !fs::read_to_string(&path).unwrap().contains("0.5"),
-            "the second update is still behind the debounce"
-        );
+        approx(on_disk(), 0.79);
         // ...but it is what the ledger reads back.
         approx(lookup(&store, "clip/vit").unwrap().slope_mb_per_unit, 0.5);
 
         // Shutdown does not wait out the debounce.
         CalibrationProfiles::flush(store.as_ref());
-        assert!(fs::read_to_string(&path).unwrap().contains("0.5"));
+        approx(on_disk(), 0.5);
     }
 
     fn registry_with(toml: &str) -> (Registry, tempfile::TempDir) {
@@ -2360,6 +2433,79 @@ sample_delta_mb = [80, 160]
             .lookup(&query("clip/vit", Some("2.7.1+cu128"), Some("unstated")))
             .expect("the sentinel keys like any other dtype");
         assert!(seed.local);
+    }
+
+    #[test]
+    fn host_ram_evidence_requires_the_same_local_build_and_exact_key() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || store(root.path());
+        let ram = RamEvidence {
+            ring: [sample(4), sample(8)].into(),
+            startup_mb: 700,
+            first_units: 2,
+        };
+        let row = || update("clip/vit", "fp16", 0.79);
+        open().record(ProfileUpdate {
+            ram: ram.clone(),
+            ..row()
+        });
+        // A second card of the same architecture hasn't measured host RAM.
+        open().record(row());
+        let current = open();
+        assert_eq!(lookup(&current, "clip/vit").unwrap().ram, ram);
+        let mut key = query("clip/vit", Some("2.7.2+cu128"), Some("fp16"));
+        assert_eq!(current.lookup(&key).unwrap().ram, RamEvidence::default());
+        key.arch = "sm_90";
+        assert!(current.lookup(&key).is_none());
+
+        let path = root.path().join("data/inferio/calibration.toml");
+        write_shipped(
+            root.path(),
+            "baseline.toml",
+            &fs::read_to_string(&path).unwrap(),
+        );
+        let newer = store_with_env(
+            root.path(),
+            StoreEnv {
+                generator: "panoptikon newer".to_owned(),
+                ..env()
+            },
+        );
+        assert_eq!(
+            lookup(&newer, "clip/vit").unwrap().ram,
+            RamEvidence::default()
+        );
+        // A GPU-only update from a newer build can't relabel stale RAM evidence.
+        newer.record(row());
+        assert_eq!(
+            lookup(&newer, "clip/vit").unwrap().ram,
+            RamEvidence::default()
+        );
+        assert!(!fs::read_to_string(&path).unwrap().contains("ram_"));
+        fs::remove_file(path).unwrap();
+        let shipped = lookup(&open(), "clip/vit").unwrap();
+        assert!(!shipped.local);
+        assert_eq!(shipped.ram, RamEvidence::default());
+    }
+
+    #[test]
+    fn stored_host_ram_keeps_only_bounded_positive_peaks_from_paired_arrays() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        store.record(update("clip/vit", "fp16", 0.79));
+        let mut profile = store.local_entries().remove(0);
+        let generator = env().generator;
+        assert_eq!(profile.ram_evidence(&generator), RamEvidence::default());
+        profile.ram_units = vec![0, 4, 8, 4];
+        profile.ram_delta_mb = vec![12, 40, 0];
+        assert_eq!(profile.ram_evidence(&generator), RamEvidence::default());
+        profile.ram_delta_mb.push(20);
+        assert_eq!(profile.ram_evidence(&generator).ring, [sample(4)]);
+        profile.ram_units = (1..=SAMPLE_RING as u64 + 1).collect();
+        profile.ram_delta_mb = profile.ram_units.clone();
+        let ring = profile.ram_evidence(&generator).ring;
+        assert_eq!(ring.len(), SAMPLE_RING);
+        assert_eq!(ring[0].units, 2);
     }
 
     /// The working size is read back by the next run and, like the anchor,

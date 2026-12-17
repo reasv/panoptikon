@@ -148,6 +148,25 @@ impl ManagedPython {
 /// `inferio` subcommand starting together), relative to the CWD.
 const SETUP_LOCK_PATH: &str = "runtime/setup.lock";
 
+/// Explicit re-setup must bypass both sentinel reuse and convergence skipping.
+/// Recheck the effective configuration after acquiring the Server root lock.
+pub(crate) fn desktop_setup_options(
+    local: &crate::config::InferenceLocalConfig,
+    selected: Accelerator,
+) -> Result<SetupOptions> {
+    if !local.enabled || local.python.is_some() || !local.python_env.auto_setup {
+        bail!("Desktop setup requires managed local inference with auto_setup enabled");
+    }
+    if selected != local.python_env.accelerator {
+        bail!("accelerator changed or is overridden by the launch environment");
+    }
+    Ok(SetupOptions {
+        accelerator: Some(selected),
+        force: false,
+        skip_if_converged: false,
+    })
+}
+
 /// Options for one setup run (`panoptikon setup [--accelerator ...]
 /// [--force]`, or the startup auto-trigger with defaults).
 pub struct SetupOptions {
@@ -645,6 +664,19 @@ struct DetectionProbes {
     kfd_gpus: Vec<String>,
     /// `HSA_OVERRIDE_GFX_VERSION` is set: any GPU can run the wheel's kernels.
     gfx_override: bool,
+}
+
+/// CPU selected despite a KFD GPU. Never suggest an override for a
+/// supported GPU, an explicit CPU selection, or a higher-priority backend.
+pub(crate) fn unsupported_rocm_gpu() -> bool {
+    unsupported_kfd_target(&DetectionProbes::gather())
+}
+
+fn unsupported_kfd_target(probes: &DetectionProbes) -> bool {
+    probes.os == "linux"
+        && probes.arch == "x86_64"
+        && !probes.kfd_gpus.is_empty()
+        && decide_accelerator(probes).0 == Accelerator::Cpu
 }
 
 impl DetectionProbes {
@@ -1353,6 +1385,24 @@ mod tests {
     /// (even with stray GPU evidence), any NVIDIA probe wins CUDA, ROCm
     /// evidence only counts on x86_64 Linux, and no evidence means CPU.
     #[test]
+    fn desktop_setup_is_explicit_non_destructive_and_rechecks_policy() {
+        let mut local = crate::config::InferenceLocalConfig::default();
+        local.enabled = true;
+        let options = desktop_setup_options(&local, Accelerator::Auto).unwrap();
+        assert_eq!(options.accelerator, Some(Accelerator::Auto));
+        assert!(!options.skip_if_converged && !options.force);
+        assert!(desktop_setup_options(&local, Accelerator::Cpu).is_err());
+        local.python = Some("custom".into());
+        assert!(desktop_setup_options(&local, Accelerator::Auto).is_err());
+        local.python = None;
+        local.python_env.auto_setup = false;
+        assert!(desktop_setup_options(&local, Accelerator::Auto).is_err());
+        local.python_env.auto_setup = true;
+        local.enabled = false;
+        assert!(desktop_setup_options(&local, Accelerator::Auto).is_err());
+    }
+
+    #[test]
     fn accelerator_decision_table() {
         // macOS: always PyPI wheels, which on Apple Silicon carry Metal.
         let mut mac = probes("macos");
@@ -1403,6 +1453,7 @@ mod tests {
         // An iGPU the wheel has no kernels for stays on the CPU, and the
         // logged evidence names its target, with ROCm installed or not.
         linux.kfd_gpus = vec!["gfx1036".into()];
+        assert!(unsupported_kfd_target(&linux));
         let (accelerator, evidence) = decide_accelerator(&linux);
         assert_eq!(accelerator, Accelerator::Cpu);
         assert!(evidence.contains("gfx1036"), "{evidence}");
@@ -1415,6 +1466,7 @@ mod tests {
         // Unless the gfx override makes it run the wheel's kernels.
         linux.kfd_gpus = vec!["gfx1031".into()];
         linux.gfx_override = true;
+        assert!(!unsupported_kfd_target(&linux));
         assert_eq!(decide_accelerator(&linux).0, Accelerator::Rocm);
         linux.kfd_gpus.clear();
         assert_eq!(decide_accelerator(&linux).0, Accelerator::Cpu);

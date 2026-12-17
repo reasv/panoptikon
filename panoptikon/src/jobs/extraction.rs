@@ -409,6 +409,8 @@ struct PreparedItem {
 
 #[derive(Default)]
 struct JobCounters {
+    /// Items the job set out to process.
+    total: i64,
     processed: i64,
     image_files: i64,
     video_files: i64,
@@ -531,9 +533,12 @@ enum JobFailure {
     Systemic,
 }
 
-/// The reason a systemically failed job both stores and returns.
+// A transient slot can be a memory refusal from a healthy worker.
+// The recorded item errors explain what happened without guessing a cause.
+const JOB_ERROR_HINT: &str = "See Failed Files → Job Errors for details.";
+
 fn systemic_failure_reason(errors: i64) -> String {
-    format!("All {errors} attempted items failed; check the inference server")
+    format!("All {errors} attempted items failed. {JOB_ERROR_HINT}")
 }
 
 /// Attempted items with no result and no media verdict; any make it partial.
@@ -735,6 +740,28 @@ async fn finalize_finished_job(
     .await;
 }
 
+/// Ordinary item errors are already counted by process_item. A task that
+/// never returned may have bypassed those counters. Drain its siblings before
+/// finalizing the failed job so their writes and counts are preserved.
+async fn finish_item_tasks(mut tasks: tokio::task::JoinSet<()>) -> ApiResult<()> {
+    let mut failure = None;
+    while let Some(result) = tasks.join_next().await {
+        if let Err(err) = result
+            && failure.is_none()
+        {
+            let cause = if err.is_panic() {
+                "panicked"
+            } else {
+                "was cancelled"
+            };
+            failure = Some(ApiError::internal(format!(
+                "An extraction item task {cause}. Check the server logs and rerun the job."
+            )));
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 /// Writes the record of a job that stopped early, with the `failed` outcome.
 async fn finalize_unfinished_job(
     index_db: &str,
@@ -875,7 +902,10 @@ async fn run_extraction_job_inner(
     })
     .await?;
 
-    let counters = Arc::new(Mutex::new(JobCounters::default()));
+    let counters = Arc::new(Mutex::new(JobCounters {
+        total: total_remaining,
+        ..JobCounters::default()
+    }));
     let abort = Arc::new(JobAbort::default());
     // From here on the job owns a `data_log` row, and every way out finalizes
     // it: the block's result on both paths, and the drop guard on cancellation.
@@ -1023,7 +1053,7 @@ async fn run_extraction_job_inner(
         }
         drop(dispatched);
 
-        while tasks.join_next().await.is_some() {}
+        finish_item_tasks(tasks).await?;
 
         let mut count_conn = open_index_db_read(&job.index_db, &job.user_data_db).await?;
         run_compiled_count(&mut count_conn, &compiled_count.sql, &compiled_count.params).await
@@ -1075,16 +1105,16 @@ async fn run_extraction_job_inner(
         let unsettled = unsettled_failures(guard.errors, guard.input_errors);
         let partial_reason = if failure == JobFailure::None && !abort.is_set() && unsettled > 0 {
             let mut reason = format!(
-                "{unsettled} of {} attempted items could not be processed and are still owed",
+                "{unsettled} of {} attempted items could not be processed and remain eligible for retry",
                 guard.processed
             );
             if guard.requeued_items > 0 {
                 reason.push_str(&format!(
-                    " ({} were re-queued after a predict that never reached a model)",
+                    " ({} items were re-queued across the job)",
                     guard.requeued_items
                 ));
             }
-            Some(reason)
+            Some(format!("{reason}. {JOB_ERROR_HINT}"))
         } else {
             None
         };
@@ -1880,8 +1910,8 @@ enum InferenceRecovery {
     Fail,
 }
 
-/// The recovery policy. One re-submission per item, so a job of N items costs
-/// at most 2N requests. Untyped failures earn nothing.
+/// One whole-item re-submission per job. Each attempt can span multiple
+/// chunks and transport retries. Untyped failures earn nothing.
 fn classify_item_failure(err: &anyhow::Error, already_requeued: bool) -> InferenceRecovery {
     let Some(failure) = inference_failure(err) else {
         return InferenceRecovery::Fail;
@@ -1904,7 +1934,7 @@ fn requeue_summary(
     failure: JobFailure,
 ) -> String {
     let head =
-        format!("{requeued} items were re-queued after a predict that never reached a model");
+        format!("{requeued} items were re-queued after a prediction failed to return a result");
     match (abort_reason, failure) {
         (Some(reason), _) => format!("{head}; the job was then aborted: {reason}"),
         (None, JobFailure::Systemic) => format!(
@@ -2063,7 +2093,16 @@ async fn predict_units(
     inputs: &[InferenceInput],
 ) -> anyhow::Result<PredictResponse> {
     let permits = unit_slots.acquire(inputs.len() as u32).await?;
-    let inference_span = counters.lock().await.inference_time.start();
+    let (inference_span, remaining) = {
+        let counters = counters.lock().await;
+        // Include this item. Once the live query outgrows the initial count,
+        // the job no longer knows how many items remain.
+        let remaining = counters.total - counters.processed;
+        (
+            counters.inference_time.start(),
+            (remaining > 0).then_some(remaining as u64),
+        )
+    };
     let response = pool
         .predict(
             setter_name,
@@ -2073,6 +2112,7 @@ async fn predict_units(
             max_batch,
             // Batch jobs opt out of lazy prewarming (design doc §8).
             Some(false),
+            remaining,
             inputs,
         )
         .await;
@@ -2167,13 +2207,14 @@ fn oversize_input_verdict(err: &anyhow::Error) -> Option<ApiError> {
         .map(|oversize| ApiError::resource(oversize.to_string()))
 }
 
-/// Whether a failure says nothing about any single work unit (worker death,
-/// load cooldown, transport), so isolating the chunk would only repeat it.
+/// A failure eligible for whole-item requeue or a load cooldown says
+/// nothing about any single input. After a gateway timeout the server may still be processing
+/// the original request, so splitting it would duplicate that work.
 fn is_unit_agnostic_failure(err: &anyhow::Error) -> bool {
     inference_failure(err).is_some_and(|failure| {
-        failure.is_worker_death()
+        failure.warrants_resubmission()
             || failure.is_load_cooldown()
-            || failure.transport_phase().is_some()
+            || failure.is_gateway_timeout()
     })
 }
 
@@ -2213,6 +2254,14 @@ where
                     "isolation pass aborted; discarding the units that had \
                      already succeeded"
                 );
+            })
+            .map_err(|err| {
+                if is_request_too_large(&err) {
+                    let reason = oversize_reason(&err, input);
+                    err.context(OversizeInput(reason))
+                } else {
+                    err
+                }
             })
             .with_context(|| format!("input {index} failed on its own too"))?;
         desired_in_flight_items = response.desired_in_flight_items.or(desired_in_flight_items);
@@ -2960,11 +3009,13 @@ mod tests {
     /// nothing was parsed. The chunk is halved and both halves are sent, so
     /// no item is charged for a body this end built too big — and an input
     /// still refused alone fails once, with the limit named. The same holds
-    /// for an untyped 413, which is a reverse proxy's body limit.
+    /// for an untyped 413, which is a reverse proxy's body limit. Each half
+    /// carries the job's count unless the job has outgrown its initial count.
     #[tokio::test]
     async fn a_413_splits_the_chunk_and_an_oversize_input_fails_alone() {
         use crate::config::InferenceEndpointConfig;
         use axum::Router;
+        use axum::extract::RawQuery;
         use axum::routing::post;
         use std::sync::Mutex as StdMutex;
 
@@ -2993,12 +3044,21 @@ mod tests {
             let handler_seen = Arc::clone(&seen);
             let app = Router::new().route(
                 "/api/inference/predict/{group}/{model}",
-                post(move |body: axum::body::Bytes| {
+                post(move |RawQuery(query): RawQuery, body: axum::body::Bytes| {
                     let seen = Arc::clone(&handler_seen);
                     async move {
                         let ids = ids_in(&body);
+                        let query = query.unwrap_or_default();
+                        let remaining = query
+                            .split('&')
+                            .find_map(|p| p.strip_prefix("remaining_items="));
+                        assert_eq!(remaining, typed.then_some("8"));
                         seen.lock().unwrap().push(ids.len());
                         let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
+                        // A generic batch rejection takes the isolation path.
+                        if accepts == 0 && ids.len() > 1 {
+                            return (axum::http::StatusCode::BAD_REQUEST, json, "{}".to_owned());
+                        }
                         if ids.len() > accepts && !typed {
                             return (
                                 axum::http::StatusCode::PAYLOAD_TOO_LARGE,
@@ -3055,9 +3115,13 @@ mod tests {
             )
         };
         let budget = Arc::new(UnitBudget::new(1_000));
-        let counters = Arc::new(Mutex::new(JobCounters::default()));
+        let counters = Arc::new(Mutex::new(JobCounters {
+            total: 10,
+            ..Default::default()
+        }));
 
         for typed in [true, false] {
+            counters.lock().await.processed = if typed { 2 } else { 12 };
             // Eight inputs, one chunk, a server that takes two: 8 -> 4,4 -> 2,2.
             let (base_url, seen) = spawn(2, typed).await;
             let inputs: Vec<_> = (0..8).map(|id| input(id, 16)).collect();
@@ -3124,6 +3188,28 @@ mod tests {
                 InferenceRecovery::Fail,
                 "re-submitting the same bytes is not a recovery"
             );
+            // The same input refused during isolation gets the same verdict.
+            let (base_url, seen) = spawn(0, typed).await;
+            let isolated = run_chunked_inference(
+                "group/model",
+                &pool(base_url),
+                &budget,
+                8,
+                None,
+                &inputs[..2],
+                &counters,
+            )
+            .await
+            .err()
+            .expect("the first isolated input is too large");
+            assert_eq!(*seen.lock().unwrap(), vec![2, 1]);
+            assert_eq!(
+                oversize_input_verdict(&isolated)
+                    .expect("isolated 413")
+                    .detail(),
+                oversize_input_verdict(&err).unwrap().detail()
+            );
+
             let verdict = oversize_input_verdict(&err).expect("a verdict about this machine");
             assert_eq!(
                 verdict.persisted_class(),
@@ -3154,6 +3240,23 @@ mod tests {
             !counters.progress_write_due(start + PROGRESS_UPDATE_INTERVAL),
             "the interval restarts from the write that just happened"
         );
+    }
+
+    #[tokio::test]
+    async fn a_panicked_item_fails_the_job_after_healthy_items_finish() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        tasks.spawn(async { panic!("private item details") });
+        tasks.spawn(async move {
+            tokio::task::yield_now().await;
+            sent.send(()).unwrap();
+        });
+        let err = finish_item_tasks(tasks)
+            .await
+            .expect_err("an item was lost");
+        received.await.expect("the sibling finished");
+        assert!(err.detail().contains("panicked"));
+        assert!(!err.detail().contains("private item details"));
     }
 
     // The debounce is only safe because an ending writes the counters
@@ -4119,7 +4222,7 @@ mod tests {
         let completed = requeue_summary(12, 0, 2_000, None, JobFailure::None);
         assert_eq!(
             completed,
-            "12 items were re-queued after a predict that never reached a model \
+            "12 items were re-queued after a prediction failed to return a result \
              and then completed"
         );
 
@@ -4148,6 +4251,28 @@ mod tests {
             aborted.contains("the job was then aborted: Inference is unavailable"),
             "and it carries the abort reason: {aborted}"
         );
+    }
+
+    /// A worker that dies during the isolation pass, after a valid neighbour
+    /// already succeeded, still buys the item its one re-queue: both context
+    /// layers the pass adds keep the typed failure reachable.
+    #[tokio::test]
+    async fn a_death_during_isolation_requeues_the_whole_item() {
+        let inputs = [text_input("a"), text_input("b")];
+        let err = isolate_inputs(&inputs, |single, _| async move {
+            match single[0].data["text"].as_str() {
+                Some("a") => Ok(json_response(vec![serde_json::json!("a")], Vec::new())),
+                _ => Err(typed_failure(Some(crate::inferio_client::WORKER_DIED_KIND))),
+            }
+        })
+        .await
+        .context("batch failed and isolation did not recover it")
+        .expect_err("the dead unit aborts the pass");
+        assert_eq!(
+            classify_item_failure(&err, false),
+            InferenceRecovery::Requeue
+        );
+        assert_eq!(classify_item_failure(&err, true), InferenceRecovery::Fail);
     }
 
     /// The whole re-submission policy on the one function that decides it: a
@@ -4182,6 +4307,7 @@ mod tests {
                 )
                 .collect();
         for (label, err) in &undone {
+            assert!(is_unit_agnostic_failure(err), "{label} must skip isolation");
             assert_eq!(
                 classify_item_failure(err, false),
                 InferenceRecovery::Requeue,
@@ -4250,6 +4376,17 @@ mod tests {
                 "{phase:?} says nothing about any single unit"
             );
         }
+        let timeout = anyhow::Error::new(crate::inferio_client::InferenceFailure::parse(
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+            None,
+            "upstream timed out",
+        ))
+        .context("inference endpoint failed");
+        assert!(is_unit_agnostic_failure(&timeout));
+        assert_eq!(
+            classify_item_failure(&timeout, false),
+            InferenceRecovery::Fail
+        );
         assert!(
             !is_unit_agnostic_failure(&untyped_bad_request()),
             "an untyped 400 may well be about the inputs, so isolation still earns its pass"

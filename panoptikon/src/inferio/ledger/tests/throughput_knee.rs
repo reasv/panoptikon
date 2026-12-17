@@ -126,9 +126,7 @@ fn a_first_window_of_one_batch_does_not_exhaust_the_warm_up() {
     let deciding_after = |first: &[(u64, f64)]| {
         let ledger = ledger(100_000, no_margin());
         let handle = loaded(Some(1000), Some(0));
-        let admission = ledger
-            .register_worker("g/a", item_cost(2), &handle, None)
-            .unwrap();
+        let admission = register_item_worker(&ledger, "g/a", 2, &handle).unwrap();
         push_memory(&handle, 90_000, 1000);
         warm_window(&handle, &admission, first);
         warm_window(&handle, &admission, &TAIL);
@@ -240,9 +238,7 @@ fn relative_mad_is_the_robust_dispersion_the_threshold_is_stated_in() {
 fn only_clean_priceable_batches_reach_the_throughput_ring() {
     let ledger = ledger(100_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 1000);
 
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
@@ -312,9 +308,7 @@ fn only_clean_priceable_batches_reach_the_throughput_ring() {
 fn an_index_limited_batch_is_excluded_from_the_knee_and_says_so() {
     let ledger = ledger(100_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 1000);
 
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
@@ -359,6 +353,7 @@ fn a_memory_blind_window_describes_no_throughput_curve() {
         room_bound: false,
         peak_occupants: 0,
         queue_bound: false,
+        user_bound: false,
         byte_bound: false,
         ram_mb: 0,
         ram_bound: false,
@@ -403,9 +398,7 @@ fn a_squeezed_windows_batches_reach_the_fit_and_the_ring() {
     // headroom, so squeezed.
     let ledger = ledger(1_200, no_margin());
     let handle = loaded(Some(1_100), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(8), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 8, &handle).unwrap();
     push_memory(&handle, 100, 0);
 
     let token = admission.request_grant(8, None, 1, 0).unwrap();
@@ -460,12 +453,8 @@ fn a_neighbours_overlapping_window_is_tagged_on_every_observation() {
     let ledger = priced_ledger(100_000);
     let handle = loaded(Some(1000), Some(0));
     let neighbour_handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    let neighbour = ledger
-        .register_worker("g/b", item_cost(4), &neighbour_handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    let neighbour = register_item_worker(&ledger, "g/b", 4, &neighbour_handle).unwrap();
     push_memory(&handle, 90_000, 1000);
 
     for units in [8u64, 16, 32, 64] {
@@ -505,9 +494,7 @@ fn a_neighbours_overlapping_window_is_tagged_on_every_observation() {
 fn the_same_windows_measured_alone_do_decide() {
     let ledger = priced_ledger(100_000);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 1000);
 
     bending_curve(&handle, &admission);
@@ -526,9 +513,7 @@ fn a_measured_working_size_caps_the_grant_and_is_persisted() {
     let profiles = Arc::new(FakeProfiles::default());
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 90_000, 1000);
     let budgets: Vec<u64> = (0..6)
         .map(|_| window_at_the_rate(&handle, &admission, |units| units.min(64) as f64))
@@ -570,6 +555,7 @@ fn deflation_still_halves_below_the_knee() {
             knee_units: Some(16),
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             local: false,
             fit_is_local: false,
             exact_torch: true,
@@ -581,9 +567,7 @@ fn deflation_still_halves_below_the_knee() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     ledger.ingest_all_for_test();
 
@@ -644,6 +628,7 @@ fn a_seeded_knee_is_never_laundered_into_local_provenance() {
             knee_units: Some(16),
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
+            ram: Default::default(),
             local: false,
             fit_is_local: false,
             exact_torch: true,
@@ -655,9 +640,7 @@ fn a_seeded_knee_is_never_laundered_into_local_provenance() {
     });
     let ledger = ledger_with(100_000, no_margin(), &profiles);
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
 
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
@@ -703,9 +686,7 @@ fn a_persisted_knee_seeds_the_next_run() {
         Some(Arc::clone(&store) as Arc<dyn CalibrationProfiles>),
     );
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 1000);
     // The rate doubles with the batch up to 16 units and gains nothing past.
     // The first trial moves the size to 16, and it is stored; the next
@@ -733,9 +714,7 @@ fn a_persisted_knee_seeds_the_next_run() {
         Some(Arc::clone(&store) as Arc<dyn CalibrationProfiles>),
     );
     let handle = loaded(Some(1000), Some(0));
-    let admission = next
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&next, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 90_000, 0);
     next.ingest_all_for_test();
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
@@ -756,9 +735,7 @@ fn a_persisted_knee_seeds_the_next_run() {
 fn only_budget_spending_batches_teach_the_knee() {
     let ledger = ledger(100_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(16), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 16, &handle).unwrap();
     push_memory(&handle, 90_000, 1000);
 
     // Budget 16: a full batch is 13 units or more (0.8 x 16, rounded up).
@@ -780,7 +757,7 @@ fn only_budget_spending_batches_teach_the_knee() {
 
     // A user-capped window.
     let token = admission.request_grant(u64::MAX, Some(4), 1, 0).unwrap();
-    assert_eq!(token.grant().unit_budget, 16);
+    assert_eq!(token.grant().unit_budget, 4, "reserve only what can run");
     handle
         .lock()
         .unwrap()
@@ -820,9 +797,7 @@ fn only_budget_spending_batches_teach_the_knee() {
 fn a_late_seed_never_overwrites_a_locally_fitted_knee() {
     let ledger = ledger(100_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(64), &handle, None)
-        .unwrap();
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
     push_memory(&handle, 90_000, 1000);
     for _ in 0..5 {
         window_at_the_rate(&handle, &admission, |units| units.min(64) as f64);
@@ -847,6 +822,7 @@ fn a_late_seed_never_overwrites_a_locally_fitted_knee() {
                 knee_units: Some(1),
                 knee_trials: Default::default(),
                 knee_rates: Vec::new(),
+                ram: Default::default(),
                 local: false,
                 fit_is_local: false,
                 exact_torch: true,
@@ -872,9 +848,7 @@ fn a_late_seed_never_overwrites_a_locally_fitted_knee() {
     // With no local knee to protect, the same seed is adopted — and stays
     // foreign, which is what keeps it out of the local store.
     let other = loaded(Some(1000), Some(0));
-    let _second = ledger
-        .register_worker("g/b", item_cost(64), &other, None)
-        .unwrap();
+    let _second = register_item_worker(&ledger, "g/b", 64, &other).unwrap();
     {
         let mut state = ledger.lock();
         let key = ("g/b".to_owned(), GPU.to_owned());
@@ -890,6 +864,7 @@ fn a_late_seed_never_overwrites_a_locally_fitted_knee() {
                 knee_units: Some(16),
                 knee_trials: Default::default(),
                 knee_rates: Vec::new(),
+                ram: Default::default(),
                 local: false,
                 fit_is_local: false,
                 exact_torch: true,
@@ -923,12 +898,8 @@ fn a_knee_shrinks_the_models_contention_appetite() {
     let b_handle = loaded(Some(1000), Some(0));
     // Seed 1, so the contention floor (one seed batch) is 1000 MiB and
     // leaves the appetite split room to be the binding constraint.
-    let a = ledger
-        .register_worker("g/a", item_cost(1), &a_handle, None)
-        .unwrap();
-    let b = ledger
-        .register_worker("g/b", item_cost(1), &b_handle, None)
-        .unwrap();
+    let a = register_item_worker(&ledger, "g/a", 1, &a_handle).unwrap();
+    let b = register_item_worker(&ledger, "g/b", 1, &b_handle).unwrap();
     push_memory(&a_handle, 8000, 0);
     push_memory(&b_handle, 8000, 0);
     // Both fitted at 1000 MiB/unit, both with a ratchet anchor of 16:

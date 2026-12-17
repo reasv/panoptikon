@@ -402,6 +402,20 @@ proxies upstream (a Python upstream 404s it) with a 10 s deadline, and while
 the gateway holds the upstream frozen it answers 504 at once; see
 `docs/inferio-transport.md`, "Health".
 
+If a remote prediction returns HTTP 504, the gateway records the item in
+**Failed Files → Job Errors**. The upstream may still be processing the
+upload, so the job leaves that item for a later run even when another
+inference server is available. Check the proxy's read
+timeout against the longest prediction you expect.
+
+An incomplete upload or a server too busy to read the request gets one
+whole-item retry. If even a single input exceeds the server or proxy body
+limit (HTTP 413), including during an individual retry, check the limit
+named in **Failed Files**. After increasing it, retry the affected files.
+
+If an extraction task panics, the job lets other items finish and reports
+failure. Check the server logs and rerun the job for unfinished items.
+
 One reading that can look odd: `replicas.free` may briefly dip with
 `in_flight_windows` still at 0. That is a replica away answering a `trim` —
 the orchestrator asking an idle model to hand back its allocator pool (see
@@ -489,9 +503,11 @@ set, the admission budget is the smaller:
   again as other processes use rather than being read as "10 %".
 - **`cap_fraction`** (default off) — a hard ceiling as a fraction of the
   GPU's total VRAM. This is the server lever, for partitioning one card
-  between services. If you set it, leave `margin` alone. On the `CPU` device
-  (see the table below) it caps the share of RAM: the limit is the smaller of
-  the cap and what is left after the reserve described below.
+  between services. Auto keeps a reserve inside that share and checks
+  physical memory separately. For example, on a quiet Linux GPU with
+  10,000 MiB and a 50% cap, the default 3% floor leaves 4,850 MiB for
+  workers. On the `CPU` device the RAM floor applies inside the share.
+  The system-wide RAM reserve still protects other applications.
 - **`knee_max_bucket_dispersion`** (default `0.20`, or `0.35` on the `CPU`
   device) — how far the throughput measurements inside one batch-size bucket
   may disagree, as a relative median absolute deviation, before the
@@ -504,7 +520,61 @@ set, the admission budget is the smaller:
 A model on a GPU is sized against host RAM as well. The RAM its batches use
 for decoded inputs, preprocessing and outputs is booked against the `CPU`
 device's budget, so its batch size stops growing where RAM runs out, even
-when VRAM has room.
+when VRAM has room. On a discrete GPU, Auto can reuse local measurements of
+host RAM after a restart. A new worker still measures its own memory at load.
+Without enough matching measurements it starts with small batches.
+When memory is tight, the first window uses a smaller batch to leave room
+for inputs that cost more than the saved estimate.
+Before each batch the worker checks available RAM again. On Windows,
+the lower of free physical memory and available commit sets the limit.
+If memory has fallen, Auto allows for fixed costs such as startup before
+calculating how many items still fit. It always tries at least one item.
+
+Auto allows for the largest input when reserving memory for a batch.
+A long document or large image can still exceed the available memory
+even if processed alone.
+
+If another application needs memory on a discrete GPU, Auto can ask a
+worker to return cached memory before starting the next batch. When an
+idle model resumes with a large cache, Auto refreshes an old reading
+first. A sudden change can still go unseen until the next reading.
+
+On CUDA and ROCm, the worker checks whether PyTorch supports fused
+grouped-query attention. If the check runs out of memory, the worker
+expands key and value heads for that data type and retries the check the
+next time it loads a model on that device.
+
+Auto pauses batch-size trials near the end of a job. For clients without
+a remaining item count, it waits for sustained demand before trying a
+different size. The usual memory limits apply throughout.
+
+When macOS starts paging, Auto reduces batches even in CPU-only mode.
+It rechecks available memory before loading another model when it can.
+As pressure eases, successful full batches let Auto increase the size
+again. If returning to a larger batch triggers more paging, Auto lowers
+the limit until memory pressure returns to normal.
+
+On Apple Silicon, Auto leaves extra room for Metal's memory pool from
+the first batch. It uses measured memory for repeats and leaves extra
+room again when trying a larger batch, since the driver can reserve
+memory in large steps. When Auto knows how much memory a model needs
+to load, it checks that amount against the current Mac memory budget
+before starting the worker. If there is too little room, close other
+apps or check the GPU-MPS limit and retry. A first load without a
+matching profile still uses an estimate. M3 Macs include measured load
+sizes for the 2B and 8B Qwen3-VL embedding models. On Metal, those models
+compute large attention matrices in smaller pieces. This can take more
+time on long texts but keeps the full context. For text alone, the
+worker counts tokens before batching and pads similar lengths to a
+common size. This reduces the memory macOS retains as text lengths vary.
+When Auto can estimate the memory cost of a text or image on Metal,
+it skips an input that would be too large even on its own. Other inputs
+can still run. If a file needs several inputs, a transient refusal leaves
+the whole file eligible for the next run. See **Failed Files → Job Errors**
+for the model, file and reason. Free memory or check the GPU-MPS limit
+before retrying. M3 Macs include initial
+text and image estimates for both sizes. For other models Auto may
+need to run several inputs before it can make this check.
 
 Host RAM is budgeted more carefully than VRAM, because running out of it
 kills a process instead of failing an allocation. The `CPU` device, and on a
@@ -513,11 +583,13 @@ at least 2 GiB, or a quarter of RAM on a machine under 8 GiB): `margin` can
 raise that reserve, never lower it. So under
 `[inference_local.vram.gpu."CPU"]`, `margin = 0` and `cap_fraction = 1.0` do
 not hand over all of RAM: the reserve is still kept.
-On Linux, reclaimable kernel slab is not counted as free RAM, and inference
-workers are the first processes the kernel kills if RAM does run out, so
-other programs are spared and the job re-queues the affected items. A model
-whose worker died in the middle of a batch runs at most half that batch size
-on that device until the server restarts.
+On Linux, Panoptikon excludes reclaimable kernel slab from free RAM and
+asks the kernel to prefer inference workers if it must kill a process.
+The kernel makes the final choice. After a suspected memory kill during
+inference, Auto initially caps the affected model on that device at half
+the failed batch size, with a minimum of one unit. After 12 full clean
+windows at the cap, Auto can try twice that size. Two clean windows there
+lift the cap. Repeated kills increase the wait.
 
 Overrides are per **GPU instance**, keyed by GPU UUID (`nvidia-smi -L`
 prints them; ROCm keys its GPUs differently — see below), not by card model
@@ -569,10 +641,61 @@ tables naming the same GPU in different cases are rejected at startup rather
 than one of them being silently dropped.
 
 `GET /api/inference/health` reports each GPU's `margin`, `cap_fraction`,
-`limit_mb` and `headroom_mb`, which is the fastest way to check that an
-override was picked up.
+`limit_mb` and `headroom_mb`. The `reserve_mb` and `reserve_rule` fields
+show which reserve applies at the tighter limit.
+
+Auto remembers the highest measured memory cost for each batch size in
+its recent history. A cheap input can no longer erase a higher estimate.
+It keeps extra headroom until it has at least five local observations at
+two or more sizes. Before it can fit a curve, Auto uses measured costs
+for repeat batches so a short job can leave memory for other models.
+On Apple Silicon, an allocation that ended between samples can look free.
+Auto excludes these zero readings from the cost estimate.
+
+When Panoptikon can monitor system RAM, Auto reserves it for each discrete
+GPU worker before loading, even on the first load after a restart. Multiple
+cards share that budget. To allow for temporary copies of weights and worker
+startup, Auto estimates 1,536 MiB plus the largest available GPU footprint
+for that model and device, or 3,072 MiB total without a positive measurement
+or profile. A higher resident memory reading from a previous load in this
+session takes precedence.
+
+These estimates can turn away small models on tight hosts and can miss the
+peak of a large load. If the estimate exceeds available RAM after other
+reservations, Panoptikon reports the estimated need and remaining room.
+Free system memory before retrying.
+
+If an inference worker crashes, queued requests can run on a fresh set of
+workers. Other workers have up to the configured unload grace period to
+finish their current batches. A possible system memory kill triggers
+immediate teardown instead. Three consecutive fatal batches on the same
+automatically sized model and device pause further loads for
+`[inference_local].load_failure_cooldown_max_secs` (five minutes by default).
+Setting this maximum to zero removes that pause.
+
+For models priced by item count, a manual batch cap also limits how many
+items Panoptikon reserves memory for per batch. For models priced by pixels
+or tokens, the size of each input still determines the memory budget.
+
+If a batch runs out of system RAM on a discrete GPU, automatic sizing
+temporarily reduces the number of items per batch. It leaves the GPU memory
+estimate alone unless the worker also reported a GPU failure. After three
+failures on single items, Panoptikon pauses retries of that model on that
+device for the same configured period. Freeing system RAM may help if the
+failure recurs.
 
 #### Where automatic batch sizing applies
+
+**Max Batch Size** limits the number of items in a batch. Auto can choose
+a smaller batch. A positive job limit takes precedence over the model's
+setting, then the group's setting. With no limit at any level, Auto chooses
+the size.
+
+The schedule and queue show **From settings** when the job has no explicit
+limit. Extraction checks the model and group settings when it starts.
+When you add a model to the schedule with a numeric limit, the schedule
+keeps that number even if you later change the group to Auto. Remove and
+re-add the model to pick up the new setting.
 
 Automatic sizing replaced the manual batch-size setting, so where it does not
 apply is a decision rather than an omission. *Calibrated* means a real
@@ -701,6 +824,26 @@ naming an ambient visibility restriction. If there is no ledger at all —
 `this host is configured for ROCm but no GPU inventory could be built` names
 the reason and how many KFD GPU nodes were found and openable.
 
+### Accelerator setup in Desktop
+
+Open **Server → Accelerator setup** in the Desktop control window, or use
+**Review setup** in the accelerator notice. Save other Server changes and
+finish running jobs first. **Save and run setup** restarts the local Server
+and synchronizes its managed Python environment. Downloads can take several
+GB. Check Server status and logs for completion. Choosing **Auto** here
+probes the machine again even if a CPU build is already installed. An
+ordinary restart keeps the existing setup policy.
+
+This control requires enabled local inference, automatic setup, and no
+custom Python interpreter. Desktop preserves TOML environment bindings
+and edits the corresponding variable in its own `.env`. A variable inherited
+from the process that launched Desktop takes precedence at Server startup.
+
+On x86-64 Linux, **ROCm GPU override** sets `HSA_OVERRIDE_GFX_VERSION`.
+Leave it blank for normal detection. Forcing a different GPU target can
+crash workers or cause incorrect results. Use CPU if unsure. To remove an
+override saved here, clear the field and run setup again.
+
 ### The managed Python environment (`panoptikon setup`)
 
 ```bash
@@ -778,6 +921,11 @@ jobs, cron, or migrations. Bare `/health` serves the same health report as
 panoptikon instances at it with an `[[upstreams.inference]]` entry; the
 server and gateway settings this needs are in "Remote inference" in the
 [root README](../README.md#remote-inference).
+
+On CUDA and HIP, the worker checks which attention kernels can run grouped
+queries. If the check fails for a particular precision, the worker expands
+the key and value heads for that precision so other fused kernels can run.
+This reduces the risk of allocating a full attention matrix.
 
 On shutdown, local inference workers are stopped via the graceful
 unload → terminate → kill ladder after the job queue stops and before the
@@ -1028,9 +1176,10 @@ Panoptikon Desktop's native control window edits the supported installation-wide
 subset: the private port, a separate LAN listener with database scoping, and
 the principal memory/prewarm limits. It remains usable when the Server cannot
 bind, preflights changed ports, and restarts the Server after a successful
-save. Programmatic TOML writes are lossless patches rather than object dumps:
-comments, ordering, unknown keys, unchanged literal spelling, and absent
-defaults survive. Advanced hand-written LAN policies are detected and left
+save. The editor patches the existing TOML to preserve comments, ordering,
+unknown keys, unchanged literal spelling and absent defaults. Adding a LAN
+policy keeps its nested settings with that policy and leaves the logging
+examples under `[logging]`. Advanced hand-written LAN policies are detected and left
 read-only by the simplified controls. See
 [Desktop configuration architecture](../docs/desktop-configuration.md).
 

@@ -12,8 +12,8 @@
 //! footprint(w) = base(w) + growth(w)
 //! charge(w)    = footprint(w) + max(0, Σ grants(w) − growth(w))
 //! external     = max(0, total − free − Σ footprint(our workers))
-//! limit        = min(total × cap_fraction,           # server lever, default off
-//!                   total − external × (1 + margin)) # desktop lever, default on
+//! limit        = min(partition − reserve(partition), # explicit cap only
+//!                   total − external − reserve(total))
 //! headroom     = limit − Σ charge(w) − Σ load_reservations  # may go negative
 //! room(w)      = headroom + max(0, growth(w) − Σ grants(w))
 //! price(u)     = pool margin × (max(0, intercept) + slope × u)
@@ -23,9 +23,9 @@
 //! On the CPU device `reserved` is the live resident set and no growth is
 //! reusable: `charge(w) = footprint(w) + Σ grants(w)` and `room(w) = headroom`.
 //! Its reserve is never below [`cpu::ram_reserve_mb`], nor is an APU's or, on
-//! a Mac, the MPS device's. A replica whose process dies mid-window there, or
-//! with host RAM booked, caps later batches of its (model, device) at half
-//! that batch ([`VramLedger::note_death_locked`]).
+//! a Mac, the MPS device's. A likely memory kill there or with host RAM
+//! booked temporarily halves the unit budget for this model and device
+//! ([`VramLedger::note_death_locked`]).
 //!
 //! A worker with no reported base contributes only growth; the rest of its
 //! memory reads as `external`. The batch size moves only on measured rates
@@ -78,11 +78,12 @@ mod trims;
 
 #[cfg(test)]
 use calibration_store::persistable_anchor;
-pub use grants::{Grant, GrantToken};
+pub use grants::{Grant, GrantToken, WindowUnits};
 pub use health::GpuBudgetHealth;
 pub(crate) use health::publish_adopted_totals;
-pub use load_reservations::LoadReservation;
+pub use load_reservations::{LoadReservation, OversizedLoad};
 use measurements::ShapeCeilingEvent;
+pub(super) use measurements::push_fit_sample;
 #[cfg(test)]
 pub use oom::message_reports_oom;
 use oom::{
@@ -154,6 +155,7 @@ pub const OOM_WINDOWS_AT_FLOOR: u32 = CLEAN_WINDOWS_TO_RESTORE;
 /// How long a verdict reached by worker deaths refuses the model's loads; the
 /// strike count outlives it, so one more death at one unit refuses it again.
 /// The default ceiling of the load-failure cooldown.
+#[cfg(test)]
 pub const DEATH_VERDICT_LAPSE: Duration = Duration::from_secs(300);
 
 /// Wall time with no window granted that repays one level of deflation, for
@@ -224,6 +226,9 @@ pub const TRIAL_SAMPLES: usize = 4 * CONFIRM_SAMPLES;
 /// [`CONFIRM_SAMPLES`].
 pub const TRIAL_WINDOWS: u32 = 2 * CONFIRM_SAMPLES as u32;
 
+/// Minimum remaining work for starting a trial, in dispatch windows.
+pub const PROBE_PAYBACK_WINDOWS: u64 = 16;
+
 /// Windows at the working size after a trial that left it in place before
 /// the next one, doubled by each further such trial [`RETEST_MAX_DOUBLINGS`]
 /// times at most: 12, 24, … 384.
@@ -267,7 +272,7 @@ pub const TRIM_SLACK_MB: u64 = 256;
 /// docs/batch-calibration-design.md, "The worker's verdict is a candidate".
 const SPILL_SLACK_MB: u64 = 0;
 
-/// Minimum interval between two trims of the same replica.
+/// Cooldown for repeated trim requests to the same replica.
 pub const TRIM_DEBOUNCE: Duration = Duration::from_secs(30);
 
 /// How long a resident must have held no grant to count as idle for a trim.
@@ -288,7 +293,7 @@ const MAX_IDLE_TRIMS_PER_SWEEP: usize = 8;
 const TRIM_TRIGGER_SQUEEZED: &str = "squeezed";
 const TRIM_TRIGGER_IDLE: &str = "idle";
 const TRIM_TRIGGER_ALLOC_RETRIES: &str = "alloc_retries";
-const TRIM_TRIGGER_PRESSURE: &str = "memory_pressure";
+pub(in crate::inferio) const TRIM_TRIGGER_PRESSURE: &str = "memory_pressure";
 pub(in crate::inferio) const TRIM_TRIGGER_TRIAL: &str = "trial_over";
 
 /// A measurement's `regrow_after` for a release the host asked for (the
@@ -299,8 +304,7 @@ const HOST_ASKED_RELEASE: &str = "trim";
 /// distinct x values. Eviction ages them.
 const FIT_RING: usize = 64;
 
-/// Pool margin (reserved / allocated) until this process has measured one:
-/// about CUDA's typical ratio at large batches.
+/// Initial reserved / allocated ratio outside Metal, from large CUDA batches.
 pub const POOL_MARGIN_DEFAULT: f64 = 1.25;
 
 /// Floor on the pool margin: a grant never prices below what a batch
@@ -308,7 +312,7 @@ pub const POOL_MARGIN_DEFAULT: f64 = 1.25;
 pub const POOL_MARGIN_MIN: f64 = 1.0;
 
 /// Ceiling on a learned pool margin, per allocator: where honest ratios end.
-/// CUDA's and HIP's run about 1.2–1.4, Metal's 2.3–2.9.
+/// CUDA and HIP typically run at 1.2–1.4. Metal has measured up to 3.67.
 pub const POOL_MARGIN_MAX_CUDA: f64 = 2.0;
 pub const POOL_MARGIN_MAX_MPS: f64 = 4.0;
 
@@ -555,11 +559,9 @@ pub enum WindowOutcome {
     Responded { oom: Option<ErrorFrameOom> },
     /// Aborted before a response: nothing is learned.
     Aborted,
-    /// The worker process stopped answering with the window in flight: killed
-    /// (by the kernel or anyone but the gateway) or crashed. Accounted as
-    /// aborted, except that on a unified-memory device it is also a negative
-    /// sample (an OOM kill is a SIGKILL), and there or with host RAM booked
-    /// it caps later batches ([`VramLedger::note_death_locked`]).
+    /// Process exit without evidence of memory exhaustion.
+    WorkerCrashed,
+    /// External SIGKILL or a Windows memory exhaustion status.
     WorkerDied,
 }
 
@@ -603,6 +605,8 @@ struct GrantCharge {
     peak_occupants: u32,
     /// Less work in hand than the budget admitted.
     queue_bound: bool,
+    /// The user's item count, rather than a device budget, set this size.
+    user_bound: bool,
     /// `dispatch::MAX_WINDOW_BYTES` closed this window: its batches count, but
     /// it did not run at its budget.
     byte_bound: bool,
@@ -618,8 +622,8 @@ struct GrantCharge {
     /// paging it also sets the [`PressureCap`] and its out-of-memory failures
     /// do not count toward [`OOM_WINDOWS_AT_FLOOR`].
     pressure: mps::MemoryPressure,
-    /// Items per batch while the replica's host RAM cost is not measured at
-    /// two sizes ([`VramLedger::item_cap_locked`]). It only limits the
+    /// Items per batch during host allocation backoff or until the replica
+    /// has measured RAM cost at two sizes ([`VramLedger::item_cap_locked`]). It only limits the
     /// batch: to the GPU side the window is a window of that size.
     item_cap: Option<u32>,
 }
@@ -720,6 +724,8 @@ struct WorkerEntry {
     /// How `base_mb` was measured, carried into the profile.
     base_method: Option<String>,
     seed_units: u64,
+    /// Target before a working size is known. Pricing still uses the seed.
+    opening_units: u64,
     /// Recorded once per registration: a repeat `load` must not re-charge it.
     base_mb: Option<u64>,
     base_recorded: bool,
@@ -735,6 +741,11 @@ struct WorkerEntry {
     grants: HashMap<u64, GrantCharge>,
     /// Demand: requests in hand at the last grant request or settle.
     pending_requests: usize,
+    /// Unfinished source items, including this request, when the caller knows.
+    remaining_items: Option<u64>,
+    /// Fallback for callers without a count. A request may carry several
+    /// model inputs, so use requests rather than input bytes or cost units.
+    requests_since_dry: u64,
     /// Consecutive one-item windows that ran out of memory or died; see
     /// [`OOM_WINDOWS_AT_FLOOR`].
     oom_at_floor: u32,
@@ -755,6 +766,8 @@ struct WorkerEntry {
     /// When this replica last answered a trim (released or declined): the
     /// debounce clock.
     last_trim_at: Option<Instant>,
+    /// A trial release must not delay the response to a new device deficit.
+    last_pressure_trim_at: Option<Instant>,
     /// When its last grant settled; `None` if never. The idle clock.
     last_grant_settled_at: Option<Instant>,
     /// Allocator retries of the last window reporting them; `None` off CUDA.
@@ -799,6 +812,11 @@ struct WorkerEntry {
 }
 
 impl WorkerEntry {
+    fn can_repay_trial(&self, requests: usize) -> bool {
+        let left = self.remaining_items.unwrap_or(self.requests_since_dry);
+        left >= PROBE_PAYBACK_WINDOWS.saturating_mul(requests.max(1) as u64)
+    }
+
     /// Pool growth since load.
     fn pool_growth_mb(&self) -> u64 {
         match (self.reserved_mb, self.reserved_at_load_mb) {
@@ -935,7 +953,7 @@ impl WorkerEntry {
         self.deflation = self
             .deflation
             .saturating_add(1)
-            .min(deflation_cap(anchor, self.seed_units));
+            .min(deflation_cap(anchor, self.opening_units));
         self.clean_windows = 0;
         self.deflation_repaid_at = Some(Instant::now());
     }
@@ -1089,6 +1107,10 @@ impl WindowSettled {
 /// What one telemetry ingest found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Ingested {
+    /// Smallest failed host allocation on a discrete GPU, in items. Zero
+    /// means the worker omitted the batch size.
+    host_oom_items: Option<u64>,
+    filled_item_cap: bool,
     /// At least one measurement reported an OOM, a throughput collapse or a
     /// spill.
     negative: bool,
@@ -1103,8 +1125,6 @@ struct Ingested {
     filled: bool,
     /// A batch grew the allocator pool; `None` without pool figures.
     grew_pool: Option<bool>,
-    /// The largest pool a batch left; `None` without pool figures.
-    pool_mb: Option<u64>,
     /// Samples that entered the throughput ring.
     throughput_samples: usize,
     /// Which kind of negative, for the log; all fold into `negative`.
@@ -1139,9 +1159,6 @@ struct PressureCap {
     regrow_to: u64,
     /// When the window that last halved `regrow_to` settled.
     halved_at: Option<Instant>,
-    /// The largest pool a paging window of the episode left: growth up to it
-    /// refills memory we held, and is not new memory.
-    pool_mb: Option<u64>,
 }
 
 /// What the local store holds of a (model, GPU), as far as the write policy
@@ -1160,6 +1177,14 @@ struct Persisted {
 /// the working batch size.
 #[derive(Default)]
 struct ModelCalibration {
+    /// Largest host RSS reported at load on this discrete GPU in this process.
+    load_rss_mb: u64,
+    /// Only this replica may revise a peak that came solely from its
+    /// first window. Never restored from a profile.
+    startup_worker: Option<WorkerId>,
+    /// Host allocation backoff shared across replicas. Kept out of the
+    /// persisted GPU profile. (item limit, full clean windows until retry)
+    host_backoff: Option<(u32, u32)>,
     /// At most one sample per distinct `units`; see [`FIT_RING`].
     samples: VecDeque<FitSample>,
     /// `(units, reserved/allocated)` for pool-growing batches over
@@ -1209,6 +1234,8 @@ struct ModelCalibration {
     unfinished: Vec<(u64, f64)>,
     /// `unfinished` changed since the store was last told.
     store_due: bool,
+    /// Host RAM cost changed even if the device fit did not.
+    ram_store_due: bool,
     /// Memory granted the last trial nothing above the working size: the
     /// replica keeps asking for twice that size, and the first window
     /// granted a larger one starts a trial. Seeded for a stored working
@@ -1218,17 +1245,23 @@ struct ModelCalibration {
     persisted: Option<Persisted>,
     /// See [`ShapeCeiling`]. Runtime-only.
     shape_ceiling: Option<ShapeCeiling>,
-    /// Half the batch a replica was running when its process died
-    /// mid-window; no later batch of this (model, device) is larger. Kept
-    /// for the life of this process ([`VramLedger::note_death_locked`]).
+    /// Temporary upper bound after a possible OS memory kill.
     death_cap_units: Option<u64>,
-    /// [`WorkerEntry::oom_at_floor`] of a replica that died at one unit; the
+    /// Full clean windows before a retry. Repeated kills lengthen the wait.
+    death_retest_after: u32,
+    death_retests: u32,
+    /// Full windows still needed at the doubled limit before removing it.
+    death_confirmations: u8,
+    /// [`WorkerEntry::oom_at_floor`] after a worker death or host failure at the floor. The
     /// next replica starts from it, a clean window clears it.
     floor_strikes: u32,
+    /// Consecutive fatal windows of any size since the last clean one.
+    consecutive_deaths: u32,
     /// See [`PressureCap`]. Runtime-only; a reloaded replica inherits it.
     pressure_cap: Option<PressureCap>,
     /// A GPU replica's host RAM samples: batch units against the resident
-    /// peak above `ram_at_load`. Runtime-only, like its cost below.
+    /// peak above `ram_at_load`. A matching local profile can restore
+    /// the peaks. The replica always supplies its own load baseline.
     ram_samples: VecDeque<FitSample>,
     /// What its batches book ([`measurements::ram_cost`]); `None` until a
     /// batch reported one.
@@ -1358,6 +1391,8 @@ impl RamBasis {
 /// The freshest free-memory reading for a GPU, and where it came from.
 struct FreeSample {
     free_mb: u64,
+    /// macOS paging forced this reading to zero. Recheck before a load.
+    paged: bool,
     source: String,
     at: Instant,
     /// The reading's [`RamBasis`], on unified devices.
@@ -1398,9 +1433,8 @@ const TEST_ARCH: &str = "sm_120";
 #[derive(Default)]
 struct GpuLedger {
     name: String,
-    /// The architecture (profile key): from the host probe on CUDA and ROCm
-    /// ([`super::gpu::GpuInfo::arch`]), from the first load report on MPS and
-    /// CPU. First answer wins.
+    /// Profile key from [`super::gpu::GpuInfo::arch`] or the first load
+    /// report if the host probe cannot determine it. First answer wins.
     arch: Option<String>,
     total_mb: u64,
     /// Host RAM a unified device is carved from; `None` for private VRAM.
@@ -1455,9 +1489,9 @@ struct LedgerState {
     /// The least an unrunnable replica showed a (model, GPU) needs for one
     /// item; later loads are refused against it until a clean window clears it.
     remembered_working_sets: HashMap<(String, String), u64>,
-    /// When a (model, GPU)'s worker last died its [`OOM_WINDOWS_AT_FLOOR`]th
-    /// time in a row at one unit; its loads are refused for
-    /// [`DEATH_VERDICT_LAPSE`] from then, or until a clean window.
+    /// When repeated worker deaths or host allocation failures at the
+    /// floor triggered a temporary load refusal. It lasts for
+    /// the configured load cooldown ceiling from then, or until a clean window.
     death_verdicts: HashMap<(String, String), Instant>,
     /// Trims waiting for the manager to route to dispatchers.
     pending_trims: Vec<TrimRequest>,
@@ -1540,6 +1574,8 @@ impl GpuResolution {
 
 /// A per-GPU VRAM ledger over the probed GPU inventory.
 pub struct VramLedger {
+    /// Refuse reloads after repeated fatal windows for the load cooldown ceiling.
+    death_verdict_lapse: Duration,
     budgets: VramBudgets,
     /// The calibration store; `None` when none is configured.
     profiles: Option<Arc<dyn CalibrationProfiles>>,
@@ -1555,10 +1591,20 @@ pub struct VramLedger {
 impl VramLedger {
     /// Build a ledger over the probed inventory; an unknown inventory admits
     /// nothing.
+    #[cfg(test)]
     pub fn new(
         inventory: &GpuInventory,
         budgets: VramBudgets,
         profiles: Option<Arc<dyn CalibrationProfiles>>,
+    ) -> Arc<Self> {
+        Self::with_cooldown(inventory, budgets, profiles, DEATH_VERDICT_LAPSE)
+    }
+
+    pub fn with_cooldown(
+        inventory: &GpuInventory,
+        budgets: VramBudgets,
+        profiles: Option<Arc<dyn CalibrationProfiles>>,
+        death_verdict_lapse: Duration,
     ) -> Arc<Self> {
         let budgets = with_shipped_gpu_defaults(inventory, budgets);
         let rows = |gpus: &[super::gpu::GpuInfo]| -> HashMap<String, GpuLedger> {
@@ -1568,7 +1614,6 @@ impl VramLedger {
                         gpu.uuid.clone(),
                         GpuLedger {
                             name: gpu.name.clone(),
-                            // CUDA and ROCm know it now; MPS and CPU at load.
                             arch: gpu.arch(),
                             total_mb: gpu.total_mb,
                             unified_ram_mb: gpu.unified_ram_mb,
@@ -1583,6 +1628,7 @@ impl VramLedger {
         Arc::new(Self {
             budgets,
             profiles,
+            death_verdict_lapse,
             state: StdMutex::new(LedgerState {
                 adopts_worker_total: inventory.adopts_worker_total(),
                 metal_allocator: inventory.metal_allocator(),

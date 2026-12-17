@@ -1,6 +1,42 @@
 //! The batch size: growing only on a measured gain, the ratchet, deflation.
 use super::*;
 
+/// Four requests carry 64 units here. Neither the unit budget nor the
+/// count of individual model inputs is the number of source requests.
+#[test]
+fn payback_counts_requests_and_resets_the_fallback_at_a_dry_queue() {
+    const REQUESTS: usize = 4;
+    let threshold = PROBE_PAYBACK_WINDOWS * REQUESTS as u64;
+    let probes = |hint, dry_every| {
+        let (ledger, handle, admission) = ramping_from_seed(64);
+        admission.note_remaining_items(hint);
+        for window in 1..=64 {
+            let token = admission
+                .request_grant(u64::MAX, None, REQUESTS, 0)
+                .unwrap();
+            let units = token.grant().unit_budget;
+            handle.lock().unwrap().record_measurements(vec![
+                measurement(units, 0, units * 10 + 100),
+                warm_batch(units, 100.0),
+                warm_batch(units, 100.0),
+            ]);
+            token.finish(WindowOutcome::Responded { oom: None });
+            if ledger.trial_for_test("g/a", GPU).0.is_some() {
+                return true;
+            }
+            if window % dry_every == 0 {
+                admission.note_demand(0);
+            }
+        }
+        false
+    };
+    assert!(!probes(Some(0), 64));
+    assert!(!probes(Some(threshold - 1), 64));
+    assert!(probes(Some(threshold), 1));
+    assert!(!probes(None, PROBE_PAYBACK_WINDOWS - 1));
+    assert!(probes(None, PROBE_PAYBACK_WINDOWS));
+}
+
 /// With a rate that rises the batch size doubles per window, and the ratchet
 /// caps it at RATCHET_FACTOR x the largest locally measured batch, so growth
 /// stops when the measured range stops extending.
@@ -482,7 +518,16 @@ fn a_byte_closed_window_records_its_anchor_without_earning_a_step() {
         push_memory(&handle, 90_000, 0);
         for _ in 0..6 {
             let token = admission
-                .request_grant_byte_bound(4, None, 1, 4, byte_bound)
+                .request_grant_byte_bound(
+                    WindowUnits {
+                        total: 4,
+                        largest: 1,
+                    },
+                    None,
+                    1,
+                    4,
+                    byte_bound,
+                )
                 .expect("granted");
             assert_eq!(
                 token.grant().unit_budget,
@@ -530,6 +575,7 @@ fn window_leaving_warm(
     warm_at: impl Fn(u64) -> usize,
     rate_at: impl Fn(u64) -> f64,
 ) -> u64 {
+    admission.note_remaining_items(Some(u64::MAX));
     queued_window_leaving_warm(handle, admission, u64::MAX, warm_at, rate_at)
 }
 
@@ -851,6 +897,7 @@ impl OneBatch {
         let admission = ledger
             .register_worker("g/a", item_cost(64), &handle, None)
             .expect("registers");
+        admission.note_remaining_items(Some(u64::MAX));
         Self {
             ledger,
             handle,
@@ -1754,7 +1801,16 @@ fn a_trial_that_ran_a_larger_size_asks_the_pool_back() {
     ];
     for (rate, windows, pool_mb, asked) in cases {
         let (ledger, handle, admission) = ramping_from_seed(64);
+        let peer = loaded(Some(1000), Some(0));
+        let sibling = register_item_worker(&ledger, "g/a", 64, &peer).unwrap();
+        let other = loaded(Some(1000), Some(0));
+        let unrelated = register_item_worker(&ledger, "g/b", 64, &other).unwrap();
         push_memory(&handle, 190_000, pool_mb);
+        push_memory(&peer, 190_000, pool_mb);
+        push_memory(&other, 190_000, 1_000);
+        // Busy replicas are ineligible for the independent idle trim path.
+        sibling.note_demand(1);
+        unrelated.note_demand(1);
         for _ in 0..windows {
             window_leaving_warm(&handle, &admission, |_| 2, rate);
         }
@@ -1764,6 +1820,8 @@ fn a_trial_that_ran_a_larger_size_asks_the_pool_back() {
             "the trial is over"
         );
         assert_eq!(admission.take_trial_trim(), asked);
+        assert_eq!(sibling.take_trial_trim(), asked);
+        assert!(!unrelated.take_trial_trim());
         assert!(!admission.take_trial_trim());
         assert!(ledger.take_pending_trims().is_empty());
     }
@@ -1792,6 +1850,29 @@ fn a_queue_that_runs_dry_inside_a_trial_asks_the_pool_back() {
     admission.note_trim_declined();
     admission.note_demand(0);
     assert!(!admission.take_trial_trim(), "a release just answered");
+
+    // A single request can contain enough inputs to fill the whole
+    // pending probe. Wait for sustained work before resuming it.
+    assert_eq!(
+        ledger
+            .lock()
+            .workers
+            .values()
+            .next()
+            .unwrap()
+            .requests_since_dry,
+        0
+    );
+    for hint in [Some(1), None] {
+        admission.note_remaining_items(hint);
+        let units = queued_window_leaving_warm(&handle, &admission, 256, |_| 2, flat_from_64);
+        assert_eq!(units, 64);
+        assert_eq!(ledger.trial_for_test("g/a", GPU), trial);
+    }
+    assert_eq!(
+        window_leaving_warm(&handle, &admission, |_| 2, flat_from_64),
+        256
+    );
 
     // A trial that memory granted nothing above the working size holds no
     // more pool than that size needs.
@@ -2008,12 +2089,18 @@ fn a_step_down_is_held_to_the_fastest_size_measured() {
 /// wait is stored. With a larger size measured, the stored wait goes on.
 #[test]
 fn a_restart_asks_past_a_stored_size_nothing_larger_was_measured_above() {
-    // (the stored anchor, the first windows, the trial state after them)
+    // A short job cannot repay even the first speculative doubling.
     let cases = [
-        (64, [64u64, 128, 64, 256, 512, 1024], (Some(2048), 0, 0)),
-        (128, [64; 6], (None, 384 - 5, 5)),
+        (
+            64,
+            u64::MAX,
+            [64u64, 128, 64, 256, 512, 1024],
+            Some((Some(2048), 0, 0)),
+        ),
+        (128, u64::MAX, [64; 6], Some((None, 384 - 5, 5))),
+        (64, 6, [64; 6], None),
     ];
-    for (anchor, expected, trial) in cases {
+    for (anchor, remaining, expected, trial) in cases {
         let profiles = Arc::new(FakeProfiles {
             seed: Some(ProfileSeed {
                 knee_units: Some(64),
@@ -2033,10 +2120,18 @@ fn a_restart_asks_past_a_stored_size_nothing_larger_was_measured_above() {
         push_memory(&handle, 190_000, 1_000);
         let rising = |units| (units as f64).sqrt();
         let budgets: Vec<u64> = (0..6)
-            .map(|_| window_leaving_warm(&handle, &admission, |_| 2, rising))
+            .map(|done| {
+                admission.note_remaining_items(Some(remaining - done));
+                queued_window_leaving_warm(&handle, &admission, u64::MAX, |_| 2, rising)
+            })
             .collect();
-        assert_eq!(budgets, expected, "anchor {anchor}");
-        assert_eq!(ledger.trial_for_test("g/a", GPU), trial, "anchor {anchor}");
+        assert_eq!(budgets, expected, "anchor {anchor}, remaining {remaining}");
+        let state = ledger.trial_for_test("g/a", GPU);
+        if let Some(trial) = trial {
+            assert_eq!(state, trial, "anchor {anchor}");
+        } else {
+            assert_eq!(state.0, None);
+        }
     }
 }
 

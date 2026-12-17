@@ -4,7 +4,7 @@
 use super::*;
 
 /// How the host read an out-of-memory condition from an error frame (which
-/// carries no `oom_class`). Both are trusted; the distinction is for the log.
+/// carries no `oom_class`). Host failures are priced separately on discrete GPUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorFrameOom {
     /// The worker's own `INFERENCE_OOM_*` sentinel. Logged as `marker`.
@@ -12,6 +12,8 @@ pub enum ErrorFrameOom {
     /// The message matched [`message_oom_tier`]'s patterns. Logged as
     /// `error_frame`.
     Prose,
+    /// The host allocator ran out of system RAM.
+    HostRam,
 }
 
 impl ErrorFrameOom {
@@ -20,6 +22,7 @@ impl ErrorFrameOom {
         match self {
             Self::Marker => OOM_SOURCE_MARKER,
             Self::Prose => OOM_SOURCE_ERROR_FRAME,
+            Self::HostRam => "host_ram",
         }
     }
 }
@@ -63,19 +66,30 @@ pub(super) struct OomEvidence {
     trust: OomTrust,
 }
 
+pub(super) enum FloorEvent {
+    Clean,
+    Death,
+    Crash,
+    HostSingle,
+    Device,
+    Other,
+}
+
 impl VramLedger {
-    /// Count consecutive `failed` windows that carried one item into less
+    /// Count consecutive failed windows that carried one item into less
     /// room than one item costs ([`Self::one_unit_appetite_mb_locked`]); at
     /// [`OOM_WINDOWS_AT_FLOOR`] the replica is unrunnable. A clean window
     /// clears the count; an aborted one neither counts nor clears, nor does
     /// one that failed while macOS was paging, which leaves every window that
     /// little room.
     ///
-    /// A worker that `died` running one unit counts whatever room the ledger
+    /// A worker that died running one unit counts whatever room the ledger
     /// saw, where a death may be a host RAM kill ([`death_may_be_ram`]): the
     /// batch cannot shrink further. The count passes to the next replica.
     ///
-    /// Condemning remembers the model's working set on this GPU: the next load
+    /// Confirmed host failures at one item also count regardless of VRAM.
+    /// Both use a temporary refusal. Only device failures establish a GPU
+    /// working set for the model. In that case the next load
     /// is refused while the refusal room ([`Self::refusal_room_locked`],
     /// margin reserve not deducted) is below it.
     pub(super) fn note_floor_oom_locked(
@@ -83,23 +97,26 @@ impl VramLedger {
         state: &mut LedgerState,
         worker: WorkerId,
         charge: Option<GrantCharge>,
-        failed: bool,
-        died: bool,
-        clean: bool,
+        event: FloorEvent,
     ) -> Option<UnrunnableReplica> {
         let entry = state.workers.get(&worker)?;
         let one_unit = self.one_unit_appetite_mb_locked(state, entry);
         let key = (entry.inference_id.clone(), entry.gpu.clone());
-        let at_floor = failed
-            && charge
-                .filter(|charge| !charge.pressure.paging())
-                .is_some_and(|charge| {
-                    charge.unit_budget <= 1
-                        && ((charge.room as f64) < one_unit
-                            || (died && death_may_be_ram(state, &key.1, &charge)))
-                });
+        // Confirmed single-item host failures cannot be solved by freeing
+        // VRAM. Use the same expiring refusal as a possible host OOM kill.
+        let fatal = matches!(event, FloorEvent::Death | FloorEvent::Crash);
+        let temporary = fatal || matches!(event, FloorEvent::HostSingle);
+        let at_floor = matches!(event, FloorEvent::HostSingle)
+            || matches!(event, FloorEvent::Device | FloorEvent::Death)
+                && charge
+                    .filter(|charge| !charge.pressure.paging())
+                    .is_some_and(|charge| {
+                        charge.unit_budget <= 1
+                            && ((charge.room as f64) < one_unit
+                                || (temporary && death_may_be_ram(state, &key.1, &charge)))
+                    });
         let entry = state.workers.get_mut(&worker)?;
-        if clean {
+        if matches!(event, FloorEvent::Clean) {
             entry.oom_at_floor = 0;
             // A clean window, not a load, clears the working set: a load only
             // proves the weights fit.
@@ -107,18 +124,23 @@ impl VramLedger {
             state.death_verdicts.remove(&key);
             if let Some(cal) = state.calibration.get_mut(&key) {
                 cal.floor_strikes = 0;
+                cal.consecutive_deaths = 0;
             }
             return None;
         }
-        if !at_floor {
-            return None;
+        let mut strikes = 0;
+        if fatal {
+            let cal = state.calibration.entry(key.clone()).or_default();
+            cal.consecutive_deaths = cal.consecutive_deaths.saturating_add(1);
+            strikes = cal.consecutive_deaths;
         }
-        entry.oom_at_floor = entry.oom_at_floor.saturating_add(1);
-        let strikes = entry.oom_at_floor;
-        if died {
-            state.calibration.entry(key).or_default().floor_strikes = strikes;
+        if at_floor {
+            entry.oom_at_floor = entry.oom_at_floor.saturating_add(1);
+            strikes = strikes.max(entry.oom_at_floor);
+            if temporary {
+                state.calibration.entry(key).or_default().floor_strikes = entry.oom_at_floor;
+            }
         }
-        let entry = state.workers.get(&worker)?;
         if strikes < OOM_WINDOWS_AT_FLOOR {
             return None;
         }
@@ -126,7 +148,7 @@ impl VramLedger {
         let gpu = entry.gpu.clone();
         let base_mb = entry.base_mb.unwrap_or(0);
         // A death says nothing about what the model needs: no working set.
-        if died {
+        if temporary {
             state
                 .death_verdicts
                 .insert((inference_id.clone(), gpu.clone()), Instant::now());
@@ -136,7 +158,7 @@ impl VramLedger {
                 gpu,
                 base_mb,
                 needs_mb: 0,
-                died: true,
+                refusal_duration: Some(self.death_verdict_lapse),
             });
         }
         // A lower bound: base plus more than the failed window's room, and
@@ -153,7 +175,7 @@ impl VramLedger {
             gpu,
             base_mb,
             needs_mb,
-            died: false,
+            refusal_duration: None,
         })
     }
 
@@ -227,12 +249,8 @@ impl VramLedger {
 
     /// A replica whose process died holding a granted window (`charge`).
     ///
-    /// Where the death may be a host RAM kill ([`death_may_be_ram`]), the
-    /// (model, device) is capped at half that window's unit budget for the
-    /// life of this process, at least one unit. Without the cap the next
-    /// replica is admitted for the batch that died, and dies again. A window
-    /// the queue sized sets no cap: its size says nothing about the batch
-    /// the model can run. An item-capped window does, since the cap sized it.
+    /// Cap at half the budget even when the queue limited the batch.
+    /// Full clean windows earn a retry under the normal live memory limits.
     ///
     /// On a unified-memory device the death is also a negative: the replica
     /// is deflated and its (model, GPU) anchor halved, for this run only.
@@ -246,20 +264,21 @@ impl VramLedger {
         let entry = state.workers.get(&worker)?;
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         let unified_ram_mb = state.gpus.get(&key.1)?.unified_ram_mb;
-        let sized_by_queue = charge.queue_bound && !charge.squeezed && charge.item_cap.is_none();
-        if death_may_be_ram(state, &key.1, &charge) && !sized_by_queue {
+        if death_may_be_ram(state, &key.1, &charge) {
             let cap = (charge.unit_budget / 2).max(1);
             let cal = state.calibration.entry(key.clone()).or_default();
             let cap = cal.death_cap_units.map_or(cap, |held| held.min(cap));
             cal.death_cap_units = Some(cap);
+            cal.death_confirmations = 0;
+            cal.death_retest_after = RETEST_WINDOWS << cal.death_retests;
+            cal.death_retests = (cal.death_retests + 1).min(RETEST_MAX_DOUBLINGS);
             tracing::warn!(
                 model = %key.0,
                 gpu = %key.1,
                 died_at_units = charge.unit_budget,
                 batch_cap_units = cap,
-                "a worker died while running a granted window; this model's \
-                 batches on this device are capped at half that batch until \
-                 the server restarts"
+                retest_after = cal.death_retest_after,
+                "possible memory kill, limiting batches until full windows run cleanly"
             );
         }
         let ram_mb = unified_ram_mb?;
@@ -312,22 +331,22 @@ pub struct UnrunnableReplica {
     /// The GPU's limit with the reserve deducted, which a window is priced
     /// against; the refusal room and `needs_mb` leave the margin reserve out.
     pub room_mb: u64,
-    /// The last strike was a worker death, not an out-of-memory error:
-    /// `needs_mb` is 0 and the refusal lapses ([`DEATH_VERDICT_LAPSE`]).
-    pub died: bool,
+    /// The last strike was a worker death or a host allocation failure.
+    /// `needs_mb` is 0 and the refusal lapses after this duration.
+    pub refusal_duration: Option<Duration>,
 }
 
 impl std::fmt::Display for UnrunnableReplica {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.died {
+        if let Some(duration) = self.refusal_duration {
             return write!(
                 f,
-                "the worker of model {} died {} times in a row running a \
-                 single item on GPU {}; it is not loaded there again for {} s",
+                "the worker of model {} failed {} times in a row \
+                 on device {}; it is not loaded there again for {} s",
                 self.inference_id,
                 OOM_WINDOWS_AT_FLOOR,
                 self.gpu,
-                DEATH_VERDICT_LAPSE.as_secs()
+                duration.as_secs()
             );
         }
         write!(
@@ -349,9 +368,8 @@ impl std::fmt::Display for UnrunnableReplica {
 
 /// Allocator and driver failures worded without "out of memory". Mirrors the
 /// worker's `packing.OOM_MESSAGE_PATTERNS`, lower-cased.
-const OOM_MESSAGE_PATTERNS: [&str; 10] = [
+const OOM_MESSAGE_PATTERNS: [&str; 9] = [
     "mps backend out of memory",
-    "enforce fail at alloc_cpu.cpp",
     "cublas_status_alloc_failed",
     "cudnn_status_alloc_failed",
     "cusolver_status_alloc_failed",
@@ -361,9 +379,6 @@ const OOM_MESSAGE_PATTERNS: [&str; 10] = [
     "hiperroroutofmemory",
     "hiperrormemoryallocation",
 ];
-
-/// Fragment pairs that must share a line (`packing.OOM_MESSAGE_PAIRS`).
-const OOM_MESSAGE_PAIRS: [(&str, &str); 1] = [("defaultcpuallocator", "allocate memory")];
 
 /// The device-scoped form of "out of memory": the words **plus** a device-API
 /// token as a whole word in the same line (`packing.OOM_DEVICE_TOKENS`).
@@ -434,6 +449,9 @@ pub(super) fn oom_verdict(
         // An older worker's bare `oom` flag.
         return OomVerdict::Trusted(OomTrust::Outright);
     };
+    if class.host_ram {
+        return OomVerdict::Trusted(OomTrust::Outright);
+    }
     match class.source.as_str() {
         OOM_SOURCE_TYPED | OOM_SOURCE_MARKER => OomVerdict::Trusted(OomTrust::Outright),
         OOM_SOURCE_MESSAGE_PATTERN => {
@@ -559,32 +577,38 @@ fn contains_word(line: &str, token: &str) -> bool {
     })
 }
 
-/// Whether a worker error message names an out-of-memory condition:
-/// [`ErrorFrameOom::Marker`] for an `INFERENCE_OOM_*` prefix,
-/// [`ErrorFrameOom::Prose`] for a recognised wording, `None` otherwise.
-///
-/// Must match the worker's `packing._pattern_oom` exactly. A bare "out of
-/// memory" only counts beside a device-API token, and every rule is tested
-/// per line, so a traceback's file path cannot supply the token.
+/// Mirror the worker's classification. An outer sentinel owns the error.
+/// Otherwise device evidence wins, and paired fragments must share a line.
 pub fn message_oom_tier(message: &str) -> Option<ErrorFrameOom> {
-    if message.contains("INFERENCE_OOM_BATCH_SIZE_1:") || message.contains("INFERENCE_OOM_WINDOW:")
+    let markers = [
+        ("INFERENCE_OOM_HOST_RAM:", ErrorFrameOom::HostRam),
+        ("INFERENCE_OOM_BATCH_SIZE_1:", ErrorFrameOom::Marker),
+        ("INFERENCE_OOM_WINDOW:", ErrorFrameOom::Marker),
+    ];
+    if let Some((_, tier)) = markers
+        .into_iter()
+        .filter_map(|(marker, tier)| message.find(marker).map(|pos| (pos, tier)))
+        .min_by_key(|(pos, _)| *pos)
     {
-        return Some(ErrorFrameOom::Marker);
+        return Some(tier);
     }
-    let prose = message.lines().any(|line| {
+    let mut host = false;
+    for line in message.lines() {
         let lowered = line.to_ascii_lowercase();
-        OOM_MESSAGE_PATTERNS
+        if OOM_MESSAGE_PATTERNS
             .iter()
             .any(|pattern| lowered.contains(pattern))
-            || OOM_MESSAGE_PAIRS
-                .iter()
-                .any(|(first, second)| lowered.contains(first) && lowered.contains(second))
             || (lowered.contains(OOM_DEVICE_PHRASE)
                 && OOM_DEVICE_TOKENS
                     .iter()
                     .any(|token| contains_word(&lowered, token)))
-    });
-    prose.then_some(ErrorFrameOom::Prose)
+        {
+            return Some(ErrorFrameOom::Prose);
+        }
+        host |= lowered.contains("enforce fail at alloc_cpu.cpp")
+            || (lowered.contains("defaultcpuallocator") && lowered.contains("allocate memory"));
+    }
+    host.then_some(ErrorFrameOom::HostRam)
 }
 
 /// [`message_oom_tier`] as a predicate, for the parity tests.
