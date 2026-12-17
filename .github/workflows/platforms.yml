@@ -1,12 +1,15 @@
 # Windows and macOS check: builds the workspace for the two shipped non-Linux
 # targets with warnings as errors, runs the platform-specific Rust tests and
-# the inference worker's tests natively. Manual dispatch only, like nix.yml;
-# run it before tagging, since release.yml is the only other place these
-# targets are built.
+# the inference worker's tests natively. Run it before tagging. Also check
+# edits to this workflow in the PR that introduces them, since manual
+# dispatch requires the workflow to exist on the default branch.
 name: platforms
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/platforms.yml
 
 permissions:
   contents: read
@@ -64,7 +67,7 @@ jobs:
 
       - name: Platform tests
         if: ${{ !cancelled() && steps.check.outcome == 'success' }}
-        run: cargo test -p panoptikon --bin panoptikon -- ownership inferio::mps inferio::cpu host_paths probe_dispatches_on case_drifted walkers_casing non_utf8_database
+        run: cargo test -p panoptikon --bin panoptikon -- ownership inferio::mps inferio::cpu inferio::ledger::tests::host_ram host_paths probe_dispatches_on case_drifted walkers_casing non_utf8_database
 
       - name: Worker tests
         if: ${{ !cancelled() }}
