@@ -102,7 +102,16 @@ ENV PANOPTIKON_CONFIG_PATH=/app/config/server/docker.toml
 # (overlay2 on ZFS); copying always works. Set so a `panoptikon setup` re-run
 # inside the container, login sessions included, inherits it.
 ENV UV_LINK_MODE=copy
-RUN env | grep -E '^(PANOPTIKON_|UV_LINK_MODE=)' >> /etc/environment
+# Model caches on the cache volume for every uid, and for a login session as
+# root, which keeps root's HOME: Hugging Face, torch and uv follow
+# XDG_CACHE_HOME; EasyOCR otherwise keeps its weights in ~/.EasyOCR; torch's
+# compile cache otherwise asks getpass for a user name, which fails for a uid
+# the image has no entry for.
+ENV XDG_CACHE_HOME=/home/ubuntu/.cache \
+    EASYOCR_MODULE_PATH=/home/ubuntu/.cache/EasyOCR \
+    TORCHINDUCTOR_CACHE_DIR=/home/ubuntu/.cache/torchinductor
+RUN env | grep -E '^(PANOPTIKON_|UV_LINK_MODE=|XDG_CACHE_HOME=|EASYOCR_MODULE_PATH=|TORCHINDUCTOR_CACHE_DIR=)' \
+        >> /etc/environment
 # HOME is the same for every process the container starts, root included, so
 # models download to the cache volume (/home/ubuntu/.cache).
 ENV HOME=/home/ubuntu
@@ -137,7 +146,9 @@ RUN panoptikon setup --accelerator ${ACCELERATOR} \
     && mkdir -p /app/data /home/ubuntu/.cache \
     && chown -R ubuntu:0 /app /home/ubuntu \
     && chmod -R g=u /app /home/ubuntu
-USER ubuntu
+# Numeric, so Kubernetes runAsNonRoot can verify it; Docker resolves it to the
+# same `ubuntu` entry and groups.
+USER 1000
 
 # 6342 private admin, 6339 public restricted (see config/server/docker.toml).
 EXPOSE 6342 6339

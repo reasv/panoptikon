@@ -382,13 +382,21 @@ jobs:
             -t "$IMAGE:${GITHUB_REF_NAME}${{ matrix.suffix }}" \
             -t "$IMAGE:latest${{ matrix.suffix }}" .
 
-      # Hosted runners have no AMD GPU, so the smoke test below cannot tell a
-      # HIP build of torch from a CPU one: check the venv's torch directly.
-      - name: ROCm torch build
-        if: matrix.accelerator == 'rocm'
+      # Hosted runners have no GPU, so the smoke test below cannot tell a GPU
+      # build of torch from a CPU one, or a CUDA build from a HIP one: check
+      # the venv's torch directly.
+      - name: GPU torch build
+        if: matrix.accelerator != 'cpu'
+        env:
+          ACCELERATOR: ${{ matrix.accelerator }}
         run: |
-          docker run --rm --entrypoint sh "$IMAGE:${GITHUB_REF_NAME}${{ matrix.suffix }}" -c \
-            'cd /app/runtime/pysrc/* && /app/runtime/venv/bin/python -c "import torch, inferio_worker; assert torch.version.hip, torch.__version__"'
+          case "$ACCELERATOR" in
+            cuda) BUILD=cuda ;;
+            rocm) BUILD=hip ;;
+            *) echo "no torch build known for '$ACCELERATOR'"; exit 1 ;;
+          esac
+          docker run --rm --network none -e BUILD="$BUILD" --entrypoint sh "$IMAGE:${GITHUB_REF_NAME}${{ matrix.suffix }}" -c \
+            'cd /app/runtime/pysrc/* && /app/runtime/venv/bin/python -c "import os, torch, inferio_worker; assert getattr(torch.version, os.environ[\"BUILD\"]), torch.__version__; print(torch.__version__)"'
 
       # Same spirit as the binary smoke test: boot the container with the
       # fixture DB mounted as the data volume, then assert the API and the
@@ -492,6 +500,35 @@ jobs:
             test -s "$SMOKE/thumb.bin"
             echo "Fixture assertions passed"
           fi
+
+      # The image also runs under any uid in group 0 (Docker's group for a uid
+      # the image has no entry for). Boot it
+      # as one on fresh volumes to pin that layout: health is probed from
+      # inside the container, so no host port is mapped.
+      - name: Arbitrary uid boot
+        run: |
+          set -euo pipefail
+          container=$(docker create --user 1234 --network none \
+            -v /app/data -v /app/config -v /home/ubuntu/.cache \
+            "$IMAGE:${GITHUB_REF_NAME}${{ matrix.suffix }}")
+          cleanup() {
+            if [ "$?" != 0 ]; then docker logs "$container" 2>&1 || true; fi
+            docker rm -f -v "$container" > /dev/null
+          }
+          trap cleanup EXIT
+          docker start "$container"
+          for i in $(seq 1 60); do
+            if docker exec "$container" curl -fsS http://127.0.0.1:6342/api/client-config > /dev/null 2>&1; then
+              ids=$(docker exec "$container" id -u || true):$(docker exec "$container" id -g || true)
+              test "$ids" = 1234:0 || { echo "expected uid:gid 1234:0, got '$ids'"; exit 1; }
+              # Models download to the cache volume later, not at boot.
+              docker exec "$container" sh -c 'for d in /app/data /home/ubuntu/.cache; do : > "$d/.uid-probe" && rm "$d/.uid-probe" || exit 1; done'
+              echo "healthy as uid 1234 in group 0"; exit 0
+            fi
+            [ "$(docker inspect -f '{{.State.Running}}' "$container")" = true ] || break
+            sleep 2
+          done
+          echo "container did not become healthy as uid 1234"; exit 1
 
       - name: Container logs on failure
         if: failure()

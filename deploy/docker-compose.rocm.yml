@@ -45,7 +45,8 @@ services:
       - panoptikon-data:/app/data
       # Gateway config + custom inference model registries (config/inference/).
       - panoptikon-config:/app/config
-      # Model weights (Hugging Face cache) — survives container updates.
+      # Model weights (Hugging Face, torch and EasyOCR caches) — survive
+      # container updates.
       - panoptikon-cache:/home/ubuntu/.cache
       # YOUR MEDIA: mount every directory you want indexed (read-only), then
       # add the container-side paths (e.g. /media/pictures) as allowed
