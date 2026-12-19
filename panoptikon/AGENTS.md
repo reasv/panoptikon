@@ -186,6 +186,15 @@ Behavior (important)
   - Both scan-side tables auto-heal `blocked` rows in one pass at scan start, probing only the distinct blockers actually present. HTML renderer absence is not negatively cached, so a newly installed browser can clear waiting HTML rows on the next scan without a gateway restart; other backend cache lifetimes retain their own behavior. Extraction jobs use the same blocker probes for their ledger.
   - Audit surface: `GET /api/jobs/data/failures` and `GET /api/jobs/scan/failures` (filterable by setter/class/stage/mime prefix, paginated, each response carrying the unpaginated total), surfaced as the job page's "Failed files" card. `visual_attempts` has no endpoint yet — a visuals failure is visible only through the `scan_errors` audit row images write and through the logs.
   - Sliced image inputs are re-encoded in their source format (PNG stays PNG with alpha; unknown formats fall back to PNG); JPEG slices keep the quality-85 encoder. PDF pages and HTML screenshots are sliced using their own rendered dimensions, other frames use the item's stored dimensions.
+  - Extraction still images (`image_frames` and `md5_image`, excluding
+    GIFs) reserve the job's intermediate bytes before reading. Keep the
+    loader slot until the byte charge is final. A slice takes the whole
+    budget while preparing. Never wait for more bytes while holding a
+    partial charge. Release the source and reservation first, then retry
+    once on the same handle. Keep the charge with the blocking task and
+    then the shared upload bytes, including retries and cancelled bodies.
+    Other loaders still charge after preparation. Oversized singletons
+    and codec scratch can exceed the budget.
   - Tag output text entries keep Python's ordering: namespaces in first-appearance order, tags confidence-sorted within each namespace. Empty `metadata` objects produce no metadata text entry.
   - `data_log` start and end times use the same local-time format (`db::extraction_write::current_iso_timestamp`), and incomplete-job cleanup runs before the remaining count so `[jobs].atomic_extraction_jobs` cleanup is reflected in it.
   - File scan jobs honor `filescan_filter` (PQL `Match`) during stage-1/2 file filtering and apply `job_filters` entries that include `file_scan` after scans to delete files that violate the rules.

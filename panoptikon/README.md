@@ -361,6 +361,19 @@ image exceeds the budget, it can run alone. The per-image limit
 `jobs.image_decode_memory_limit_mb` still applies. Codec buffers and
 other work can add to process memory.
 
+Extraction jobs have a separate input budget,
+`jobs.intermediate_data_budget_mb`. The gateway reserves space before
+reading still images for prediction or MD5 lookup. Small files can load
+together. A larger file can use the whole budget, and slicing an image
+uses the whole budget during decoding and encoding. The gateway keeps
+space for the resulting inputs through upload and any retries.
+
+An individual image can exceed the budget. Its decoded pixels, crops and
+encoder buffers can require several times its file size. Other inputs,
+including GIFs, videos and documents, are prepared before their encoded
+data is charged. Lower `jobs.loader_concurrency` to reduce overlapping
+preparation of those inputs.
+
 An empty included directory is accepted when the selected index database has
 no indexed files beneath it, allowing a new database to begin with a future
 watch target. If indexed rows already exist beneath an empty directory, full

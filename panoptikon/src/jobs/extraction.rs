@@ -11,7 +11,7 @@ use sqlx::{
     Row,
     sqlite::{SqliteArguments, SqliteRow},
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::api_error::{ApiError, Blocker};
 use crate::db::extraction_errors::{
@@ -1001,7 +1001,8 @@ async fn run_extraction_job_inner(
             )));
         }
 
-        // Bounds concurrent loading; loaded items park on the byte budget.
+        // Still images reserve bytes before reading. Other loaders can park
+        // with their prepared data while waiting for the same byte budget.
         let loader_slots = Arc::new(Semaphore::new(context.loader_concurrency.max(1)));
         // Bounds unfinished loaded data of in-flight items (KiB permits). An
         // item larger than the whole budget clamps to capacity and runs alone.
@@ -1388,12 +1389,15 @@ async fn process_item(
             None => Ok(()),
         }
     };
+    let mut budget = ItemBudget::new(budget_slots, budget_capacity, abort);
     let load_span = counters.lock().await.data_load_time.start();
-    let prepare_result = input_handlers::prepare_item(index_db, model, item, detect_outros).await;
+    let prepare_result =
+        input_handlers::prepare_item(index_db, model, item, detect_outros, &mut budget).await;
     drop(load_span);
     let prepared = match prepare_result {
         Ok(prepared) => prepared,
         Err(err) => {
+            drop(budget);
             return record_verdict(
                 crate::db::extraction_errors::STAGE_PREPARE,
                 &sha256,
@@ -1407,6 +1411,12 @@ async fn process_item(
     };
 
     if prepared.inputs.is_empty() {
+        drop(budget);
+        // Admission can finish after the job stopped. An interrupted read
+        // must never turn into a successful empty result.
+        if abort.is_set() {
+            return Ok(());
+        }
         let result =
             output_handlers::write_placeholder(index_db, model, job_id, &prepared.item).await;
         if result.is_ok() {
@@ -1442,27 +1452,14 @@ async fn process_item(
         return result.map(|_| ());
     }
 
-    let inference_inputs = input_handlers::apply_threshold(prepared.inputs, threshold);
-    // Reserve budget for the loaded data *before* releasing the loader slot:
-    // when the budget is exhausted this parks with the slot still held, so
-    // once every loader slot is parked no new loads start. The clamp lets an
-    // item bigger than the whole budget run alone rather than deadlock.
-    let kib = input_memory_kib(&inference_inputs);
-    let _budget_permits = if kib > 0 {
-        let want = kib.min(budget_capacity);
-        Some(
-            budget_slots
-                .clone()
-                .acquire_many_owned(want)
-                .await
-                .map_err(|_| ApiError::internal("Extraction budget semaphore closed"))?,
-        )
-    } else {
-        None
-    };
+    let mut inference_inputs = input_handlers::apply_threshold(prepared.inputs, threshold);
+    // Keep the loader slot until the inputs are booked. Never acquire a
+    // second charge for a still that already holds its reservation.
+    let _budget_permits = budget.finish(&mut inference_inputs).await?;
     drop(loader_permit);
 
-    let segments = inference_inputs.len() as i64;
+    let input_count = inference_inputs.len();
+    let segments = input_count as i64;
     // The model is unavailable for a stated window; nothing was attempted.
     if abort.is_set() {
         return Ok(());
@@ -1480,6 +1477,9 @@ async fn process_item(
         &mut requeued,
     )
     .await;
+    // The last retry is over. Still-image permits follow any remaining
+    // transport clones, independently of the database writer.
+    drop(inference_inputs);
 
     // A transient failure: no ledger row, the item stays selectable next run.
     let note_transient = async |stage: &str, error: String, detail: String| {
@@ -1546,10 +1546,10 @@ async fn process_item(
         }
     };
 
-    let survivors = surviving_input_indices(inference_inputs.len(), &inference.slot_errors);
+    let survivors = surviving_input_indices(input_count, &inference.slot_errors);
 
     let outputs = match classify_slot_errors(
-        inference_inputs.len(),
+        input_count,
         &inference.slot_errors,
         targets_text_entity(model),
     ) {
@@ -1562,7 +1562,7 @@ async fn process_item(
                     stage = crate::db::extraction_errors::STAGE_INFERENCE,
                     error_class = error.class.as_str(),
                     input = error.index,
-                    inputs_total = inference_inputs.len(),
+                    inputs_total = input_count,
                     error = %error.message,
                     "inference rejected one of the item's inputs; keeping the rest"
                 );
@@ -1845,6 +1845,78 @@ async fn clear_ledger_row(
             error = ?err,
             "failed to clear an extraction failure after a successful item"
         );
+    }
+}
+
+/// One item's claim on the job's byte budget. All loaders take a loader
+/// slot first, and no loader can wait for more bytes while holding a claim.
+struct ItemBudget<'a> {
+    slots: &'a Arc<Semaphore>,
+    capacity: u32,
+    abort: &'a JobAbort,
+    still: Option<OwnedSemaphorePermit>,
+}
+
+impl<'a> ItemBudget<'a> {
+    fn new(slots: &'a Arc<Semaphore>, capacity: u32, abort: &'a JobAbort) -> Self {
+        Self {
+            slots,
+            capacity,
+            abort,
+            still: None,
+        }
+    }
+
+    async fn acquire(&self, kib: u32) -> ApiResult<OwnedSemaphorePermit> {
+        Arc::clone(self.slots)
+            .acquire_many_owned(kib.min(self.capacity))
+            .await
+            .map_err(|_| ApiError::internal("Extraction budget semaphore closed"))
+    }
+
+    async fn finish(
+        mut self,
+        inputs: &mut [InferenceInput],
+    ) -> ApiResult<Option<OwnedSemaphorePermit>> {
+        let wanted = input_memory_kib(inputs).min(self.capacity);
+        if wanted == 0 {
+            return Ok(None);
+        }
+        let Some(mut permit) = self.still.take() else {
+            return self.acquire(wanted).await.map(Some);
+        };
+        // Slicing owned the entire budget. Give any excess back now that
+        // the source, raster and encoding scratch have gone.
+        let excess = permit
+            .num_permits()
+            .checked_sub(wanted as usize)
+            .ok_or_else(|| ApiError::internal("Still image exceeded its reservation"))?;
+        if excess > 0 {
+            drop(permit.split(excess));
+        }
+        // A cancelled predict can leave a body chunk in the transport.
+        // Share one charge across all slices, retries and body clones.
+        let permit = Arc::new(permit);
+        for input in inputs {
+            if let Some(InferenceFile::Bytes(bytes)) = &mut input.file {
+                *bytes = axum::body::Bytes::from_owner(ChargedImage {
+                    bytes: std::mem::take(bytes),
+                    _permit: Arc::clone(&permit),
+                });
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct ChargedImage {
+    bytes: axum::body::Bytes,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for ChargedImage {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -4906,6 +4978,128 @@ mod tests {
         }
     }
 
+    async fn prepare_for_verdict(
+        index_db: &str,
+        model: &ModelMetadata,
+        item: JobInputData,
+    ) -> ApiResult<PreparedItem> {
+        let slots = Arc::new(Semaphore::new(1));
+        let abort = JobAbort::default();
+        let mut budget = ItemBudget::new(&slots, 1, &abort);
+        input_handlers::prepare_item(index_db, model, item, true, &mut budget).await
+    }
+
+    #[tokio::test]
+    async fn still_image_whole_and_md5_share_space_until_the_last_body_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.png");
+        image::DynamicImage::new_rgb8(8, 8).save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(original.len() < 1024);
+        let item = image_item(1, "one", path.to_str().unwrap());
+        let slots = Arc::new(Semaphore::new(2));
+        let abort = JobAbort::default();
+        let mut bodies = Vec::new();
+        for handler in ["image_frames", "md5_image"] {
+            let mut model = image_model();
+            model.input_handler = handler.into();
+            let mut budget = ItemBudget::new(&slots, 2, &abort);
+            let mut prepared =
+                input_handlers::prepare_item("unused", &model, item.clone(), true, &mut budget)
+                    .await
+                    .unwrap();
+            if handler == "md5_image" {
+                assert_eq!(prepared.inputs[0].data["md5"], "md5_one");
+            }
+            let Some(InferenceFile::Bytes(raw)) = &prepared.inputs[0].file else {
+                panic!()
+            };
+            let ptr = raw.as_ptr() as usize;
+            assert!(budget.finish(&mut prepared.inputs).await.unwrap().is_none());
+            let Some(InferenceFile::Bytes(bytes)) = &prepared.inputs[0].file else {
+                panic!()
+            };
+            assert_eq!(ptr, bytes.as_ptr() as usize);
+            assert_eq!(bytes.as_ref(), original.as_slice());
+            bodies.push(bytes.slice(..1));
+        }
+        assert_eq!(slots.available_permits(), 0);
+        let retry = bodies[0].clone();
+        drop(bodies);
+        assert_eq!(slots.available_permits(), 1);
+        drop(retry);
+        assert_eq!(slots.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn still_image_slices_share_one_reduced_charge_even_with_identical_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.png");
+        image::DynamicImage::new_rgba8(100, 10).save(&path).unwrap();
+        let mut item = image_item(1, "wide", path.to_str().unwrap());
+        // The stale index would have sent this whole.
+        item.width = Some(64);
+        item.height = Some(64);
+        let mut model = image_model();
+        model.input_handler_opts.insert(
+            "slice_settings".into(),
+            serde_json::json!({"minimum_size": 32}),
+        );
+        let slots = Arc::new(Semaphore::new(8));
+        let abort = JobAbort::default();
+        let mut budget = ItemBudget::new(&slots, 8, &abort);
+        let mut prepared = input_handlers::prepare_item("unused", &model, item, true, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(prepared.inputs.len(), 4);
+        assert_eq!(slots.available_permits(), 0);
+        let retained = input_memory_kib(&prepared.inputs) as usize;
+        assert!(retained < 8);
+        assert!(budget.finish(&mut prepared.inputs).await.unwrap().is_none());
+        let retry = prepared.inputs[3].clone();
+        drop(prepared);
+        assert_eq!(slots.available_permits(), 8 - retained);
+        drop(retry);
+        assert_eq!(slots.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn still_image_stopped_while_waiting_does_not_read_a_bad_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.png");
+        std::fs::write(&path, b"invalid").unwrap();
+        let item = image_item(1, "bad", path.to_str().unwrap());
+        let slots = Arc::new(Semaphore::new(1));
+        let abort = JobAbort::default();
+        // A different input handler booked its data after loading.
+        let mut other = [InferenceInput::new(
+            Value::Null,
+            Some(InferenceFile::Bytes(vec![1].into())),
+        )];
+        let held = ItemBudget::new(&slots, 1, &abort)
+            .finish(&mut other)
+            .await
+            .unwrap();
+        let mut budget = ItemBudget::new(&slots, 1, &abort);
+        let model = image_model();
+        let mut waiting = Box::pin(input_handlers::prepare_item(
+            "unused",
+            &model,
+            item,
+            true,
+            &mut budget,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        abort.freeze();
+        drop(held);
+        assert!(waiting.await.unwrap().inputs.is_empty());
+        assert_eq!(slots.available_permits(), 1);
+    }
+
     /// Real multipart requests, job accounting and SQLite output. A proxy
     /// change or a recovered endpoint must make the next run sufficient.
     #[tokio::test]
@@ -5159,11 +5353,10 @@ mod tests {
             "both items are work before anything failed"
         );
 
-        let err = input_handlers::prepare_item(
+        let err = prepare_for_verdict(
             "unused",
             &model,
             image_item(1, "sha_corrupt", corrupt.to_string_lossy().as_ref()),
-            true,
         )
         .await
         .expect_err("an unparseable header must fail the item");
@@ -5300,7 +5493,7 @@ mod tests {
             let missing = dir.path().join(format!("gone.{}", &mime[6..]));
             let mut item = image_item(1, "sha_one", missing.to_string_lossy().as_ref());
             item.item_type = mime.to_string();
-            let err = input_handlers::prepare_item("unused", &model, item, true)
+            let err = prepare_for_verdict("unused", &model, item)
                 .await
                 .expect_err("a missing file must fail the item");
             assert_eq!(
@@ -5322,7 +5515,7 @@ mod tests {
         item.duration = Some(10.0);
         item.video_tracks = Some(1);
 
-        let err = input_handlers::prepare_item(index_db, &model, item, true)
+        let err = prepare_for_verdict(index_db, &model, item)
             .await
             .expect_err("ffmpeg must reject a file that is not a container");
         assert_eq!(err.kind(), ApiErrorKind::Input);
