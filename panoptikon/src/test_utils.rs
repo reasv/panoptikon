@@ -48,6 +48,49 @@ pub(crate) fn temp_path(label: &str) -> TempPath {
     TempPath::from_path(std::env::temp_dir().join(name))
 }
 
+/// How long a test waits for real work (an ffmpeg encode) before calling it
+/// hung. A hang detector, not a speed bound: every wait ends as soon as the
+/// work does, and a host compacting memory can make an encode 100x slower.
+pub(crate) const HANG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Runs `body` with every panic whose message is exactly `message` kept off
+/// the test log, on any thread. Every other panic still reaches the hook that
+/// was installed first. The filter is installed once and never swapped back,
+/// so tests running at the same time cannot restore each other's hooks out
+/// of order and leave every later failure without its message.
+pub(crate) fn quiet_panics<T>(message: &'static str, body: impl FnOnce() -> T) -> T {
+    static QUIET: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    fn quiet() -> MutexGuard<'static, Vec<&'static str>> {
+        QUIET.lock().unwrap_or_else(|err| err.into_inner())
+    }
+    struct Unquiet(&'static str);
+    impl Drop for Unquiet {
+        fn drop(&mut self) {
+            let mut quiet = quiet();
+            if let Some(at) = quiet.iter().position(|held| *held == self.0) {
+                quiet.swap_remove(at);
+            }
+        }
+    }
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let text = match payload.downcast_ref::<&str>() {
+                Some(text) => Some(*text),
+                None => payload.downcast_ref::<String>().map(String::as_str),
+            };
+            if !text.is_some_and(|text| quiet().contains(&text)) {
+                previous(info);
+            }
+        }));
+    });
+    quiet().push(message);
+    let _unquiet = Unquiet(message);
+    body()
+}
+
 /// Serializes tests that read or mutate process-global environment variables
 /// consumed by `Settings::load` (templated variables like LOGLEVEL).
 /// Every test that calls `Settings::load` *or*
@@ -97,6 +140,21 @@ pub(crate) fn absent_path(name: &str) -> String {
     format!("{}{}{name}", absent_root(), std::path::MAIN_SEPARATOR)
 }
 
+/// Replaces `path` with a new executable file holding `contents`, written by
+/// a child process. A write descriptor held by this process is inherited by
+/// any child another test thread forks meanwhile, and running the file
+/// before that child execs fails with ETXTBSY.
+#[cfg(unix)]
+pub(crate) fn write_executable(path: &std::path::Path, contents: &str) {
+    let script = r#"rm -f "$2" && printf '%s' "$1" > "$2" && chmod 755 "$2""#;
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", script, "sh", contents])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not write {}", path.display());
+}
+
 /// Writes a per-database `config.toml` carrying only `detect_outros`, at the
 /// path `SystemConfigStore::from_env()` resolves for `index_db`.
 ///
@@ -111,18 +169,40 @@ pub(crate) fn write_detect_outros_config(index_db: &str, detect_outros: bool) {
     std::fs::write(&path, format!("detect_outros = {detect_outros}\n")).unwrap();
 }
 
+/// Asserts the global subscriber is `AskEveryEvent`, installing it if the
+/// load-time constructor below did not.
+pub(crate) fn install_ask_every_event() {
+    assert!(
+        try_install_ask_every_event(),
+        "another global subscriber was installed first"
+    );
+}
+
 /// Install, once per test process, a global subscriber that drops every event
 /// but answers `sometimes` for every callsite. tracing caches a callsite's
-/// interest process-wide at its first hit; without this, a thread with no
-/// capture can cache `never` and so drop the event for a thread capturing it.
-/// With it, every event asks the emitting thread's own subscriber.
-pub(crate) fn install_ask_every_event() {
+/// interest process-wide at its first hit, and while at most one subscriber
+/// is registered it asks only the hitting thread's: a thread with no capture
+/// caches `never` and so drops the event for a thread capturing it, even one
+/// whose capture already exists. With this one always registered, every event
+/// asks the emitting thread's own subscriber. Returns whether it is ours.
+fn try_install_ask_every_event() -> bool {
     use tracing_subscriber::layer::SubscriberExt;
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
-    INSTALLED.call_once(|| {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
         let subscriber = tracing_subscriber::registry().with(AskEveryEvent);
-        tracing::subscriber::set_global_default(subscriber).expect("no global subscriber yet");
-    });
+        tracing::subscriber::set_global_default(subscriber).is_ok()
+    })
+}
+
+// Installed at load, before the harness starts a test thread: a capture made
+// with a bare `set_default`, or a callsite first hit before some test's first
+// capture, is then covered too. The body only allocates and sets atomics and
+// never panics; `install_ask_every_event` reports a failure in a test.
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn install_ask_every_event_at_load() {
+        try_install_ask_every_event();
+    }
 }
 
 struct AskEveryEvent;
@@ -142,6 +222,46 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AskEveryEvent {
     ) -> bool {
         false
     }
+}
+
+#[derive(Clone, Default)]
+struct CapturedLogs(std::sync::Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut message = String::new();
+        event.record(&mut MessageField(&mut message));
+        self.0
+            .lock()
+            .unwrap()
+            .push((*event.metadata().level(), message));
+    }
+}
+
+struct MessageField<'a>(&'a mut String);
+
+impl tracing::field::Visit for MessageField<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        }
+    }
+}
+
+/// Run `body` with the capture installed on **this thread only**
+/// (`with_default`), so tests running in parallel cannot see each other's
+/// events, and return what it logged.
+pub(crate) fn captured_logs(body: impl FnOnce()) -> Vec<(tracing::Level, String)> {
+    use tracing_subscriber::layer::SubscriberExt;
+    install_ask_every_event();
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::registry().with(logs.clone());
+    tracing::subscriber::with_default(subscriber, body);
+    logs.0.lock().unwrap().clone()
 }
 
 /// One entry per WARN event this thread logs while the guard lives: its
@@ -218,4 +338,24 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCounts {
             .unwrap()
             .push((*metadata.level(), metadata.target()));
     }
+}
+
+/// A callsite first hit by a thread with no capture still reaches a capture
+/// made with a bare dispatcher, no helper called. Fails when this test runs
+/// alone unless the global subscriber is installed at load.
+#[test]
+fn a_capture_sees_a_callsite_another_thread_hit_first() {
+    use tracing_subscriber::layer::SubscriberExt;
+    fn warn() {
+        tracing::warn!(target: "panoptikon::test_utils::first_hit", "first hit");
+    }
+    let counts = LogCounts::default();
+    let capture = tracing::Dispatch::new(tracing_subscriber::registry().with(counts.clone()));
+    std::thread::spawn(warn).join().unwrap();
+    tracing::dispatcher::with_default(&capture, warn);
+    assert_eq!(
+        counts.at(tracing::Level::WARN, "panoptikon::test_utils::first_hit"),
+        1,
+        "the thread without a capture cached `never` for the callsite"
+    );
 }

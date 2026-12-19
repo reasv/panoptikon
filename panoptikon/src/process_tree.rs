@@ -444,6 +444,8 @@ mod tests {
     /// the host runs out of memory; the process that spawned them is not.
     #[test]
     fn an_armed_child_is_the_first_oom_victim() {
+        let own = || std::fs::read_to_string("/proc/self/oom_score_adj").expect("readable");
+        let before = own();
         let mut command = Command::new("sh");
         command
             .arg("-c")
@@ -457,8 +459,7 @@ mod tests {
             "1000\n1000\n",
             "the child, then a process it spawned"
         );
-        let own = std::fs::read_to_string("/proc/self/oom_score_adj").expect("readable");
-        assert_ne!(own.trim(), "1000", "the spawning process is left alone");
+        assert_eq!(own(), before, "the spawning process is left alone");
     }
 
     /// One panicking job must not end the thread, because ending it is how
@@ -469,20 +470,20 @@ mod tests {
         // Forked before the panic; its survival is the assertion.
         let mut before = spawn_supervised(armed_sleeper()).expect("spawn sleep");
 
-        let hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
+        const PANIC: &str = "a spawn job panicked";
         let (ran, unwound) = std::sync::mpsc::channel::<()>();
-        submit(Box::new(move || {
-            // Dropped by the unwind, which is how this test waits for it.
-            let _ran = ran;
-            panic!("a spawn job panicked");
-        }))
-        .expect("the job was queued");
-        assert!(
-            unwound.recv().is_err(),
-            "the job ran and unwound without answering"
-        );
-        std::panic::set_hook(hook);
+        crate::test_utils::quiet_panics(PANIC, || {
+            submit(Box::new(move || {
+                // Dropped by the unwind, which is how this test waits for it.
+                let _ran = ran;
+                std::panic::panic_any(PANIC);
+            }))
+            .expect("the job was queued");
+            assert!(
+                unwound.recv().is_err(),
+                "the job ran and unwound without answering"
+            );
+        });
 
         // The spawner still answers, and the pre-panic child still has its
         // parent.

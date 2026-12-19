@@ -198,7 +198,8 @@ impl std::error::Error for EncodeError {}
 /// container. For those the channel is expressive of nothing this function can
 /// act on, so they get their software encoder either way.
 ///
-/// `av1` is [`hw::av1_software_encoder`]'s answer: the `av1` codec family is
+/// `av1` is [`hw::av1_software_encoder`](super::hw::av1_software_encoder)'s
+/// answer: the `av1` codec family is
 /// the one whose preferred encoder (SVT-AV1) is genuinely missing from common
 /// builds, so it resolves to whatever the toolchain has. With no answer the
 /// preferred name stands, and a build with no AV1 encoder at all fails the
@@ -1994,17 +1995,18 @@ mod tests {
     /// reader's own check of it is nanoseconds away while the watchdog is
     /// parked in a `CANCEL_POLL` wait.
     ///
-    /// `run_encode` blocks, so it runs on a thread of its own and the assertion
-    /// is a bounded wait: a regression fails in seconds rather than hanging for
-    /// the length of the encode. Skips (never fails) where there is no ffmpeg.
+    /// A cancelled encode reports `Cancelled` whether ffmpeg was killed or ran
+    /// to the end, so the verdict is the output file: a killed mp4 has no
+    /// index, a finished one holds the whole source. That holds however slow
+    /// the host is. `run_encode` blocks, so it runs on a thread of its own and
+    /// the wait is bounded by [`HANG_DEADLINE`](crate::test_utils::HANG_DEADLINE).
+    /// Skips (never fails) where there is no ffmpeg.
     #[test]
     fn a_cancel_the_reader_notices_first_still_kills_ffmpeg() {
-        /// Enough copies of a 7s clip that the encode cannot plausibly finish
-        /// inside the budget below on any machine.
+        /// Enough copies of a 7s clip that the encode cannot finish between
+        /// its first progress block and the kill.
         const LOOPS: u32 = 400;
-        /// Generous next to the sub-second return this is really asserting;
-        /// the point is only that it is far short of the encode.
-        const BUDGET: Duration = Duration::from_secs(15);
+        const BUDGET: Duration = crate::test_utils::HANG_DEADLINE;
 
         if !crate::media_tools::ffmpeg_available() {
             return;
@@ -2018,12 +2020,14 @@ mod tests {
         if !loop_clip(&seed, &source, LOOPS) {
             return;
         }
+        let source_seconds = probe_duration_seconds(&source).expect("the looped source probes");
 
         let preset = preset("clip");
         let encoder = resolve_encoder(&preset, None, None);
+        let output = dir.path().join("out.mp4");
         let spec = EncodeJobSpec {
             input: source,
-            output: dir.path().join("out.mp4"),
+            output: output.clone(),
             params: TranscodeParams::new("sha", preset, encoder, None, None),
             source_duration_s: None,
         };
@@ -2044,6 +2048,11 @@ mod tests {
         assert!(
             matches!(outcome, Err(EncodeError::Cancelled)),
             "cancelling is the client's own doing, so it is a verdict on nothing: {outcome:?} after {elapsed:?}"
+        );
+        let written = probe_duration_seconds(&output);
+        assert!(
+            written.is_none_or(|seconds| seconds < source_seconds / 2.0),
+            "ffmpeg encoded {written:?} s of the {source_seconds} s source in {elapsed:?}: the watchdog left it running"
         );
     }
 

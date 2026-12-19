@@ -1301,7 +1301,8 @@ mod tests {
 
         /// Polls until `id` is terminal, so tests never sleep on a guess.
         async fn await_terminal(&self, id: &str) -> TranscodeJobEvent {
-            for _ in 0..400 {
+            let deadline = std::time::Instant::now() + crate::test_utils::HANG_DEADLINE;
+            while std::time::Instant::now() < deadline {
                 if let Some(snapshot) = self.snapshot(id).await
                     && snapshot.event.is_terminal()
                 {

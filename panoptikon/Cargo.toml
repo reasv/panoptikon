@@ -49,8 +49,9 @@ hyper-util = { version = "0.1", features = [
     "tokio",
 ] }
 # The `/api/inference/*` proxy's client for `https://` upstreams; the same
-# native-tls stack reqwest already links.
-hyper-tls = "0.6"
+# native-tls stack reqwest already links. `alpn`: an upstream that negotiates
+# h2 is spoken to over HTTP/2 (a TLS front may offer nothing else).
+hyper-tls = { version = "0.6", features = ["alpn"] }
 tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -182,6 +183,7 @@ libc = "0.2"
 # console signal path (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW).
 # Win32_Storage_FileSystem + Win32_System_IO: LockFileEx for the advisory
 # lock serializing concurrent setup runs (setup.rs).
+# Win32_System_ProcessStatus: worker working set for host RAM admission.
 # Win32_System_SystemInformation: GlobalMemoryStatusEx, the host's RAM total
 # and availability for the CPU admission board (inferio/cpu.rs).
 windows-sys = { version = "0.60", features = [
@@ -190,6 +192,7 @@ windows-sys = { version = "0.60", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
@@ -199,6 +202,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 # atexit: removes the shared test data root at exit (test_utils.rs).
 libc = "0.2"
+# Installs the tracing subscriber every log capture relies on at test-binary
+# load (test_utils.rs). Same version and features tauri-utils already locks.
+ctor = { version = "1.0", default-features = false }
 # `test-util`: paused clocks for tests of timers.
 tokio = { version = "1.39", features = ["test-util"] }
 
