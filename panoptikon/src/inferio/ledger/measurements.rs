@@ -491,7 +491,16 @@ impl VramLedger {
             .filter_map(|sample| sample.measurement.duration_ms)
             .sum();
         let wall_ratio = window
-            .map(|charge| charge.granted_at.elapsed().as_secs_f64() * 1000.0 / batch_ms)
+            .map(|charge| {
+                let wall_ms = charge.granted_at.elapsed().as_secs_f64() * 1000.0;
+                #[cfg(test)]
+                let wall_ms = if state.batch_time_only {
+                    batch_ms
+                } else {
+                    wall_ms
+                };
+                wall_ms / batch_ms
+            })
             .filter(|ratio| ratio.is_finite())
             .map_or(1.0, |ratio| ratio.max(1.0));
         for sample in samples {

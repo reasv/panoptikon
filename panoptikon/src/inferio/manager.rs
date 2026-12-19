@@ -4268,8 +4268,16 @@ metadata.cost.seed_units = 1000000
 
     #[tokio::test]
     async fn repeated_crashes_refuse_a_fourth_load_for_the_configured_ceiling() {
+        use crate::inferio::{cpu, gpu::MemoryQuery};
+
+        // Keep host reservations for GPU loads, but do not let a live RAM
+        // probe refuse a load before the crash fixture can run.
+        let mut devices = test_gpus().gpus().unwrap().to_vec();
+        devices.push(cpu::gpu(16 * 1024));
+        let gpus = GpuInventory::known(devices);
+        assert!(matches!(gpus.cpu_memory_query(), MemoryQuery::Unavailable));
         let setup = test_manager_with(ManagerOpts {
-            gpus: test_gpus().with_cpu(16 * 1024, Default::default()),
+            gpus,
             loads: LoadPolicy {
                 // Leave the separate exponential load cooldown out of the way.
                 cooldown_base: Duration::ZERO,
@@ -4280,6 +4288,10 @@ metadata.cost.seed_units = 1000000
         });
         let manager = &setup.manager;
         for id in ["diecpu/test", "dieledger/test"] {
+            // Replace any prior CPU worker's reading between the two cases.
+            manager
+                .ledger
+                .record_free_for_test(cpu::DEVICE_KEY, 12 * 1024);
             // The first two deaths are the same item and its sole requeue.
             // A successful neighbour must clear that streak. Only the next
             // three consecutive deaths warrant refusing the model.

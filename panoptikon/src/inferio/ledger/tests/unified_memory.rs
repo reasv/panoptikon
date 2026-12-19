@@ -1961,6 +1961,7 @@ async fn a_load_on_the_cpu_device_of_a_mac_counts_on_the_mps_device() {
 #[test]
 fn a_long_job_of_sampled_mps_windows_ends_at_the_smallest_size_near_its_best_rate() {
     let (ledger, handle, admission) = ramping_from_seed(64);
+    ledger.lock().batch_time_only = true;
     let mut budgets = Vec::new();
     for _ in 0..1_200 {
         budgets.push(mps_sampled_window(&handle, &admission, &WDVIT_M3_MAX));
@@ -1984,6 +1985,7 @@ fn a_long_job_of_sampled_mps_windows_ends_at_the_smallest_size_near_its_best_rat
 #[test]
 fn three_warm_windows_do_not_decide_the_budget_for_the_whole_job() {
     let (ledger, handle, admission) = ramping_from_seed(64);
+    ledger.lock().batch_time_only = true;
     for _ in 0..3 {
         ramp_window(&handle, &admission, &WDVIT_M3_MAX);
     }
@@ -2141,10 +2143,14 @@ fn ramped_mac_replica_on(ledger: Arc<VramLedger>) -> (Arc<VramLedger>, Telemetry
     let handle = loaded_mps(Some(MAC_TOTAL_MB));
     let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
+    // A MiniLM window takes only a few simulated milliseconds. A descheduled
+    // test thread must not turn its measured gain into a look-ahead trial.
+    ledger.lock().batch_time_only = true;
     let ramped: Vec<u64> = (0..6)
         .map(|_| ramp_window(&handle, &admission, &MINILM_M3_MAX))
         .collect();
     assert_eq!(ramped, [4, 4, 8, 16, 32, 64]);
+    assert_eq!(ramp_figures(&ledger).0, Some(64));
     (ledger, handle, admission)
 }
 
@@ -2887,10 +2893,15 @@ fn ramped_mac_cpu_replica() -> (Arc<VramLedger>, TelemetryHandle, Admission) {
         .register_worker("g/a", item_cost(4), &handle, Some(cpu::DEVICE_KEY))
         .expect("registers");
     push_memory_with_total(&handle, 90_000, 0, Some(MAC_RAM_MB), "ram");
+    // A MiniLM window takes only a few simulated milliseconds. A descheduled
+    // test thread must not turn its measured gain into a look-ahead trial.
+    ledger.lock().batch_time_only = true;
     let ramped: Vec<u64> = (0..6)
         .map(|_| ramp_window(&handle, &admission, &MINILM_M3_MAX))
         .collect();
     assert_eq!(ramped, [4, 4, 8, 16, 32, 64]);
+    let cpu = device_of(&ledger.health(), cpu::DEVICE_KEY).workers[0].knee_units;
+    assert_eq!(cpu, Some(64));
     (ledger, handle, admission)
 }
 

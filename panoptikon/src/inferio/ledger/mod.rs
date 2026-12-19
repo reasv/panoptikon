@@ -1641,6 +1641,10 @@ struct LedgerState {
     /// the calls, so the load-path probe runs without a driver.
     #[cfg(test)]
     probe_stub: Option<ProbeStub>,
+    /// Synthetic rate ladders run with no time between their batches.
+    /// Only rate accounting uses this clock. Paging still uses grant timestamps.
+    #[cfg(test)]
+    batch_time_only: bool,
     /// Test seam for [`VramLedger::memory_pressure`].
     #[cfg(test)]
     pressure_stub: mps::MemoryPressure,
