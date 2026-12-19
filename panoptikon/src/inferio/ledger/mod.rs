@@ -340,7 +340,7 @@ pub struct VramBudget {
     /// GPU other than Apple's, at least [`DEFAULT_RESERVE_FLOOR_FRACTION`]
     /// of the card.
     pub margin: Option<f64>,
-    /// Hard ceiling as a fraction of total; the server lever, off by default.
+    /// Optional admission limit as a fraction of total device capacity.
     pub cap_fraction: Option<f64>,
     /// Knee bucket-variance band; `None` takes the device kind's shipped one.
     pub knee_max_bucket_dispersion: Option<f64>,

@@ -120,8 +120,8 @@ enabled = true
 # cap_fraction of 1.0 there keep it.
 # GET /api/inference/health reports the rule in effect (`reserve_rule`).
 # margin = 0.10
-# Hard ceiling as a fraction of the GPU's total VRAM, for sharing one card
-# between services. Default: off.
+# Optional admission limit as a fraction of device capacity. Off by default.
+# Actual usage can exceed this share as batches run and allocator pools grow.
 # cap_fraction = 0.90
 # Maximum relative median absolute deviation for throughput at one batch
 # size. More variable measurements do not count toward choosing a working

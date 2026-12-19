@@ -135,8 +135,9 @@ pressure, the one error direction the ledger cannot absorb.
 Everything else is inherited:
 
 - **Budget**: `usable = total − external × (1 + margin)`, `cap_fraction`
-  as the hard-fraction lever — semantics identical to the shipped design,
-  except for which `total` pays the external term (see "The limit has two
+  limits admission as a fraction of device capacity. Physical usage can
+  exceed that share. The choice of `total` for external usage depends on
+  the backend (see "The limit has two
   terms" below).
 - **Ratchet / knee / deflation**: unchanged. The ×2 extrapolation ratchet
   and the throughput knee are what keep a 60 GB budget from ever being

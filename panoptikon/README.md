@@ -622,7 +622,7 @@ enabled = true
 
 # [inference_local.vram]  # per-GPU admission budget (see below)
 # margin = 0.10           # headroom over OTHER processes' VRAM usage
-# cap_fraction = 0.90     # hard ceiling as a fraction of total VRAM (off by default)
+# cap_fraction = 0.90     # admission share of device capacity (off by default)
 # knee_max_bucket_dispersion = 0.20   # how noisy a batch size's rate may be and still count
 
 # [inference_local.vram.gpu."GPU-1a2b3c4d-5e6f-7890-abcd-ef1234567890"]
@@ -638,8 +638,7 @@ enabled = true
 Batch sizes for local inference are chosen automatically: the orchestrator
 keeps a per-GPU ledger of what every worker holds, fits a memory cost model
 per model from its own measurements, and sizes each batch against live free
-memory. These two settings say how much of a GPU it may use. When both are
-set, the admission budget is the smaller:
+memory. When both memory settings apply, the smaller admission budget wins.
 
 - **`margin`** (default `0.10`, on) — headroom over what *other* processes on
   the GPU are using: `usable = total − other_used × (1 + margin)`. This is
@@ -649,13 +648,19 @@ set, the admission budget is the smaller:
   costs nothing. It is a fraction, not a percentage: anything above 1.0 is
   clamped to it at load with a warning, so `margin = 10` withholds as much
   again as other processes use rather than being read as "10 %".
-- **`cap_fraction`** (default off) — a hard ceiling as a fraction of the
-  GPU's total VRAM. This is the server lever, for partitioning one card
-  between services. Auto keeps a reserve inside that share and checks
+- **`cap_fraction`** (default off) limits the share of device capacity
+  used to admit work. Auto keeps a reserve inside that share and checks
   physical memory separately. For example, on a quiet Linux GPU with
   10,000 MiB and a 50% cap, the default 3% floor leaves 4,850 MiB for
   workers. On the `CPU` device the RAM floor applies inside the share.
   The system-wide RAM reserve still protects other applications.
+
+  Actual usage can exceed the share. A batch can cost more than estimated,
+  and the GPU allocator can keep freed blocks for reuse. If `charges_mb`
+  exceeds `limit_mb`, health shows zero `headroom_mb`. The ledger deducts
+  the excess before crediting reusable GPU memory toward the next grant.
+  Leave room for other services. Use device isolation if they require a
+  guaranteed physical partition.
 - **`knee_max_bucket_dispersion`** (default `0.20`, or `0.35` on the `CPU`
   device) — how far the throughput measurements of one batch size may
   disagree, as a relative median absolute deviation, before that size has no

@@ -308,7 +308,7 @@ pub struct VramConfig {
     /// the same as a written `0.10` (see panoptikon/README.md).
     #[serde(default)]
     pub margin: Option<f64>,
-    /// Hard ceiling as a fraction of total VRAM; off by default.
+    /// Fraction of capacity used for admission. Physical usage can exceed it.
     #[serde(default)]
     pub cap_fraction: Option<f64>,
     /// The throughput knee's bucket-dispersion band; absent takes the default

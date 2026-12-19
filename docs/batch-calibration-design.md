@@ -2445,7 +2445,7 @@ budget is the `min`:
 # usable = total − other_used × (1 + margin)
 # margin = 0.10
 
-# hard ceiling as a fraction of total VRAM; the server lever, default off.
+# admission share of device capacity, default off.
 # cap_fraction = 0.90
 
 [inference_local.vram.gpu."GPU-1a2b3c4d-....."]   # gpu UUID, per instance
@@ -2454,9 +2454,18 @@ budget is the `min`:
 
 Defaults live in serde defaults per the config-authoring rules; the TOML
 ships commented examples only. `margin` defaults on (0.10) everywhere —
-on a quiet server the default floor can still bind. Server
-operators who partition VRAM among services set `cap_fraction` and are
-encouraged to leave `margin` alone.
+on a quiet server the default floor can still bind. Operators sharing
+VRAM among services can set `cap_fraction` and leave `margin` alone.
+
+The cap constrains ledger admission. An underestimated batch or growth
+of the allocator pool can put measured usage over the share. A change in
+external use can also lower the limit after a grant. For example, on a
+24,576 MiB CUDA device a 45% share leaves 10,728 MiB after the default
+331 MiB reserve on a quiet card. In a dual-GPU soak, a measured footprint of
+13,716 MiB left signed headroom of −2,988 MiB. With an assumed
+12,502 MiB of pool growth, at most 9,514 MiB could count toward
+another grant, with no additional charge. The allocator can still need fresh blocks when cached ones do
+not fit. Idle pool release is asynchronous and leaves live tensors in place.
 
 ### The reserve, and why an unset margin is not the same as `margin = 0.10`
 

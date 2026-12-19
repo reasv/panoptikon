@@ -498,6 +498,75 @@ fn a_degenerate_fit_falls_back_to_the_pre_fit_squeeze_rule() {
     drop(token);
 }
 
+/// A CUDA pool can grow past its grant. Keep the overage in signed
+/// headroom while the pool is reusable, then retire it on an idle trim.
+#[test]
+fn cap_fraction_counts_retained_pool_growth_before_the_next_grant() {
+    let ledger = ledger(
+        24_576,
+        VramBudget {
+            cap_fraction: Some(0.45),
+            ..VramBudget::default()
+        },
+    );
+    let handle = loaded(Some(1_214), Some(532));
+    let active = register_item_worker(&ledger, "g/capped", 8, &handle).unwrap();
+    let report = |reserved_mb| {
+        // The driver sees 326 MiB outside the pool. The ledger uses the
+        // measured base plus pool growth and the live tensors stay flat.
+        handle.lock().unwrap().memory = Some(Timestamped::now(MemorySample {
+            free_mb: Some(24_576 - 326 - reserved_mb),
+            free_source: Some("nvml".to_owned()),
+            reserved_mb: Some(reserved_mb),
+            allocated_mb: Some(522),
+            ..MemorySample::default()
+        }));
+    };
+    report(532);
+    ledger.ingest_all_for_test();
+    // The 11,059 MiB share includes a 331 MiB reserve.
+    let first = window(&active);
+    assert_eq!(first.grant().mb, 9_514);
+    assert_eq!(ledger.health()[0].charges_mb, 10_728);
+    report(13_034);
+    first.finish(WindowOutcome::Responded { oom: None });
+
+    let gpu = &ledger.health()[0];
+    assert_eq!((gpu.charges_mb, gpu.grants_mb), (13_716, 0));
+    assert_eq!((gpu.limit_mb, gpu.headroom_mb), (10_728, 0));
+    assert_eq!(
+        ledger.overdraft_with_margin_locked(&ledger.lock(), GPU, DEFAULT_MARGIN),
+        -2_988
+    );
+
+    // Dispatch asks for a release first. If declined, the next grant
+    // can reuse 12,502 minus the overage, with no new charge.
+    assert!(active.take_pressure_trim());
+    active.note_trim_declined();
+    assert!(!active.take_pressure_trim());
+    let reuse = window(&active);
+    assert_eq!(reuse.grant().mb, 9_514);
+    let gpu = &ledger.health()[0];
+    assert_eq!((gpu.grants_mb, gpu.footprints_mb), (9_514, 13_716));
+    assert_eq!(gpu.charges_mb, gpu.footprints_mb);
+    reuse.finish(WindowOutcome::Responded { oom: None });
+
+    ledger.flag_idle_pool_releases();
+    assert!(ledger.take_pending_trims().is_empty());
+    age_past(&ledger, &active, IDLE_POOL_RELEASE);
+    ledger.flag_idle_pool_releases();
+    let trims = ledger.take_pending_trims();
+    assert_eq!(trims.len(), 1);
+    assert_eq!(trims[0].worker, active.worker_id());
+    report(532);
+    active.note_trimmed(released(12_502));
+    assert_eq!(ledger.headroom_mb(GPU), 9_514);
+    let fresh = window(&active);
+    assert_eq!(fresh.grant().mb, 9_514);
+    let gpu = &ledger.health()[0];
+    assert_eq!((gpu.footprints_mb, gpu.charges_mb), (1_214, 10_728));
+}
+
 /// A stopped replica gives its pool back on the sweep once the idle timeout
 /// expires, with nobody squeezed and nobody asking, and not before.
 #[test]
