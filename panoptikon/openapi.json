@@ -1740,7 +1740,7 @@
             }
           },
           "503": {
-            "description": "Temporarily refused, with a `Retry-After`. `kind = \"body_budget_exhausted\"` means the server is already holding its whole predict-body budget in memory, so this body was never read and its items were never attempted — re-submit it. `kind = \"load_cooldown\"` is the opposite case and must not be retried before `retry_at`.",
+            "description": "Temporarily refused, with a `Retry-After`. `kind = \"body_budget_exhausted\"` means the server is already holding its whole predict-body budget in memory, so this body was never read and its items were never attempted. `kind = \"model_unloaded\"` means an unload or shutdown refused this request before prediction began. Both can be retried. `kind = \"load_cooldown\"` must not be retried before `retry_at`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2328,6 +2328,14 @@
         "responses": {
           "200": {
             "description": "Current system configuration",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Strong validator of the stored configuration. Send unchanged as If-Match on PUT to detect concurrent edits."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -2368,6 +2376,31 @@
                 "null"
               ]
             }
+          },
+          {
+            "name": "remove_cron_jobs",
+            "in": "query",
+            "description": "Indices into the stored `cron_jobs` of the entries this save removes.\nThe body's `cron_jobs` must be the stored list without exactly these\nentries (409 otherwise). Names which of several entries with equal\nfields goes, with its own TOML comments and unknown keys; without it\na save that drops one of them keeps the first.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Strong ETag from GET /api/jobs/config. Accepts a list of tags or * for an existing file. Omit for an unconditional save.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -2388,6 +2421,36 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SystemConfig"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Server is in read-only mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`remove_cron_jobs` does not match the stored schedule; nothing was written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The stored configuration no longer matches If-Match. Nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -6125,6 +6188,14 @@
             "format": "int64",
             "minimum": 0
           },
+          "peak_rss_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
           "regrow_after": {
             "type": [
               "string",
@@ -6138,6 +6209,23 @@
               "null"
             ],
             "format": "int64",
+            "minimum": 0
+          },
+          "rss_after_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "rss_before_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Worker resident set in MiB before, during and after the batch.",
             "minimum": 0
           },
           "seq": {
@@ -7815,24 +7903,28 @@
         "properties": {
           "intercept_mb": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "description": "Fitted fixed cost in MiB. A live allocation can raise this floor."
           },
           "pool_margin": {
             "type": "number",
             "format": "double",
-            "description": "Observed reserved/allocated ratio, raised a tenth (three times at\nmost) by out-of-memory windows at the limit of the device's room; a\ngrant is `(max(0, intercept) + slope × units) × pool_margin`.\nRuntime-only."
+            "description": "Current multiplier from allocated to reserved memory. A room-sized\nallocation failure may raise it by ten percent, up to three steps\nper run. A recent local failure on this card can set a temporary\nfloor across restarts."
           },
           "residual_mb": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "description": "Median absolute fit error in MiB."
           },
           "samples": {
             "type": "integer",
+            "description": "Number of measured batch sizes behind this fit, including a seeded fit.",
             "minimum": 0
           },
           "slope_mb_per_unit": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "description": "Estimated additional device MiB per model cost unit."
           }
         }
       },
@@ -7902,7 +7994,7 @@
       },
       "GpuBudgetHealth": {
         "type": "object",
-        "description": "One GPU's ledger state in `GET /health`.",
+        "description": "Admission accounting for a single device in `GET /health`.",
         "required": [
           "gpu_uuid",
           "gpu_name",
@@ -7928,26 +8020,27 @@
               "number",
               "null"
             ],
-            "format": "double"
+            "format": "double",
+            "description": "Configured fraction of capacity available to admission, absent if uncapped."
           },
           "charges_mb": {
             "type": "integer",
             "format": "int64",
-            "description": "`Σ` per-worker `footprint + max(0, grants − pool growth)`; what\n`headroom_mb` subtracts. On the CPU device it includes GPU replicas'\nresident sets and RAM bookings, as `footprints_mb` and `grants_mb` do.",
+            "description": "Worker charges in MiB, including outstanding reservations beyond\nreusable memory. The CPU device also accounts for GPU workers' host RAM.",
             "minimum": 0
           },
           "device_kind": {
             "type": "string",
-            "description": "`\"cuda\"`, `\"rocm\"`, `\"mps\"` or `\"cpu\"`; a host can list several kinds."
+            "description": "Backend for this device (`cuda`, `rocm`, `mps` or `cpu`)."
           },
           "external_known": {
             "type": "boolean",
-            "description": "False when no free reading exists yet and `external_mb` is assumed 0."
+            "description": "Whether a free-memory reading was available to estimate external usage."
           },
           "external_mb": {
             "type": "integer",
             "format": "int64",
-            "description": "`max(0, total − free − Σ our footprints)`: what other processes hold.\nOn unified memory the footprints of every device sharing the RAM\ncount, an APU's only beyond the carve-out it can still use. On a GPU\nthat spills to system RAM, while it reads full or our own memory on it\nchanged since its last reading, at least its value at the last reading\nthat was neither. An APU reports this, the reserve, the limit and the\nheadroom from the side that binds: its VRAM and GTT (its own memory\nonly) or the RAM behind it.",
+            "description": "Estimated MiB used outside our workers, zero before the first reading.\nUnified devices account for peers using the same RAM. An APU reports\nthe more restrictive of device and host memory. A full device that\ncan spill to RAM retains a floor from the last reading before it filled.",
             "minimum": 0
           },
           "external_sample_age_ms": {
@@ -7956,6 +8049,7 @@
               "null"
             ],
             "format": "int64",
+            "description": "Milliseconds since the reading or its latest adjustment for a worker's\nfootprint change. Absent before the first reading.",
             "minimum": 0
           },
           "external_source": {
@@ -7963,11 +8057,12 @@
               "string",
               "null"
             ],
-            "description": "Source of the freshest free reading: `\"nvml\"`, `\"torch\"`,\n`\"nvidia-smi\"` or `\"amdgpu-sysfs\"`."
+            "description": "Source of the current reading, e.g. `nvml`, `torch`, `amdgpu-sysfs`,\n`mps` or `ram`. Absent until the first reading."
           },
           "footprints_mb": {
             "type": "integer",
             "format": "int64",
+            "description": "MiB currently held by workers. On the CPU device this includes the\nobserved resident sets of GPU workers that book host RAM.",
             "minimum": 0
           },
           "gpu_arch": {
@@ -7975,43 +8070,49 @@
               "string",
               "null"
             ],
-            "description": "Calibration profile key (`sm_120`, `gfx1100`, `apple-m3`, `cpu`); `null`\nuntil a load report names one."
+            "description": "Calibration architecture such as `sm_120` or `gfx1100`, absent until known."
           },
           "gpu_name": {
-            "type": "string"
+            "type": "string",
+            "description": "Device name from the host inventory or an admitted worker."
           },
           "gpu_uuid": {
-            "type": "string"
+            "type": "string",
+            "description": "Ledger key used for device placement and per-device budget settings."
           },
           "grants_mb": {
             "type": "integer",
             "format": "int64",
+            "description": "MiB reserved for outstanding windows, including GPU workers' host\nbookings on the CPU device. Reusable memory can overlap this figure.",
             "minimum": 0
           },
           "grants_outstanding": {
             "type": "integer",
+            "description": "Number of outstanding windows belonging to workers on this device.",
             "minimum": 0
           },
           "headroom_mb": {
             "type": "integer",
             "format": "int64",
-            "description": "`limit_mb − charges_mb − load_reservations_mb`.",
+            "description": "Remaining MiB after worker charges and in-flight loads, floored at zero.",
             "minimum": 0
           },
           "limit_mb": {
             "type": "integer",
             "format": "int64",
-            "description": "Admission budget after reserving space within both the configured\npartition and physical memory. External usage and RAM-domain peers\nreduce physical room. An APU can still use its dedicated carve-out.",
+            "description": "Admission budget in MiB after the configured cap, reserve, external\nusage and claims from peers sharing host RAM.",
             "minimum": 0
           },
           "load_reservations_mb": {
             "type": "integer",
             "format": "int64",
+            "description": "MiB reserved for loads in progress, including host staging on the CPU device.",
             "minimum": 0
           },
           "margin": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "description": "Device reserve fraction before any model-specific widening or minimum."
           },
           "reserve_mb": {
             "type": "integer",
@@ -8021,18 +8122,20 @@
           },
           "reserve_rule": {
             "type": "string",
-            "description": "`\"user_margin\"` (configured, uncapped), `\"capped_default\"` (default\nfraction, clamped), `\"gpu_floor\"` (3 % of the card, at most 1 GiB,\nwhere the default fraction gives less; not on Apple Silicon),\n`\"flat_default\"` (the cap itself, on a CUDA GPU that spills to system\nRAM) or `\"ram_floor\"` (the minimum on the CPU device, an APU and Apple\nSilicon: a tenth of RAM, at most 16 GiB, at least 2 GiB or a quarter\nof RAM)."
+            "description": "Rule that set the reserve. `user_margin` is configured, `capped_default`\nand `flat_default` are device defaults, and `gpu_floor` and `ram_floor`\nare minimum reserves for the corresponding kind of memory."
           },
           "total_mb": {
             "type": "integer",
             "format": "int64",
+            "description": "Device capacity used by admission, in MiB, including any adopted worker total.",
             "minimum": 0
           },
           "workers": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/LedgerWorkerHealth"
-            }
+            },
+            "description": "Resident workers assigned to this device, ordered by model ID."
           }
         }
       },
@@ -8149,7 +8252,7 @@
             "items": {
               "$ref": "#/components/schemas/InferenceTransportHealth"
             },
-            "description": "Inference client transports held by this process, by base URL. A\ngateway forwarding to a remote inference server reports its own here."
+            "description": "Inference client transports by base URL on the process answering this\nrequest. A gateway reports its own clients here."
           },
           "load_cooldowns": {
             "type": "array",
@@ -8189,6 +8292,19 @@
           "status": {
             "type": "string",
             "description": "`\"ok\"` normally, `\"shutting_down\"` once shutdown has begun."
+          },
+          "upstream_inference_clients": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/InferenceTransportHealth"
+              }
+            },
+            "description": "On forwarded reports, one client list per upstream process, nearest\ngateway first and the inference server last. Absent on direct reports."
           },
           "vram": {
             "type": "array",
@@ -8362,7 +8478,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "A stable token: [`WORKER_DIED_KIND`], [`REQUEST_INCOMPLETE_KIND`],\n[`BODY_BUDGET_KIND`], `load_cooldown`."
+            "description": "A stable token: [`WORKER_DIED_KIND`], [`REQUEST_INCOMPLETE_KIND`],\n[`BODY_BUDGET_KIND`], [`MODEL_UNLOADED_KIND`], `load_cooldown`."
           },
           "last_error": {
             "type": [
@@ -8808,7 +8924,15 @@
           "job_id": {
             "type": "integer",
             "format": "int64",
-            "description": "The `data_jobs` id of the job that failed the item; see `FailedJob`."
+            "description": "The internal `data_jobs` ID of the job that failed the item. It can\ndiffer from the History ID."
+          },
+          "log_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The History ID (`data_log.id`) shared with Job History and\n`FailedJobRecord.log_id`. This links the item to its job on any page.\nNull only when no history row names the job."
           },
           "mime_type": {
             "type": "string"
@@ -9007,7 +9131,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Allocator retries in the last window that reported them, and the total.\nAbsent off CUDA; absent is not zero.",
+            "description": "Allocation retries in the last window reporting a count. Absent without telemetry.",
             "minimum": 0
           },
           "alloc_retries_total": {
@@ -9016,6 +9140,7 @@
               "null"
             ],
             "format": "int64",
+            "description": "Total reported allocation retries for this replica. Absent without telemetry.",
             "minimum": 0
           },
           "base_mb": {
@@ -9024,18 +9149,19 @@
               "null"
             ],
             "format": "int64",
+            "description": "Device memory in MiB attributed to this load, absent if unmeasured.",
             "minimum": 0
           },
           "charge_mb": {
             "type": "integer",
             "format": "int64",
-            "description": "`footprint + max(0, grants − pool growth)`: this replica's charge now.\nOn the CPU device `footprint + grants`.",
+            "description": "MiB charged to the device for this replica, including the portion of\ngrants beyond its reusable pool. CPU grants reserve new memory.",
             "minimum": 0
           },
           "clean_windows": {
             "type": "integer",
             "format": "int32",
-            "description": "Consecutive clean windows since the last negative sample.",
+            "description": "Clean windows since the last negative sample or deflation repayment.",
             "minimum": 0
           },
           "death_cap_units": {
@@ -9044,7 +9170,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Temporary limit after a likely memory kill. Starts at half the lost\nbudget, then doubles for two clean windows before it is removed.",
+            "description": "Temporary limit in model units after a likely memory kill. A lost\nmulti-item batch halves the attempted size, or the grant if unknown.\nTwo full clean windows at the retry size lift the limit.",
             "minimum": 0
           },
           "deflation": {
@@ -9064,27 +9190,31 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/FitHealth"
+                "$ref": "#/components/schemas/FitHealth",
+                "description": "Device cost fit, measured or seeded from a profile. Absent until available."
               }
             ]
           },
           "footprint_mb": {
             "type": "integer",
             "format": "int64",
-            "description": "`base + max(0, reserved − reserved_at_load)`: this resident's footprint.",
+            "description": "Current footprint in MiB, including pool growth above its load level.",
             "minimum": 0
           },
           "grants_mb": {
             "type": "integer",
             "format": "int64",
+            "description": "MiB reserved on this device by this replica's outstanding windows.",
             "minimum": 0
           },
           "grants_outstanding": {
             "type": "integer",
+            "description": "Number of windows holding a grant for this replica.",
             "minimum": 0
           },
           "inference_id": {
-            "type": "string"
+            "type": "string",
+            "description": "Model ID of this replica, including its registry group."
           },
           "knee_is_local": {
             "type": "boolean",
@@ -9096,7 +9226,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "The working batch size: the smallest whose rate measured within 5 %\nof the best, or the size this replica opened at until a trial has\nmeasured the sizes next to it.",
+            "description": "Working batch size in model cost units, seeded or learned. Absent\nuntil a working size is chosen.",
             "minimum": 0
           },
           "last_regrow_batch_ms": {
@@ -9104,7 +9234,8 @@
               "number",
               "null"
             ],
-            "format": "double"
+            "format": "double",
+            "description": "Whole duration of that batch in milliseconds, absent if unreported."
           },
           "last_regrow_mb": {
             "type": [
@@ -9112,7 +9243,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "The first batch after a host-requested release: MiB the pool grew back,\nand that batch's whole duration.",
+            "description": "MiB regained by the pool on the first batch after a requested trim,\nabsent until measured.",
             "minimum": 0
           },
           "last_release_mb": {
@@ -9121,6 +9252,7 @@
               "null"
             ],
             "format": "int64",
+            "description": "MiB released by the latest measured trim, absent before one was measured.",
             "minimum": 0
           },
           "last_release_ms": {
@@ -9128,7 +9260,8 @@
               "number",
               "null"
             ],
-            "format": "double"
+            "format": "double",
+            "description": "Milliseconds spent releasing the pool, absent if no timing was reported."
           },
           "local_samples": {
             "type": "integer",
@@ -9139,12 +9272,12 @@
           "max_units_measured": {
             "type": "integer",
             "format": "int64",
-            "description": "Ratchet anchor: largest locally measured clean priced batch.",
+            "description": "Largest clean batch in model cost units, possibly seeded from a\nmatching profile. Zero before any size is known.",
             "minimum": 0
           },
           "pending_requests": {
             "type": "integer",
-            "description": "Demand signal behind the contention split.",
+            "description": "Latest count of requests awaiting or receiving service, used to share room.",
             "minimum": 0
           },
           "pool_releases": {
@@ -9153,7 +9286,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Trims that freed memory, and the last one's MiB and `empty_cache()`\ntime. Absent off CUDA and MPS.",
+            "description": "Trims that released memory. Absent until a worker reports a release amount.",
             "minimum": 0
           },
           "pressure_cap_units": {
@@ -9177,17 +9310,20 @@
           "ram_booked_mb": {
             "type": "integer",
             "format": "int64",
+            "description": "Host MiB booked by outstanding windows, including reusable resident growth.",
             "minimum": 0
           },
           "ram_ceiling_binding": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Whether host RAM or a host allocation failure constrained the last grant."
           },
           "ram_mb_per_unit": {
             "type": [
               "number",
               "null"
             ],
-            "format": "double"
+            "format": "double",
+            "description": "Estimated host MiB per model cost unit, from this run or a matching\nlocal profile. Absent until measured. Fixed costs and conservative\nextrapolation can increase a booking beyond this rate."
           },
           "ram_resident_mb": {
             "type": [
@@ -9195,7 +9331,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "A GPU replica's host RAM, booked on the CPU device: its resident set\n(absent when its RAM is not booked), the MiB per unit its grants book\n(absent until a batch measured it), what its outstanding grants hold\nbooked, and whether host RAM capped its last grant.",
+            "description": "Latest worker or host reading of the replica's resident set in MiB.\nAbsent when there is no separate host RAM booking.",
             "minimum": 0
           },
           "reserved_at_load_mb": {
@@ -9204,7 +9340,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "The allocator pool at load and now; on the CPU device the replica's\nresident set.",
+            "description": "Allocator pool at load in MiB, or CPU resident set. Absent if unknown.",
             "minimum": 0
           },
           "reserved_mb": {
@@ -9213,6 +9349,7 @@
               "null"
             ],
             "format": "int64",
+            "description": "Latest allocator pool in MiB, or CPU resident set. Absent if unknown.",
             "minimum": 0
           },
           "retest_after_windows": {
@@ -9224,6 +9361,7 @@
           "seed_units": {
             "type": "integer",
             "format": "int64",
+            "description": "Initial batch size before calibration, zero for a resident-only model.",
             "minimum": 0
           },
           "shape_ceiling_units": {
@@ -9252,7 +9390,7 @@
           "unit_budget": {
             "type": "integer",
             "format": "int64",
-            "description": "The unit budget as of this snapshot: the batch size under the ratchet,\nat most the working size while macOS reports memory pressure.",
+            "description": "Batch target under the ratchet, memory pressure and host RAM ceiling\nat this snapshot. Zero for a resident-only model. Queue contents\nand device sharing can lower the target.",
             "minimum": 0
           }
         }
@@ -9272,7 +9410,7 @@
           "failures": {
             "type": "integer",
             "format": "int32",
-            "description": "Consecutive failed loads.",
+            "description": "Consecutive failed loads or fatal worker exits during prediction.",
             "minimum": 0
           },
           "inference_id": {
@@ -9359,7 +9497,7 @@
               "string",
               "null"
             ],
-            "description": "Why the job ended as it did (`partial`, `failed`, `cancelled`)."
+            "description": "Why the job ended as it did (`partial`, `failed`, `cancelled`). Always\nnull on a DB not yet migrated to the column."
           },
           "id": {
             "type": "integer",
@@ -9388,7 +9526,7 @@
           },
           "outcome": {
             "type": "string",
-            "description": "How the job ended: `completed`, `partial`, `failed`, `cancelled` or\n`running`; derived for rows from before the column ([`OUTCOME_SQL`])."
+            "description": "How the job ended: `completed`, `partial`, `failed`, `cancelled` or\n`running`; derived for rows from before the column, and for a DB not yet\nmigrated to it ([`JobOutcomeSchema`])."
           },
           "setter": {
             "type": "string"
@@ -10424,7 +10562,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Unit budget of the last window's grant; `null` on the unpriced path.",
+            "description": "Last dispatched unit budget. An unpriced window sets this to\n`null`, and a window refused before dispatch leaves it unchanged.",
             "minimum": 0
           },
           "last_window_items": {
@@ -11235,13 +11373,13 @@
           "budget_bytes": {
             "type": "integer",
             "format": "int64",
-            "description": "[`PREDICT_INFLIGHT_BODY_BYTES`]: predict body bytes held at once.",
+            "description": "Aggregate budget in bytes. A larger legal body can run alone.",
             "minimum": 0
           },
           "in_flight_bytes": {
             "type": "integer",
             "format": "int64",
-            "description": "Of those, how many are reserved now: arriving plus being parsed.",
+            "description": "Bytes reserved for arriving, parsed, queued and executing inputs.",
             "minimum": 0
           },
           "refused_requests": {
@@ -12749,12 +12887,12 @@
           "confidence_weight": {
             "type": "number",
             "format": "double",
-            "description": "The weight to apply to the confidence of the source text\non the embedding distance aggregation for individual items with multiple embeddings.\nDefault is 0.0, which means that the confidence of the source text\ndoes not affect the distance aggregation.\nThis parameter is only relevant when the source text has a confidence value.\nThe confidence of the source text is multiplied by the confidence of the other\nsource text when calculating the distance between two items.\nThe formula for the distance calculation is as follows:\n```\nweights = POW(COALESCE(text.confidence, 1)), src_confidence_weight)\ndistance = SUM(distance * weights) / SUM(weights)\n```\nSo this weight is the exponent to which the confidence is raised, which means that it can be greater than 1.\nWhen confidence weights are set, the distance_aggregation setting is ignored."
+            "description": "The weight to apply to the confidence of the source text\non the embedding distance aggregation for individual items with multiple embeddings.\nDefault is 0.0, which means that the confidence of the source text\ndoes not affect the distance aggregation.\nThis parameter is only relevant when the source text has a confidence value.\nThe confidence of the source text is multiplied by the confidence of the other\nsource text when calculating the distance between two items.\n```text\nweights = POW(COALESCE(text.confidence, 1) * COALESCE(other_text.confidence, 1), confidence_weight)\ndistance = SUM(distance * weights) / SUM(weights)\n```\nSo this weight is the exponent to which the confidence is raised, which means that it can be greater than 1.\nWhen confidence weights are set, the distance_aggregation setting is ignored."
           },
           "language_confidence_weight": {
             "type": "number",
             "format": "double",
-            "description": "The weight to apply to the confidence of the source text language\non the embedding distance aggregation.\nDefault is 0.0, which means that the confidence of the source text language detection\ndoes not affect the distance calculation.\nTotally analogous to `src_confidence_weight`, but for the language confidence.\nWhen both are present, the results of the POW() functions for both are multiplied together before being applied to the distance.\n```\nweights = POW(..., src_confidence_weight) * POW(..., src_language_confidence_weight)\n```"
+            "description": "The weight to apply to the confidence of the source text language\non the embedding distance aggregation.\nDefault is 0.0, which means that the confidence of the source text language detection\ndoes not affect the distance calculation.\nThis applies the same calculation as `confidence_weight` to language confidence.\nWhen both are present, the results of the POW() functions for both are multiplied together before being applied to the distance.\n```text\nweights = POW(..., confidence_weight) * POW(..., language_confidence_weight)\n```"
           },
           "languages": {
             "type": [
