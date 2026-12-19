@@ -50,11 +50,20 @@ same answer, and an unreachable peer (which records nothing), stay silent.
 
 The same `https://` upstream is also dialed by the gateway's
 `/api/inference/*` proxy (`proxy.rs`), which is a second client on a second
-stack: hyper-util over hyper-tls, cleartext for an `http://` upstream and TLS
-for an `https://` one, because it streams bodies and bridges upgrades and so
-cannot be expressed on reqwest. Neither client exposes a trust store option,
-so a front with a private CA is trusted only through `SSL_CERT_FILE` in the
-gateway's environment — today's only mechanism.
+stack: hyper-util over hyper-tls, because it streams bodies and bridges
+upgrades and so cannot be expressed on reqwest. It speaks HTTP/1.1 to an
+`http://` upstream (no h2c there). To an `https://` upstream it offers `h2`
+and `http/1.1` by ALPN and uses whichever the front picks (hyper-tls's
+`alpn` feature), so a front that offers only HTTP/2 is reachable too. An
+upgrade request (WebSocket) goes out on a separate HTTP/1.1-only client,
+because an upgrade does not exist on an HTTP/2 connection. The forwarded
+request always carries HTTP/1.1 as its version, whatever version the caller
+used. The connection decides the framing: hyper refuses an HTTP/2 request on
+an HTTP/1.1 connection, so a caller speaking h2c to the gateway (another
+gateway's job pool does) would otherwise get a 502 from an HTTP/1.1
+upstream. Neither client exposes a trust store option, so a front with a
+private CA is trusted only through `SSL_CERT_FILE` in the gateway's
+environment — today's only mechanism.
 
 The transport is resolved by a one-time probe (`GET /cache`, the cheapest
 thing the surface serves) sent with prior knowledge. *Any* answer proves the
@@ -90,7 +99,10 @@ change costs every request in flight a probe of its own.
 The 90 s timeout determines when an idle connection expires. The pinned
 `hyper-util` pool also sweeps idle entries every 90 s. Without another
 checkout, an idle lane can therefore remain visible for roughly 90–180 s
-after a job ends. The peer may close it sooner.
+after a job ends. In HTTP/1.1 and h2c loopback tests the sockets closed
+near the upper end of that interval, about three minutes after the last
+answer. A peer with a shorter idle timeout may close them sooner. The
+next request can reconnect without discarding the transport memo.
 
 Non-predict calls funnel their send
 result through `checked_send` for the same rule, otherwise a memo can go stale
@@ -118,8 +130,8 @@ peer that was merely slow once.
 | --- | --- | --- |
 | `INFERENCE_CONNECTION_LANES` | 64 | independent h2 connections (sockets) per endpoint |
 | `H2_STREAMS_PER_CONNECTION` | 64 | streams offered one lane before the next is recruited |
-| `INFERENCE_MAX_CONCURRENT_REQUESTS` | 256 | h2c gate floor; the fixed HTTP/1.1 gate |
-| `INFERENCE_MAX_CONCURRENT_STREAMS` | 4096 | h2c gate ceiling (lanes x streams) |
+| `INFERENCE_MAX_CONCURRENT_REQUESTS` | 256 | the starting point and floor of both gates (HTTP/1.1: at most its descriptor ceiling) |
+| `INFERENCE_MAX_CONCURRENT_STREAMS` | 4096 | ceiling of both gates (lanes x streams); HTTP/1.1 is also capped by descriptors |
 
 A "lane" is its own `reqwest::Client` with its own pool, which is the only way
 to make the number real: for HTTP/2 hyper-util's pool hands every caller the
@@ -132,7 +144,9 @@ only, which is why TLS lanes use it too (see "Transport selection").
 
 **Why 64 lanes.** `lanes x H2_STREAMS_PER_CONNECTION` = 4096 requests reaches
 the job's own in-flight ceiling: `jobs::extraction::in_flight_unit_ceiling`
-admits 4096 units at the shipped defaults, and for an `item`/`count` model
+admits up to 4096 units at the shipped defaults (a 1 GiB
+`intermediate_data_budget_mb` at 256 KiB per unit, which the RAM-scaled
+default reaches from 32 GiB of RAM up), and for an `item`/`count` model
 (every image tagger and CLIP embedder) one unit is one request. Anything less
 makes the client a ceiling nothing else in the system knows about.
 
@@ -150,9 +164,9 @@ least-loaded within it (h2 streams on one connection share a TCP window, so a
 lane carrying a slow batch should not also be handed the next one). Spreading
 64 concurrent predicts over 64 lanes would cost 64 sockets — HTTP/1.1's price
 with extra steps. The descriptor cost is therefore `ceil(in_flight / 64)`
-sockets, at most 64; local inference doubles that to 128 against
-`jobs::extraction`'s `FD_RESERVE` of 256 and the shipped container's soft
-limit of 1024.
+sockets, at most 64; local inference doubles that to 128, beside the
+256 descriptors `FD_RESERVE` keeps for the rest of the process (databases,
+listeners, worker pipes, logs).
 
 Each lane's client is built on first use, because a `reqwest::Client` carries
 a connector and a TLS context worth roughly 620-720 KiB of RSS. Registering an
@@ -190,8 +204,8 @@ The connection window is the buffering bound, not the stream window times
 streams at 4 MiB each cannot buffer 2 GiB — one connection holds at most
 `H2_CONNECTION_WINDOW` = 16 MiB of unread data however many streams it opens,
 and h2 allocates that as frames arrive rather than reserving it. What a
-*predict* body may hold is bounded separately, by
-`inferio::http::PREDICT_INFLIGHT_BODY_BYTES`.
+*predict* body may hold is bounded separately, by the predict body budget
+(`inferio::http`, at most `PREDICT_INFLIGHT_BODY_BYTES`).
 
 **Per connection, so multiply.** `serve_with_streams` drives *every* listener
 this process binds — the gateway's primary plus each `[[server.endpoints]]`,
@@ -208,28 +222,39 @@ each lane is its own pool and therefore its own connection.
 Every admitted request holds a semaphore permit; queued requests hold none, so
 a queued request costs nothing where an admitted HTTP/1.1 one costs a socket.
 
-Under **HTTP/1.1** the gate is fixed at `INFERENCE_MAX_CONCURRENT_REQUESTS`
-forever and must never follow a model's batching advice: there an admitted
-request *is* a descriptor. 256 is four connections' worth. It is also the
-socket bound per HTTP/1.1 peer (an admitted request uses one connection and
-no more; queued requests use none), and it is not lowered towards what h2
-costs: an image model sends one item per request, so over HTTP/1.1 the gate
-is also the most items the server can hold for batching, and the server's
-own desired-in-flight figure runs well past 256. The gate is taken
-on both transports because HTTP/1.1 is reachable *after* a job has sized its
-window for multiplexing — `in_flight_unit_ceiling` is evaluated once, before
-the item loop, so a peer restarted mid-job into a build without HTTP/2 flips
-the transport under a window sized for h2c.
-
-Under **h2c** the constant is only the floor. The endpoint publishes a
+Each transport has its own gate (`RequestGate`), and both start at
+`INFERENCE_MAX_CONCURRENT_REQUESTS`. The endpoint publishes a
 desired-in-flight figure (`DESIRED_IN_FLIGHT_HEADER`, see
-`docs/inferio-worker-protocol.md`) and `set_in_flight_target` follows it,
-clamped to `[INFERENCE_MAX_CONCURRENT_REQUESTS,
-INFERENCE_MAX_CONCURRENT_STREAMS]`. The floor means this can only ever *raise*
-the gate above what every existing deployment already runs at; the ceiling
-means a published figure can never make the client offer a lane more streams
-than it was designed to, and never moves the descriptor cost at all (bounded
-by the lane count, not the gate).
+`docs/inferio-worker-protocol.md`), and `observe_desired_in_flight` hands
+it to both gates. Each gate follows it, clamped between its floor and its
+ceiling. Both gates move because HTTP/1.1 is reachable *after* a job has
+sized its window for multiplexing. `in_flight_unit_ceiling` is evaluated
+once, before the item loop, so a peer restarted mid-job into a build
+without HTTP/2 flips the transport under a window sized for h2c. The new
+transport then finds a gate that already follows the figure.
+
+Under **h2c** the floor is 256 and the ceiling is
+`INFERENCE_MAX_CONCURRENT_STREAMS`. The floor means the figure can only ever
+*raise* the gate above what every existing deployment already runs at; the
+ceiling means a published figure can never make the client offer a lane more
+streams than it was designed to, and never moves the descriptor cost at all
+(bounded by the lane count, not the gate).
+
+Under **HTTP/1.1** an admitted request *is* a socket (an admitted request
+uses one connection and no more; queued requests use none), and with local
+inference both ends of it are in this process. The ceiling is therefore the
+descriptor budget as well as 4096: `http1_request_capacity` is the soft
+`RLIMIT_NOFILE` minus `FD_RESERVE` (256), divided by
+`FDS_PER_IN_FLIGHT_ITEM` (2), and never below one request. The floor and
+starting point are 256, or that ceiling if it is lower. At a soft limit of
+1024 the gate never goes past 384. The startup raise of the soft limit to
+the hard limit (`rlimit.rs`) leaves more room, as much as the hard limit
+allows. The gate grows rather than staying at 256 because an image model
+sends one item per request. Over HTTP/1.1 the gate is then the most items
+the server can hold for batching, and the server's figure runs well past
+256. Over HTTP/1.1 the job's own
+window (`in_flight_unit_ceiling`) is capped by the same descriptor
+arithmetic, and never below one full request of units.
 
 A fixed 256 was justified as "four times a job's in-flight budget (4096 units
 at 64 units per request)", which only holds for a model whose items carry 64
@@ -240,20 +265,23 @@ for exactly the models the feature exists for.
 The published figure is in *items* and the gate counts *requests*. Using it
 directly is conservative in the safe direction: for the models that matter one
 item is one request, and for a model packing several units per item it
-over-provisions a bound whose only cost is permits, never sockets. The job's
-own `UnitBudget` remains the throttle. Several models share one endpoint, so
-this is last-writer-wins, which is acceptable exactly because of the floor: the
-worst a small model can do to a large one is put the gate back to the constant.
+over-provisions a bound whose only cost is permits. On h2c that is never
+sockets. On HTTP/1.1 it can be, which is why that gate stops at the descriptor
+budget. The job's own `UnitBudget` remains the throttle. Several models share
+one endpoint, so this is last-writer-wins, which is acceptable exactly because
+of the floor: the worst a small model can do to a large one is put the gate
+back to the constant.
 
 A **shrink never takes a permit away from a request already in flight** — it
-withholds permits as they come back (`release_h2_permit`), the same rule as
-`jobs::extraction::UnitBudget`. Dropping the permit would not do: `Semaphore`
-hands a released permit straight to a waiter and a saturated job always has
-waiters, so `forget_permits` alone can never land a shrink. `/health`
-therefore reports in-flight as `target + pending_shrink - available`, because
-permits in existence are `target + pending_shrink`; subtracting from `target`
-alone reports a saturated, shrinking endpoint as idle, which is the one moment
-the number is worth reading.
+withholds permits as they come back (`RequestGate::release`, on both gates),
+the same rule as `jobs::extraction::UnitBudget`. Dropping the permit would not
+do: `Semaphore` hands a released permit straight to a waiter and a saturated
+job always has waiters, so `forget_permits` alone can never land a shrink.
+`/health` therefore reports in-flight as
+`target + pending_shrink - available`, because permits in existence are
+`target + pending_shrink`;
+subtracting from `target` alone reports a saturated, shrinking endpoint as
+idle, which is the one moment the number is worth reading.
 
 ### Retries
 
@@ -286,17 +314,51 @@ for `h2::Reason::REFUSED_STREAM` rather than matched on a string.
 
 A keep-alive timeout and a request failed by the health checks (see "Dead
 peers") are not retried in place: the peer has been silent for about 50 s
-already, and the job's single re-queue is the retry.
+already. After a keep-alive timeout, the job's single re-queue is the retry.
+A request failed by the health checks moves to the pool's next endpoint. It
+stops the job's item preparation only when every endpoint is frozen.
 
 A load-failure cooldown (`LOAD_COOLDOWN_KIND`) is the one 503 that must not be
 retried: the server is naming when to come back, and a caller that keeps
 asking burns the whole cooldown window one request at a time.
+
+A 429 is a rate limit, usually a proxy's. An ordinary 502 or 503 can
+indicate an overloaded server, a proxy's upstream connection limit or a
+queue timeout. Each endpoint allows three further sends with 1, 2 and
+4 seconds of backoff. A proxy rejecting excess connections can exhaust
+all three even when the inference server itself is healthy. After pool
+failover, extraction records the failure without isolating individual
+inputs or spending a whole-item retry. See **Failed Files → Job Errors**
+for local guidance. The next run can try the item again.
+
+A 503 with `detail.kind = "model_unloaded"` and `Retry-After: 1` means an
+unload or shutdown refused a request before dispatch. The ordinary 503
+backoff applies. A request already handed to a worker keeps its actual
+outcome, including a possible worker failure.
 
 A prediction that receives 504 may still be running on the server. The
 client discards the proxy response body and returns a fixed explanation
 of the read timeout. The endpoint pool skips failover to avoid uploading the
 same work twice. Extraction skips both isolation and re-queue for this
 item. The job records the error and the next run may try the item again.
+
+Every other predict failure, after the retries above, moves to the pool's
+next endpoint (`InferencePool::predict`) until each has been tried once. A
+frozen verdict on one endpoint does not end the job while another endpoint
+answers. The error returned is the last one from an endpoint that answered,
+and a `PeerFrozen` error only when every endpoint is frozen.
+
+**Error bodies are read small and kept only when structured.** The body of
+a 504 or a 429 is never read. Any other error body is read up to 64 KiB
+inside the health check's 10 s deadline. A larger or slower body is
+dropped, so a proxy's error page cannot hold the request's lease. Of what
+was read, only a `{"detail": …}` JSON body is kept. Anything else, typically
+a proxy's HTML page that can echo the request or internal addresses, is
+replaced by the status's reason phrase. A 403 keeps nothing from its body
+but the policy layer's `reason` token. That token selects a fixed hint
+(`no_policy`, `ruleset_denied`, else a generic "check its host/endpoint
+policy, or any proxy in front of it"). These messages can reach job
+history, and the predict WARN line does not print the body.
 
 The other endpoints have no loop of their own and run on the retry
 middleware, whose default calls every 5xx transient. It is narrowed to
@@ -312,11 +374,15 @@ are three more worker spawns with that deadline each.
 so callers reach it with `downcast_ref` and the decision survives the error
 being wrapped in context on the way up. `status` is 0 when there was no
 response at all. `kind` is `None` for any failure that answered with a plain
-string detail (an older server, an unrelated 4xx/5xx).
+string detail (an older server, an unrelated 4xx/5xx) or no JSON at all.
+`message` is a fixed local explanation (403, 429, 504), the server's
+`detail.message` or string `detail`, or the status's reason phrase (see
+"Error bodies" under "Retries").
 
 | `detail.kind` | Status | Origin | Meaning |
 | --- | --- | --- | --- |
-| `worker_died` | 5xx | server | the worker process died with the request in flight |
+| `worker_died` | 500 | server | a worker or dispatcher failed before returning the prediction |
+| `model_unloaded` | 503 + `Retry-After` | server | an explicit unload or shutdown refused the request before dispatch |
 | `request_incomplete` | 400 | server | the request body never arrived in full, so nothing was parsed |
 | `body_budget_exhausted` | 503 + `Retry-After` | server | the server had no room to read the body; clears as bodies ahead finish |
 | `request_too_large` | 413 | server | the body was over the per-request limit and was refused unread |
@@ -346,8 +412,8 @@ the load-bearing boundary is between `Headers` and `Body`.
 | Phase | What happened | Answer existed? |
 | --- | --- | --- |
 | `Connect` | no connection: refused, unreachable, DNS/TLS, connect timeout | no — nothing left this process |
-| `Send` | connection up, no response head: reset, `REFUSED_STREAM`, body not writable | no |
-| `Headers` | request delivered, no response head inside the deadline | no |
+| `Send` | reset, `REFUSED_STREAM` or unwritable body before a response head | unknown |
+| `Headers` | timed out without a response head, possibly during upload | unknown |
 | `Body` | head arrived, body lost: `GOAWAY` mid-body, reset, truncation, read timeout | yes, and this end lost it |
 
 `send()` resolves when the response head arrives, so every error it can report
@@ -355,36 +421,35 @@ is at or above `Headers`; `send_phase` orders `is_connect` before `is_timeout`
 because `reqwest`'s predicates are not disjoint and "nothing left this
 process" is the stronger claim about a connect timeout.
 
-`Send` does not claim the batch was never parsed — `reqwest` reports the same
-`Kind::Request` for a request that never landed and for a connection that died
-with a whole request on it. It claims only what is observable: no answer had
-been produced. One case slips in from below: a server whose response body
-fails immediately resets the stream, and a reset that overtakes its own
-response head is observed as `Send` rather than `Body`. That over-claims in
-the harmless direction — both buy the same single re-queue.
+A `Send` or `Headers` failure establishes only that the client did not
+receive a response head. A server may have received the entire request,
+or a reset may have overtaken the response head. A keep-alive timeout
+can also occur while part of the upload is still queued in the kernel.
 
-`request_too_large` is the one unparsed refusal that is **not** in
-`is_unattempted()`. Nothing was attempted, but it is deterministic: the set
-buys a re-submission, and the same bytes get the same answer. The recovery is
-a smaller request, and it belongs to the sender — `run_chunked_inference`
-halves the chunk and sends both halves, and only an input still refused alone
-is the item's own failure. The split is keyed on the status, so an
+`request_too_large` does not earn an identical retry. The same bytes get
+the same answer. The sender's
+`run_chunked_inference` splits a refused chunk in two and sends both
+halves. The item fails only if an input is still refused on its own.
+The split is keyed on the status, so an
 **untyped** 413 — a reverse proxy's own body limit, with no `detail.kind`,
 such as nginx's `client_max_body_size` (1 MiB by default) — splits the same
-way. An input refused alone is recorded `resource`, as the typed case is: a
-limit of this deployment rather than of the media, so it is not re-sent every
-run, and the reason names the input's size and, for an untyped 413, the proxy
-setting to raise. Like every `resource` row it is cleared by a retry
-directive, not by the limit being raised.
+way. An input refused alone is not re-sent in the same run. What is
+recorded depends on whose limit refused it:
 
-`is_unattempted()` is true for the three server kinds above plus every
-transport phase before `Body`. The standard is *no verdict was produced*,
-not *no work was done*: `Send` and `Headers` may leave a server mid-inference
-whose result nobody will read, but that residue is a wasted GPU pass, not a
-verdict, and recording the item as failed would be a claim about the media
-made on no evidence. It is keyed on the typed kind and never on the status —
-an untyped 4xx is not evidence of anything, since a stock FastAPI upstream
-answers 400 for a genuinely bad request too.
+- **Typed** (`request_too_large`, the inference server's own limit): the
+  input is recorded `resource`, a limit of this deployment rather than of the
+  media, so it is not re-sent every run. The reason names the input's size.
+  Like every `resource` row it is cleared by a retry directive.
+- **Untyped** (a proxy's limit): the item fails with a job error and no
+  verdict is recorded. A proxy's limit can change without anything this
+  process can see, so the item stays owed and the next run sends it again.
+  The error names the input's size and the proxy setting to raise.
+
+`is_unattempted()` is the job's retry classification for `worker_died`,
+`request_incomplete`, `body_budget_exhausted` and every transport phase
+before `Body`. The client has no usable verdict for any of them. A proxy
+status alone cannot add a kind to this set. A `model_unloaded` refusal
+uses only the HTTP 503 backoff and ordinary failover.
 
 `warrants_resubmission()` is what a job's re-queue policy actually asks, and
 adds `Body` to that set: a predict is a pure, idempotent inference over the
@@ -437,19 +502,28 @@ No request here has a deadline on its work: a batch may legitimately take
 minutes. A peer that stops answering is found by the connection, or by a
 health check when the connection cannot see it.
 
-- **HTTP/2** lanes send a PING after `H2_KEEP_ALIVE_INTERVAL` (30 s) without
-  a frame from the peer while a request is open, and close the connection when
-  one goes unanswered for `H2_KEEP_ALIVE_TIMEOUT` (20 s). A working peer
-  answers from its connection task while it infers, so this bounds silence,
-  not work. Every request on the connection then fails with a keep-alive
-  timeout: phase `Headers` (or `Body`), re-queued once by the job, not retried
-  in place, and not evidence against the memo (`invalidates_transport_memo`
-  excludes timeouts).
-- Behind a TLS reverse proxy the pings end at the proxy, which answers them
-  itself, so they cannot see a frozen backend.
-- A ping queues behind whatever the connection is already sending. During a
-  large upload on a slow uplink, a send buffer of several MB below about
-  1.5 Mbit/s can hold it long enough to approach the 20 s timeout.
+- **HTTP/2** lanes request a PING after `H2_KEEP_ALIVE_INTERVAL` (20 s) of
+  read inactivity while a request is open. The `H2_KEEP_ALIVE_TIMEOUT`
+  (30 s) starts when hyper requests the PING, including time spent waiting
+  to write it. A working peer can answer from its connection task throughout
+  a long inference. If the PING times out, the connection closes. Every
+  request on it fails in phase `Headers` or `Body`. The client skips in-place
+  retries and keeps the transport memo. The job can re-queue the item once.
+- A reverse proxy terminating HTTP/2 answers PING itself, both with TLS
+  and over h2c. A PING therefore cannot detect a frozen backend.
+- A PING can go between DATA frames. It cannot interrupt one. In a shaped
+  1.5 Mbit/s test, nginx h2c advertised a maximum frame size of 16,777,215
+  bytes and opened the prediction stream window to 2,147,483,647 bytes.
+  Almost the entire 15 MB file could then occupy a single frame, even
+  though only about 4 MB fit in the TCP send queue. Finishing that frame
+  took longer than the PING deadline. The client's receive window and
+  maximum inbound frame size do not constrain outbound DATA.
+  `predict_part` now feeds hyper at most 16 KiB per chunk for both the JSON
+  and file parts, preserving the multipart Content-Length and allowing
+  control frames between chunks. The PING still has to wait for bytes
+  already queued on the path. At 1.5 Mbit/s, 4 MiB alone takes over
+  22 seconds to drain. Slower or shared links and larger buffers can
+  still exhaust the 30 seconds.
 - **HTTP/1.1** has no ping. reqwest's defaults set TCP keep-alive (15 s idle,
   then 3 probes 15 s apart) and, on Linux, `TCP_USER_TIMEOUT` of 30 s, so a
   dead host or a broken path fails the socket in about a minute. A peer whose
@@ -462,40 +536,86 @@ health check when the connection cannot see it.
   the clear h2 with prior knowledge or HTTP/1.1 as the transport in force
   says. It has a 10 s deadline and runs again every 10 s while any request
   still waits. One task per base URL runs them. Besides a waiting request,
-  only a request to a server declared frozen starts one (see "Health"). A
-  check misses on its deadline or on a 502, 503 or 504, a proxy saying the
-  server behind it did not answer. Any other outcome, a refused connection or
-  a failed TLS handshake included, is no evidence of a freeze. `/health`
-  reads in-memory state and touches no model, so a busy server answers it and
-  a long batch is never cut off.
+  only a request to a server declared frozen starts one, and so does a
+  proxied health report that misses its deadline or answers 502–504 (see
+  "Health"). A check misses on its deadline or on a 502, 503 or 504, a proxy
+  saying the server behind it did not answer. Any other outcome, a refused
+  connection or a failed TLS handshake included, is no evidence of a freeze. A
+  2xx answer counts only once its body has arrived inside the same deadline,
+  so a front that sends the head and then stalls is a miss. `/health` reads
+  in-memory state and touches no model, so a busy server answers it and a long
+  batch is never cut off.
+- A check that misses still counts as answered if any ordinary request to
+  the same base URL got a 2xx response head since the previous check. A
+  proxy can queue the check behind traffic it is still passing through,
+  and a server that is answering requests is not frozen.
+- A first miss is always followed by a confirming check, even when the
+  request that started the checks has ended in the meantime (a keep-alive
+  timeout drops it at about the same moment). Otherwise the next request
+  would start the 30 + 2 × 10 s wait over.
 - `HEALTH_CHECK_MISSES` (2) checks in a row without an answer declare the
   server frozen, about 50 s into the stall, and log one WARN. Every request
-  waiting on it fails as a keep-alive timeout fails it (phase `Headers`, class
-  `timeout`, re-queued once by the job). Until a check answers again (one
+  waiting on it fails as a keep-alive timeout fails it (class `timeout`):
+  phase `Headers` while it had no response head, and phase `Body` when the
+  head had arrived and the body stalled. A load, metadata or cache call whose
+  JSON body stalls is cut off the same way. Until a check answers again (one
   INFO), new requests fail without being sent, except one at a time that
-  starts a check and waits for its verdict. A job running when the server
-  froze ends as soon as it has prepared its items: `partial`, or `failed` if
-  no item had succeeded, with the items owed either way. A search fails with
-  504 `Could not reach the inference server at …: it did not answer 2 health
-  checks in a row`.
+  starts a check and waits for its verdict (at most one check deadline). A job
+  stops preparing items once every endpoint it uses is declared frozen. It
+  ends `partial` if some item succeeded, or `failed` if none had, with the
+  unfinished items owed either way. A search fails with 504 `Could not reach
+  the inference server at …: it did not answer 2 health checks in a row`.
 - A check must reach the server on a new connection. An upstream connection
   cap can delay or reject checks and make a busy server appear frozen.
-  The gateway cannot see this cap. It can issue up to 256 concurrent HTTP/1.1
-  predictions per endpoint or 4,096 HTTP/2 streams over up to 64 connections.
+  The gateway cannot see this cap. It can issue up to 4,096 concurrent
+  HTTP/1.1 predictions per endpoint (fewer when the descriptor limit is
+  lower) or 4,096 HTTP/2 streams over up to 64 connections.
   A proxy serving HTTP/2 on one side and HTTP/1.1 on the other can need a
   separate upstream connection for every active stream. Reserve capacity
-  for health checks and verify prediction traffic separately.
+  for health checks and size the prediction pool for active streams. In
+  a two-connection test, ordinary responses 15 seconds apart kept the
+  gateway from declaring a freeze despite delayed health checks. A single
+  slot with 28-second predictions starved two consecutive checks. Giving
+  health its own slot let the job finish. A proxy may still forward queued
+  work after the gateway has stopped waiting for it.
+- A check that misses because the *gateway* stalled counts as a miss too:
+  the check's deadline runs on the gateway's own clock, so a gateway process
+  that cannot run for more than about 10 s twice in a row (heavy swapping, a
+  suspended VM) declares a healthy server frozen. Its waiting requests fail
+  and the running job ends `partial` or `failed` with its items owed; the
+  next check that answers clears the verdict.
 - A predict with no response head also logs a WARN after `STALL_WARN_AFTER`
-  (120 s) and again each time the wait doubles (240 s, 480 s, …).
+  (480 s) and again each time the wait doubles (960 s, 1920 s, …). The WARN
+  is diagnostic only: such a predict is never cut off unless the server is
+  declared frozen.
+
+### Cancellation
+
+Cancelling a job drops its extraction future, and with it every predict in
+flight. A dropped request gives back its gate permit and lane claim
+(`EndpointLease`'s `Drop`). On h2 its stream is reset, and on HTTP/1.1 its
+connection is closed, which a proxy in front logs as the client going away
+(nginx: 499). Nothing waits for the server to acknowledge.
+
+On the server, a request whose caller has gone is never sent to a worker:
+the dispatcher drops it from the queue, skips it in a window it is
+assembling, and stops waiting for memory room once every caller of a
+window has gone. A batch already sent to a worker runs to its end, and its
+body reservation is held until then (see "Constants" under "Inference
+server"). A proxy that cuts the request off itself (a 504 after its read
+timeout) leaves the server's work running the same way. For that reason a
+504 is never replayed.
 
 ### Repeated log lines
 
 A failure that repeats once per request — an unreachable probe, a predict
 failure, a re-queue, a transient item failure, a refused predict on the
-server, a 5xx in the HTTP trace — goes through `log_throttle::LogThrottle`,
-keyed by what distinguishes the line (model and failure family for predicts,
-the error text for item failures, the status for the trace) so that a
-distinct error is never hidden behind another. Per key, the first occurrence
+server, a 5xx in the HTTP trace, a policy refusal, a failed request in the
+gateway's proxy — goes through `log_throttle::LogThrottle`, keyed by what
+distinguishes the line (model and failure family for predicts, the error text
+for item failures, the status for the trace, the reason and evaluated host
+for a refusal, the upstream for the proxy) so that a distinct error is never
+hidden behind another. Per key, the first occurrence
 logs in full, the rest in the next `LOG_REPEAT_WINDOW` (10 s) are counted,
 and one line reports the count when the window closes: from a timer, or from
 the next occurrence if no timer ran.
@@ -517,19 +637,30 @@ section.
 
 With inference remote (`inference_local.enabled = false`) the gateway's
 `GET /api/inference/health` is the upstream's report with `inference_clients`
-replaced by the gateway's own, since the clients that dial the upstream live
-in the gateway. Anything but a 200 JSON object passes through untouched, so
-while the upstream is down the gateway's section is visible only in its log,
-and a front that compresses the upstream's responses (Caddy `encode`) skips
-the merge: the compressed body does not parse, and it passes through as is.
+set to the gateway's own, since the clients that dial the upstream live in
+the gateway. The upstream's own list moves to the front of
+`upstream_inference_clients`, nearest hop first and the inference server
+last. A chain of gateways therefore reports every hop, and a direct report
+omits the field. The gateway asks the upstream for an uncompressed report
+(`Accept-Encoding: identity`). A report that arrives compressed anyway
+passes through unmerged, as does anything but a 200 JSON object.
 
-That request has the health check's 10 s deadline. While the gateway holds
-the upstream frozen, it does not wait at all: it answers 504 at once, with the
-reason in `detail` and its own `inference_clients`, whose `frozen_since` says
-since when (`null` while the server answers). The same 504 answers a server
-that misses the deadline. While frozen, each such request also starts a health
-check unless one runs, so polling the route finds the server again once it
-answers.
+That request has the health check's 10 s deadline, which covers the body as
+well as the head, whatever the status (non-200 bodies are buffered, up to
+16 MiB, rather than streamed). A missed deadline, or a 502–504 from a proxy
+in front, counts as a missed health check and starts the gateway's own
+checks. A gateway polled only for its health therefore reaches a verdict
+after two misses. A missed deadline answers 504 with the reason in `detail`
+and the gateway's `inference_clients`. Their `frozen_since` says since when
+the server has been frozen (`null` while it answers, so the first such 504
+can still show `null`).
+
+While the gateway holds the upstream frozen, every `/api/inference/*` route
+answers a 504 of the same shape, not only the health route. Its `detail`
+names the frozen verdict. The request that starts the next check waits for
+its verdict and is proxied if the server answered. The others answer at
+once. Outside a frozen verdict, routes other than health
+have no deadline at the gateway, as predicts have none in the client.
 
 ## Inference server (http.rs)
 
@@ -586,7 +717,7 @@ router, with the bare `/health` path also kept in standalone mode.
 | --- | --- | --- |
 | `MAX_CONCURRENT_STREAMS` (`main.rs`) | 512 | HTTP/2 streams per connection, advertised in SETTINGS; 8 × the client's 64 per lane, because a reverse proxy fans several clients onto one connection |
 | `PREDICT_BODY_LIMIT` | `MAX_FRAME_BYTES` (2 GiB) | one predict request body |
-| `PREDICT_INFLIGHT_BODY_BYTES` | 4 GiB | predict body bytes this process holds at once, across every connection and peer |
+| `PREDICT_INFLIGHT_BODY_BYTES` | 4 × `MAX_WINDOW_BYTES` (4 GiB) | ceiling of the predict body budget: the bytes this process holds at once, across every connection and peer. The budget in force is four of this host's windows (`dispatch::max_window_bytes`), at most this |
 | `PREDICT_BODY_RESERVE_GRANULE` | 1 MiB | one reservation step for a body that declares no length |
 
 **The per-request limit is `MAX_FRAME_BYTES`** because that is the
@@ -606,15 +737,18 @@ will.
 **The sender closes a chunk on bytes as well as units.** `REQUEST_UNIT_BUDGET`
 = 64 bounds work units, which bound no bytes at all — 64 inputs each admitted
 by `FRAME_INPUT_BYTES_BUDGET` are a multi-GiB body that this limit refuses
-only after the whole upload has arrived.
-`jobs::extraction::REQUEST_BYTE_BUDGET` is 1 GiB of input payload: exactly
-`dispatch::MAX_WINDOW_BYTES`, so a byte-closed chunk is precisely one window
-(to within 64 B per input: the sender's `input_wire_bytes` counts file bytes
-plus the JSON `data`, and the dispatcher's `estimate_input_bytes` counts the
-same two plus a 64 B framing allowance) and never a fragment the dispatcher
-would have merged — which would read as
-queue-bound and hold the ramp down — and half the per-request limit, so a full
-chunk still fits with its multipart envelope. An input over the budget on its
+only after the whole upload has arrived. The byte budget of a chunk is
+`dispatch::max_window_bytes()`, the dispatcher's own window on this host:
+1 MiB for every 32 MiB of RAM, between 1 MiB and `MAX_WINDOW_BYTES`
+(1 GiB). The RAM read counts a cgroup limit on Linux,
+and the window is 1 GiB when RAM cannot be read. A byte-closed chunk is
+therefore precisely one window (to within 64 B per input: the sender's
+`input_wire_bytes` counts file bytes plus the JSON `data`, and the
+dispatcher's `estimate_input_bytes` counts the same two plus a 64 B framing
+allowance). It is never a fragment the dispatcher would have merged, which
+would read as queue-bound and hold the ramp down. It is at most half the
+per-request limit (a compile-time assertion), so a full chunk still fits
+with its multipart envelope. An input over the budget on its
 own still goes alone; the frame-budget check upstream is what refuses one that
 cannot be sent at all, and an input the server still refuses alone is recorded
 `resource` — this machine's limit — by that same rule.
@@ -626,27 +760,31 @@ process-wide semaphore charged before the bytes are read, from
 `Content-Length` where there is one and in granule steps where there is not,
 so no body is admitted into memory the process has not already accounted for.
 Growth is always *try*, never a wait, so two half-reserved bodies can never
-wait on each other, and the reservation is released by `Drop` — a refusal, a
-stream failure, a parse failure and a cancelled request all account for
-themselves with no explicit release.
+wait on each other, and the reservation is released by `Drop`. A refusal, a
+stream failure, a parse failure and a request cancelled while its body
+arrives all account for themselves with no explicit release. A body that
+declared no length gives back the unused part of its last granule once it
+has arrived. Once the body has parsed, the reservation moves to the parsed
+inputs and is released when the last of them is dropped. Queued and
+executing work is charged too, and a caller that disconnects does not free
+bytes the dispatcher still holds.
 
-**4 GiB, derived from what the shipped client can legitimately offer.** A
-gateway job holds at most `[jobs] intermediate_data_budget_mb` (1 GiB by
-default) of loaded item data at a time, and those are exactly the bytes its
-predict bodies carry. Four times that covers four gateways at the shipped
-default against one inference server, more than the deployment this exists
-for (a NAS and a GPU box) ever has. It is also twice `PREDICT_BODY_LIMIT`,
-which is what keeps the budget from being a trap: the largest request the
-server accepts can always be admitted beside another of the same size, so no
-legitimate request is ever permanently unadmittable. A compile-time assertion
-holds that relation.
+**Four windows, from what the shipped client can legitimately offer.** A
+gateway job holds at most `[jobs] intermediate_data_budget_mb` of loaded
+item data at a time, and those are exactly the bytes its predict bodies
+carry. Its default is two windows of the gateway's host, at most 1 GiB. On
+a host the size of the gateway's, the budget is therefore twice one job's
+default, and four times from 32 GiB of RAM up, where the window reaches
+1 GiB. An explicit `[jobs]` value bypasses that default. A legal request
+larger than the whole budget is not a trap: it reserves the whole budget
+instead of its size, so it is admitted when nothing else holds any, and
+runs alone. No legitimate request is permanently unadmittable.
 
 The honest worst case: a body being *parsed* is briefly resident twice — the
 collected buffer plus the per-field copies taken out of it — so the resident
 peak is up to twice the budget, and only if every admitted byte is mid-parse
 at the same instant. Steady state for the job this serves is a few hundred
-KiB per request over a few hundred concurrent requests, two orders of
-magnitude below it.
+KiB per request over a few hundred concurrent requests, well below it.
 
 At the wall the request is refused with `503` and a `Retry-After`, typed
 `body_budget_exhausted` so the caller knows the batch was never parsed. It is
@@ -700,15 +838,18 @@ the body, so a valid request never pays for it.
 | No `data` form field | 422 | — | fix the request |
 | Body over `PREDICT_BODY_LIMIT` | 413 | `request_too_large` | split the batch and send the halves |
 | Process holds `PREDICT_INFLIGHT_BODY_BYTES` already | 503 + `Retry-After` | `body_budget_exhausted` | re-send the same batch shortly |
-| Worker process died with the request in flight | 500 | `worker_died` | re-queue the window's items once |
+| A deliberate unload or shutdown prevented dispatch | 503 + `Retry-After: 1` | `model_unloaded` | retry when the service is available |
+| Worker or dispatcher failed before returning an answer | 500 | `worker_died` | re-queue the window's items once |
 | Model in the load-failure cooldown | 503 + `Retry-After` | `load_cooldown` | do not retry before `retry_at` |
 | Model could not be loaded | 500 | — (`Failed to load model`) | router.py parity |
 
-The three `kind`s that mean *this predict never reached a model* —
-`request_incomplete`, `body_budget_exhausted`, `worker_died` — are separate
-tokens on purpose. They assert the same thing about the items (untouched, so
-one re-submission is correct) but name different causes, and a log line that
-blames a worker for a broken body sends the next reader to the wrong place.
+A death may lose work the worker already started. With the optional
+[request receipts](inferio-worker-protocol.md#request-receipts) extension,
+the supervisor can tell whether a worker acknowledged the frame header.
+A receipt alone confirms neither body delivery nor model execution.
+The dispatcher can hand a queued request back to the manager as unsent.
+It never uses that path for a request the worker may have run. The job
+can retry an idempotent prediction once on `worker_died`.
 
 Responses carry `x-panoptikon-desired-in-flight-items`, the orchestrator's
 opinion of how many items the caller should keep inside in-flight predict

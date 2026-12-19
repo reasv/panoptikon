@@ -31,15 +31,22 @@ the orchestrator-initiated idle-resident `trim` message) is implemented.
 Step 5 (the taxonomy table's impl-time verifications) is done — see the
 table's status column and the registry's `metadata.cost` comments, both of
 which now cite the code. Step 3 (auto everywhere with the number as a cap,
-plus the stamped one-time config migration) is implemented. Step 4's
-throughput half is implemented: the batch size moves only on rates measured
-orchestrator-side in units/sec, and each size a trial placed is
+plus the stamped one-time config migration, made selective on 2026-12-19:
+only numbers equal to their row's pre-upgrade default are removed) is
+implemented. Step 4 is implemented: the batch size moves only on rates
+measured orchestrator-side in units/sec, each size a trial placed is
 persisted through the existing store write path — see "Batch size: growing
-only on a measured gain" below. The
-shipped-baseline *directory* has been wired since 1c but no actual baselines
-exist yet, which is the remainder of step 4. The easyOCR acceptance test of
-step 1 is still outstanding (see "Remaining for the easyOCR acceptance test"
-below).
+only on a measured gain" below — and shipped baselines exist in
+`python/inferio/config/calibration/` for Linux CUDA `sm_86` and `sm_120` and
+for Apple M3 under MPS. The easyOCR acceptance test of step 1 was not run:
+easyOCR ships per-image (`enable_batching = false`, cost unit `none`), which
+is the decision recorded under "easyOCR stays per-image" below.
+
+**Older wording below.** Sections written before the 2026-10-02 rule call
+growth by trials "the ramp" and the working size "the knee", as the
+`knee_units` field and the `knee_max_bucket_dispersion` key still do. Where
+such a passage describes a ramp gate, a hold, a knee fitted over the whole
+curve or a knee that expires, the rule in the next section replaces it.
 
 **Vocabulary.** A *device* is the memory pool a model is admitted to; on a
 CUDA or ROCm host that is one GPU, on an APU or Apple Silicon host it is the
@@ -89,14 +96,18 @@ opening:  W = the stored knee_units (a row with a fit), with the wait stored
           target (`metadata.cost.opening_units`). Memory pricing still uses
           the seed. While growing toward the target, item-capped windows
           and smaller steps under the ratchet do not establish W.
+          If a shape ceiling or death cap holds the opening below its
+          target, the first full window at that limit can establish W.
           A stored W that is the largest size this machine has measured is
           asked past (2W) once W has run, as while memory grants nothing above
 
 after `wait` full windows at W and enough work for a trial:
-  require 16 × the current window's request count in remaining source items
-          or, if unknown, in requests served since the queue ran dry
+  estimate requests in the first trial window by scaling this window's
+          request count from the size asked for to 2W
+  require 16 such windows in remaining source items or, if unknown,
+          in requests served since the queue ran dry
   apply the same check before asking past a previously constrained W
-  pause an existing trial when the remaining count falls below that threshold
+  pause a running trial when demand falls below 16 current windows
   reset the fallback request count at a dry queue even during a trial
   up:    G = W, the last size that gained; T = 2G, never above 4W
          faster(G, T, TRIAL_STEP per doubling) and memory granted T in full
@@ -110,12 +121,15 @@ after `wait` full windows at W and enough work for a trial:
          after each gain and at the end, W is placed:
            best = the fastest size from W to T
            W stays unless clear(W, best, (1 / KNEE_RATIO) ^ d, CLEAR_ERRORS)
-                on twelve observations a side; on any count in the first
-                trial from a size no trial here placed, and in one that starts
-                because memory grants more than it had
+                on twelve observations a side, or fewer in the opening climb
+           after the opening climb also require W, best, W, best, W
+                with each visit to best beating both adjacent visits to W
+                by the same band, within the current trial's window limit
            else W = the smallest size above it that is not clearly slower
                 than the band: not clear(s, best, (1 / KNEE_RATIO) ^ d, CLEAR_ERRORS)
   down:  (when the up half moved nothing)  D = W / 2
+         if one item is larger than D in two windows asking for D,
+                end the trial
          D is clearly inside the band of best [clear(D, best, (1 / KNEE_RATIO) ^ d,
          HOLD_ERRORS (1) at twelve a side, CLEAR_ERRORS under) is false]
                 -> W = D, again
@@ -166,14 +180,26 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   edge is therefore not left and returned to as the observations scatter.
   Moving up is the harder of the two because a move up that noise made costs
   memory until a later trial undoes it.
-- **A size a trial placed is left on twelve observations a side.** On a
-  shared host the rate sits on one level for a stretch and then on another,
-  at every size, so a few batches of a larger size can read clearly faster
-  than the working size without being so. The size a replica opens at is a
-  guess (the seed, a shipped profile's size), and so is one memory had held
-  it at: the trial that starts from it moves on any clear difference, which
-  is what takes a model 1.44× faster per doubling up in a window per
-  doubling.
+- **The opening climb can move on a clear gain.** A size no local trial
+  has placed can move on fewer than twelve observations a side. So can a
+  constrained size when room returns before the replica has a comparable
+  observation at that size. The shortcut ends when a comparison with
+  twelve observations a side finds no gain. A clear rise from the start
+  can still take one window per doubling.
+- **A gain over an established size must repeat.** A long slow stretch at
+  `W` followed by a fast one at a larger size can fool even a comparison
+  with twelve observations a side. Before moving up, the ledger checks
+  the fastest size twice, returning to `W` after each visit. Each visit's
+  median must beat the faster of its two neighbouring medians at `W` by
+  the plateau band for that step. This also applies when the new working
+  size would lie between `W` and the fastest size. For example, rates of
+  100, 102 and 106.5 at successive doublings can justify moving to the
+  middle size if the gain at the largest size repeats.
+  Consecutive windows at the same size count as one visit. Only comparable
+  batches from live windows at the granted budget count. A change of size
+  requires a grant issued after the preceding visit settled. A cut to a
+  requested recheck ends the trial. The checks use the same 24-window
+  limit for that comparison. An unconfirmed gain leaves `W` in place.
 - **A trial stays within two doublings of `W`.** The climb goes further only
   once `W` has moved. A doubling passes the 1.5 % step by chance often
   enough that a climb which the working size did not follow reached the room
@@ -199,21 +225,36 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   delay the first response to a deficit. Pools under `TRIM_SLACK_MB` stay.
 - **Memory decides what a trial may run.** When memory grants nothing above
   `W`, the up half is skipped. With enough work left the replica asks
-  for `2 W` again, and the first window granted a larger size starts a trial. A window that runs out of memory, collapses, or whose worker dies
-  ends the trial and the asking; one under memory pressure puts the trial
+  for `2 W` again. Once `W` has run, a speculative request at this
+  limit asks idle neighbours to trim only if their pools could fund the
+  doubling. The first grant above `W` starts a trial. A window that runs
+  out of memory, collapses, or loses its worker ends the trial and the
+  requests to grow. A window under memory pressure puts the trial
   off for 12 windows. Either way `W` keeps what the trial had measured below
   that window's size.
+- **The trial log records the comparison.** The line `a batch size trial is
+  over` gives the median rates and observation counts for the working
+  size and the fastest size. The debug log records the same comparison
+  when a trial moves up or down.
 - **The store holds every size a trial placed.** `knee_units` is written as
   soon as a trial moves `W`, up or down, during the climb as well, and when
   a trial leaves an opening size in place; the wait is stored beside it
   (`knee_trials_failed`, `knee_retest_after` in whole twelves, rounded
-  down). A restart carries the wait on. A run that ended inside a trial
+  down). When a shape ceiling holds the trial to its smaller size, the
+  wait increases for this run only. The ceiling and that increase both
+  expire on restart. A restart resumes the stored wait and any unfinished observations only
+  for a local profile with the same nonempty generator and exact torch
+  version. A compatible build can still open at the stored working size
+  and measure its own rates immediately. A run that ended inside a trial
   left no wait and what the trial had measured (`knee_rate_units`,
   `knee_rates`, the ring's comparable observations, 128 at most), so the
-  next goes on with the trial instead of measuring its sizes again. It does
-  so once `W` has a rate in the new run and that rate has not clearly moved;
-  otherwise the stored observations are dropped. They are removed when the
-  trial ends.
+  next can reuse them once `W` has a rate in the new run and that rate has
+  not clearly moved. Otherwise the stored observations are dropped. A
+  slowdown confined to one trial size can survive this check. Stored rates
+  can affect the search, but only fresh grants can confirm an upward move
+  from an established size. The trial drops its saved rates when it ends.
+  External work that repeatedly coincides with one size can still bias a
+  comparison. A later trial can revisit it when enough work arrives.
   `max_units_measured` is still the ratchet's anchor (the largest clean
   batch run). When it is no larger than the stored `W`, nothing above `W`
   was measured here: memory, or the end of the run, cut the climb, and the
@@ -240,6 +281,14 @@ and the size stays where it is. What it costs under heavy noise: a gain of
 observations of one trial, so `W` stays and only the trial windows run the
 faster size.
 
+Other processes can change the rates during a trial. If a competing build
+or GPU job slows only the larger batches, the comparison can favor a
+smaller size even when the larger size would win on an idle host. After a
+restart, the check at `W` cannot detect a slowdown confined to another
+size. A matching local profile can therefore carry those observations into
+the next run. A later trial can revise that choice. Its timing depends on
+how many comparable windows the workload supplies.
+
 ### Batch size: what counts as a measurement
 
 The ring holds the last `KNEE_RING` (128) throughput observations per (model,
@@ -248,9 +297,12 @@ compared with what:
 
 - **Full batches.** A batch must carry `FULL_BATCH_RATIO` (80 %) of its
   window's granted budget, or be one the next item would have pushed past it
-  (`next_over_budget`): window tails and user-capped batches ran small for
-  want of work. A batch that filled a deflated grant, or one the room or
-  host RAM cut, counts at the size it ran.
+  (`next_over_budget`). If that next item would not fit and the batch
+  used more than half the budget, the rate comparison counts it at
+  least at the 80 % threshold. A batch using half or less keeps its own
+  size. Rates and memory costs always use the actual work. Window tails
+  and user-capped batches can be small for lack of work. A full batch
+  on a reduced grant counts against the reduced budget.
 - **A window that could not be measured is excluded**: a memory-blind one
   (the grant's `mb` is 0), one run under memory pressure, and any batch the
   worker's defensive clamp or a shape limit shrank (per batch). All still
@@ -426,7 +478,7 @@ never a crash.
 | `openclip` (clip, tclip) | `item` / `count` | fixed preprocess resolution per model (224/378/384px) | verified in code |
 | `qwen3-vl-embedding` (clip) | `pixel` / `sum` | qwen-vl-utils variable-resolution path, capped at `MAX_PIXELS = 1800 × 32² = 1.84 MP` per image (≤1800 merged vision tokens); the vision tower packs variable-length patches rather than padding them, which is what makes `sum` right | verified in code (step 5) |
 | `qwen3-vl-embedding` (tclip) | `token` / `max-times-count` | the *text* tower: the processor truncates at `MAX_LENGTH = 8192` and pads each batch to its longest member (`padding=True`, `padding_side='right'`), exactly like `sentence_transformers` | verified in code (step 5; was `item`/`count`) |
-| `nemotron-embed-vl` (clip) | `pixel` / `sum` | native-aspect tiling at 512px, bounded by `max_input_tiles = 6` + thumbnail (~1.84 MP per item); genuinely batched through `run_with_oom_retry`. Postdates the original table | verified in code (step 5) |
+| `nemotron-embed-vl` (clip) | `pixel` / `sum` | epoch 3 charges the selected 512×512 tiles, up to six plus a thumbnail (~1.84 MP per input). Batches run through `run_with_oom_retry`. | verified against processor grid selection. Epoch 2 measurements are ineligible |
 | `clap` | `item` / `count` | ClapProcessor truncates/pads every clip to a fixed 10 s window at 48 kHz (480 000 samples → one 1000×64 mel tensor), in every shipped checkpoint's `preprocessor_config.json` | verified in code (step 5) |
 
 Notes:
@@ -434,11 +486,12 @@ Notes:
 - `max-times-count` models benefit most from **bucketing**: packing sorts
   the pending window by per-item units and builds batches from
   similarly-sized neighbours, so one 8000×6000 scan doesn't tax 63
-  thumbnails. This is what finally retires easyOCR's
-  `enable_batching = false`. Safety never depends on bucketing —
+  thumbnails. This is what would retire easyOCR's
+  `enable_batching = false` ("easyOCR stays per-image"). Safety never
+  depends on bucketing —
   max×count pricing admits a mixed batch conservatively (one big scan →
   batch of 1–2) — it is purely the throughput win, and its depth comes
-  from window sizing (below). The easyOCR acceptance test must run under
+  from window sizing (below). An easyOCR acceptance test must run under
   realistic core pipelining, or it measures a depth that never occurs in
   production.
 - For `pixel` units, "units" means decoded pixels *as submitted* (after
@@ -464,20 +517,19 @@ Notes:
   The registry declares it per model; `panoptikon/src/inferio/cost.rs`
   resolves it into the model's `CostDimension`, reading it only for a `pixel`
   unit and never inheriting it across a unit change, the same scale-bound rule
-  `seed_units` has. **Both sides then price the same quantity**: the
-  dispatcher applies `min(raw_pixels, canvas_pixels)` to the header estimate
-  it sizes windows and asks for grants with (`estimate_input_units`), and the
-  grant carries the figure to the worker, which applies the same `min` after
-  decode in `price_inputs`. Capping only one side would leave the window bound
-  denominated in raw pixels and the batches inside it in capped ones, which is
-  the shape the easyOCR grants above measured; and for a model running with
-  `enable_batching =
-  false` the worker takes the grantless path and applies no cap at all, so the
-  host's is the only one there is — which is why the three shipped `easyocr_*`
-  ids, whose flag is off and whose memory was measured flat in the batch, are
-  priced `none` rather than left declaring a canvas the shipped
-  configuration never spends against (the C7 registry keeps the `pixel`
-  declaration for the batched acceptance test).
+  `seed_units` has. **Both sides then price the same quantity**.
+  The dispatcher and worker normally charge
+  `min(raw_pixels, canvas_pixels)` from the image header. With `tile_grid`,
+  both charge the area of the tiles that the processor will produce,
+  including a thumbnail for a split image when enabled. Nemotron epoch 3
+  uses this rule because a 640×480 input can fill the entire 1.84 MP grid.
+  The grant carries the same grid to the worker for packing and checking
+  the individual input limit. A mismatch would put the window bound and
+  the batches inside it in different units. With `enable_batching = false`,
+  the worker still checks a granted `max_input_units` before sending all
+  eligible items through one predict call. The three shipped `easyocr_*`
+  ids have a flat memory cost in this mode and declare `none`. The C7
+  registry keeps the `pixel` declaration for the batched acceptance test.
   A model whose canvas lives in a processor downloaded with the weights
   rather than in the registry is covered by a documented fallback — the
   worker reads the loaded impl's own `max_pixels`/`canvas_pixels` attribute,
@@ -524,9 +576,10 @@ Notes:
   same class as `none`.
 - A resident `none`-class worker with no torch allocator (faster_whisper /
   CT2) reports ~0 `memory_reserved`, so its real VRAM lands in the
-  ledger's `external` term — margin-inflated but safe. This is the
-  intended accounting, not phantom headroom, until CT2 footprint
-  recording exists (see Open questions).
+  ledger's `external` term — margin-inflated but safe. A CT2 worker whose
+  own NVML process figure was verified at load is charged that footprint as
+  a resident instead ("The unpriced path"). One that resolved to the CPU,
+  as on a ROCm build, is placed on the CPU device.
 
 ## Where each piece runs
 
@@ -773,8 +826,12 @@ therefore differs from a GPU in six ways.
   nothing else uses. With a cap configured, the limit is the smaller of the
   cap and what is left after the reserve. A load is refused against all of
   RAM less the floor (at most the cap), not against the free reading. A
-  replica left with less headroom than one unit still runs, one unit per
-  batch, unpriced.
+  window whose room cannot pay for one unit gets no grant. It waits in its
+  dispatcher task, outside the ledger lock, and is re-priced after 10, 25,
+  50, 100 and 200 ms while other replicas settle. If one unit still does not
+  fit, each of its inputs gets a `transient` error. That is no worker death
+  and no calibration change, and the caller can retry later. A caller that
+  goes away releases the pending demand.
 - **The worker keeps the same reserve.** The grant carries it
   (`ram_reserve_mb`) and the worker's per-batch clamp spends
   `free − reserve + pool`. Without it the clamp would size the batch to all
@@ -784,7 +841,11 @@ therefore differs from a GPU in six ways.
   `MemAvailable` counts reclaimable slab, which the kernel may not free in
   time under a fast allocation. The reading is low by at most
   `min(SReclaimable / 2, low watermark)`, the part `MemAvailable` already
-  leaves out. Shared memory is in neither figure. Windows reads
+  leaves out. Shared memory is in neither figure. Under strict overcommit
+  (`vm.overcommit_memory = 2`) both sides also bound it by
+  `CommitLimit − Committed_AS`, at least 0: a private allocation fails
+  there while RAM is still free. Any other mode, or an unreadable row,
+  leaves the physical and cgroup bound. Windows reads
   `min(ullAvailPhys, ullAvailPageFile)`: free physical memory bounded by the
   commit left at the pagefile's current size, beyond which Windows refuses
   the allocation or grows the pagefile. macOS reads
@@ -801,10 +862,18 @@ therefore differs from a GPU in six ways.
 - **Possible memory kills.** Linux workers request `oom_score_adj = 1000`
   to make them preferred OOM victims. An external SIGKILL is consistent with
   memory pressure but can also be a manual kill. Windows reports
-  `STATUS_NO_MEMORY` or `STATUS_COMMITMENT_LIMIT`. A gateway kill gives
-  no such evidence. A likely memory kill halves the unit limit on a unified
-  device or when a discrete GPU had host RAM booked, even on a short queue.
-  The minimum is one unit. The unified device also halves its anchor.
+  `STATUS_NO_MEMORY` or `STATUS_COMMITMENT_LIMIT`, and a worker that hits
+  a `MemoryError` outside a request handler exits with status 4. A gateway
+  kill or a protocol desync gives no such evidence. A possible memory kill
+  caps the unit limit on any device, even on a short queue: at half the
+  batch the worker announced it was attempting (protocol doc, "Per-batch
+  memory frames"), or half the grant when nothing was announced (an older
+  worker, or a kill while inputs were decoding). A single-item attempt caps
+  at its own units, since one input can cost many units. The minimum is one
+  unit. The unified device also halves its anchor; private VRAM is never
+  deflated by a host kill. A discrete GPU replica with host RAM booked also
+  stores the reduced limit locally (`ram_retry_units`), so a new process
+  that has no host RAM samples yet starts there and retests it.
   Twelve full clean windows at the limit allow one doubling under normal
   memory checks. A partial grant stays at or below the old limit. Two full
   clean windows at the doubled limit release it. Further kills double the
@@ -853,20 +922,28 @@ whose host cost dwarfs its GPU cost grows its batch until the host runs out
 pages held 57–67 GB). RAM is therefore a ceiling on such a replica's batch,
 booked centrally on the CPU device. It is never a throughput signal.
 
-- **Reloads.** Remember the highest load RSS reported in this process for
-  each discrete GPU and model. A subsequent load reserves this on the CPU
-  device in the same critical section as the GPU reservation. Another load
-  or a concurrent window sees the reduced room. A refused, failed or
+- **Loads.** A load on a discrete GPU reserves host RAM on the CPU device
+  in the same critical section as the GPU reservation: the expected GPU base
+  plus 1536 MiB, or 3072 MiB without a positive base, or the highest load
+  RSS this process saw for that model and GPU when that is larger. Another
+  load or a concurrent window sees the reduced room. A refused, failed or
   cancelled load leaves no reservation. If a claimed warm worker may account
-  for the shortage, reap it and remeasure once before refusing. The first
-  load without a measurement still has no host estimate.
+  for the shortage, reap it and remeasure once before refusing. A numeric
+  CUDA mask hides which GPU the load lands on. Host RAM is shared, so such a
+  load reserves the largest estimate across the masked GPUs (profiles per
+  architecture, remembered bases, observed load RSS) without assigning VRAM
+  to any of them. None of these figures bounds an arbitrary loader.
 - **Measurement.** A CUDA or ROCm worker reports its resident set at load
   (`rss_at_load_mb`) and, per batch, its in-batch maximum and the level after
-  (`peak_rss_mb`, `rss_after_mb`). The ledger keeps the samples
+  (`peak_rss_mb`, `rss_after_mb`), and the level at batch start
+  (`rss_before_mb`). The ledger keeps the samples
   `(units, peak_rss − baseline)` in the same ring as a GPU fit's; the
   baseline is the resident set at load, lowered to any lower level a batch
-  leaves it at, whether load-time memory was released for good or only for
-  now (pages reclaimed under pressure that come back with the next batch).
+  starts or ends at, whether load-time memory was released for good or only
+  for now (pages reclaimed under pressure that come back with the next
+  batch). A worker without `rss_before_mb` uses the previous batch's
+  `rss_after_mb`, which reads high when the worker released memory between
+  batches.
   No sample is taken from a batch that peaked no higher than the resident
   set before it: that batch ran in memory an earlier one kept (the worker
   trims the C heap after every batch, but partly used pages stay), so its
@@ -897,7 +974,13 @@ booked centrally on the CPU device. It is never a throughput signal.
   two batches at one size, but only one per size for its last 64 sizes, and
   only sizes within `RATCHET_FACTOR` of the largest count: the booking is as
   high as the costliest inputs measured there, and a window of costlier
-  inputs can exceed it until its batches are measured. A fit from small
+  inputs can exceed it until its batches are measured. An expensive peak is
+  kept until 64 clean, cheaper measurements contradict it, at that size or
+  at a smaller one whose whole growth extended to that size is still
+  cheaper. A measurement that is not cheaper resets that count, and no
+  replacement is invented for a size that cannot be reached again. The local
+  store then retires only that exact peak, so a larger one another card of
+  the same architecture recorded meanwhile survives. A fit from small
   batches can also read part of the per-unit cost as fixed (two and four
   items gave 223 MiB + 40 per unit where 192 items cost 50 per unit). So
   the fitted figures price at most `RATCHET_FACTOR` × the largest batch
@@ -922,15 +1005,35 @@ booked centrally on the CPU device. It is never a throughput signal.
   charged because it may come back (over-charging by what was released for
   good, at most the resident set at load, for the replica's life). The CPU
   device's cap fraction, reserve and other processes' usage therefore
-  apply, and two GPU replicas or a CPU replica cannot claim the same RAM. A GPU worker sends no host free reading, so when its resident
-  set changes after the CPU device's last reading (its load, memory it kept
-  after a window), that reading is carried forward by the change, once per
-  window, as it is credited when a replica departs; otherwise the kept
-  memory would read as free until the next probe and be booked twice.
+  apply, and two GPU replicas or a CPU replica cannot claim the same RAM.
+  The load level in that charge falls only when a lower resident set
+  persisted between two completed batches and through the second; a single
+  dip can come back in the next batch. A GPU worker sends no host free
+  reading. When its handshake reported a `process_id`, the host reads that
+  process's resident set (`VmRSS` on Linux, the working set on Windows)
+  together with each host free reading, so both halves come from one
+  instant. Otherwise, when its resident set changes after the CPU device's
+  last reading (its load, memory it kept after a window), that reading is
+  carried forward by the change, once per window, as it is credited when a
+  replica departs; without either the kept memory would read as free until
+  the next probe and be booked twice. The sampled figure is the resident
+  set, as the worker reports it, so a fall is not proof that the memory was
+  freed for good.
 - **Grant.** The GPU side is sized as before, then capped at
-  `floor((room − fixed) / MiB per unit)`, at least one unit, where room is
-  the CPU device's headroom plus the replica's own resident growth no
-  booking claims. Past `RATCHET_FACTOR` × the largest batch measured the cap
+  `floor((room − fixed) / MiB per unit)`, where room is the CPU device's
+  headroom plus the replica's own resident growth no booking claims. When
+  even one unit does not fit, the window waits and then fails transiently,
+  as on the CPU device (above). Replicas with pending work and no grant
+  split new host RAM. Each keeps one unit where possible, and the rest is
+  shared in proportion to the extra MiB each needs to reach its working
+  size. When not every unit fits, the first caller that can run one is
+  funded and the others wait. Resident memory stays with the replica that
+  holds it. A replica that holds retained growth advances at
+  most to its seed or twice its largest measured or run batch, whichever is
+  larger, so a stored GPU working size cannot jump on a few cheap pages.
+  Once the host cost is measured the grant also carries `max_input_units`
+  for this room (any unit but `item`), so one oversized input is refused
+  rather than run. Past `RATCHET_FACTOR` × the largest batch measured the cap
   is `floor((room − fixed) / whole)` if that is larger, so with RAM to spare
   the batch size is unchanged and under tight RAM it can still double each
   window. The grant also tells the worker the CPU device's reserve and the
@@ -950,6 +1053,10 @@ booked centrally on the CPU device. It is never a throughput signal.
   The item cap only limits the batch. To the GPU side an item-capped window
   is a window of that size, as a queue-sized one is: it feeds the fit, the
   throughput ring (the first window is warm-up, as always) and the anchor.
+  A fit borrowed from a profile is kept while all of fewer than five local
+  sizes lie below the profile's anchor, so the startup cost of one-item
+  windows is not extrapolated across a wide GPU opening. A cold window is
+  admitted only while host RAM is above the reserve.
   So a cold load without a profile grows from the single item, each size at
   most twice the largest run and each kept only while it measures faster
   (1, 2, 2, 4, 8, …), which is where a model whose rate stops rising early
@@ -1055,17 +1162,29 @@ Under auto:
 
 ### The unpriced path
 
-`none`-class models, a host with no GPU inventory and a GPU outside the
-enumeration get no admission handle and therefore no grant, and the worker
-runs no packing harness: the frame the worker receives *is* the GPU batch.
-Every frame — a merged window's as much as an oversized lone request's — is
-bounded in items by `min(user cap, default_batch_size or default_max_batch)`.
-Using the configured batch size rather than the calibration seed is a
-deliberate deviation from "seed-sized fixed batches": a host with no
-free-memory query has no VRAM budget to protect, and `none`-class models do
-not scale with batch size, so seeding those hosts' batches would be a
-throughput regression with no safety benefit. The impl's own OOM-halving loop
-remains the backstop.
+`none`-class models and workers for which the orchestrator cannot identify
+a device budget receive no grant. The dispatcher limits each frame to the
+effective positive user maximum, when present. Without a maximum, it uses
+the model's `default_batch_size` or the server's `default_max_batch`.
+This applies to both merged windows and oversized individual requests.
+For example, after a stock scheduled limit of 64 is cleared, the first
+unattended run can inherit a group maximum of 128 and send more than 64
+items even on an unpriced host. The worker does no grant-based packing.
+The implementation's own retry logic can still halve batches after an
+allocation failure.
+
+One `none`-class engine is visible to the ledger all the same. A CTranslate2
+worker (faster-whisper) that reports a verified own-process CUDA footprint
+(`base_method = "nvml_process"`) is registered as a resident only: its
+footprint is charged on that GPU, so neighbours' grants see it, and it still
+gets no grant and no batch size.
+
+A worker without a grant settles no window, so deflation cannot stop it
+from crashing on every item. The manager counts its deaths during predicts
+per model and device instead. At three in a row it pauses that model's
+reloads for the load-failure cooldown ceiling. A completed window without
+an OOM on that device clears the count (protocol doc, "Lifecycle and
+timeouts").
 
 ### The window settle
 
@@ -1254,7 +1373,13 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   reports a nominal few hundred MiB of share — 292 MiB against a base of 31 150
   on the 5090, where all 8 002 out-of-memory lines were priced windows. A
   one-item out-of-memory with room to spare stays the backstop's ordinary
-  business. Where the driver spills instead of failing (WDDM's sysmem fallback),
+  business. When a neighbour's reservation or retained pool may be what was
+  missing (other windows ran beside the failed one, or its room plus its
+  peers' charges would hold one item), the count runs to twice that before
+  the replica is failed, and the refusal is the expiring kind: one based on
+  the whole GPU must not outlive the neighbour. When the worker announced a
+  single-item attempt, that item's own price is the one-item cost. Where the
+  driver spills instead of failing (WDDM's sysmem fallback),
   a one-unit window whose batch spilled counts as such an out-of-memory window
   does, against the same room. Unpriced (`none`) models have no admission, are
   outside this rule and still run, with the grantless path's release and spill
@@ -1534,17 +1659,19 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
     libraries it loads, a workspace it keeps) would then be charged again
     for every unit — a replica whose first item kept 8900 MiB priced a
     second item at 11 238 MiB, and one item was all it ever ran beside a
-    busy neighbour. A rise of zero prices a larger batch at the largest
-    one's cost; the ramp admits at most twice the largest batch run, which
-    bounds how far that reaches. A batch smaller than the largest measured
+    busy neighbour. When the rise is zero or negative, a batch larger than
+    the largest measured one adds the design cost per unit instead, since
+    a flat pair says nothing about growth. The ramp admits at most twice
+    the largest batch run, which bounds how far that reaches. A batch smaller than the largest measured
     one is priced at least at its proportion of that batch, so it is never
     free; a batch is never priced under a batch of at most its size that
     was measured; a batch that measured no growth is no price; and a batch
-    that a smaller, later one undercut per unit is dropped, because a
-    batch's cost per unit only rises as it shrinks, so the larger one
-    measured memory that is no longer needed (a first batch that needed
-    4000 MiB once would otherwise hold the replica under that size for
-    good). If that later batch was only unusually cheap, the next larger
+    that a smaller, later one undercut per unit is dropped from the
+    growth estimate. The larger batch may have paid a one-time startup
+    cost. A CPU batch repeating that exact size can still reserve its
+    measured high-water mark with the usual margin and resident credit,
+    leaving the rest of the RAM available to other workers. If that later
+    batch was only unusually cheap, the next larger
     batch is under-priced for one window, by the pool margin times what the
     cheap batch undershot its usual cost by, plus, for a model over its
     design cost, the margin times the units added times that excess; its
@@ -1636,7 +1763,11 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   small claimant's share up to its floor. A pre-fit share is squeezed only
   when it sits at its floor *and* the headroom is smaller than the sum of all
   hungry workers' floors, which is when the floor binds because the GPU is
-  full.
+  full. A one-unit window that cannot pay for its unit, beside a neighbour
+  that has reserved more than its pool yet holds, waits in its dispatcher
+  task for that neighbour to settle (the same five re-pricings as host RAM)
+  and then takes the ordinary one-unit floor: only the worker can tell
+  whether that item fits.
 - **Fit confidence widens margins automatically**: `residual_mb` (and
   non-local-profile status — any shipped or fallback-matched entry not
   yet locally confirmed, see Lookup) inflate that model's effective
@@ -1736,31 +1867,60 @@ Worker, per batch within its window:
   (easyOCR's came out 1.48× too steep); and it depends on allocation
   history, reproducing on none of four re-measured models where
   `peak_allocated` reproduced on 39/39 shared points to ≤ 3 MiB.
-  On the **RAM currency** there is no allocated counter to read, so
-  `peak_allocated` is a 20 ms sampler's in-batch maximum of the live
-  resident set (`_RssPeakSampler`) over the RSS at load end, at the cost
-  of one polling thread per batch on a CPU worker and of missing a spike
-  shorter than that interval. It replaces the OS high-water, which has
-  no reset and so measured the load's own transient instead: on the CPU
-  device `clip/ViT-B-32_openai` reported `sample_delta_mb = 0` at seven
-  of its eight rungs, fitted nothing, and left every grant `pre_fit`
-  charging the whole device — no store bump goes with
-  the change, since the only rows it moves are `base_method = "rss"`
-  profiles, which no released build has ever written. A resident set is
-  not a per-batch counter, so this delta does **not** price the batch and
-  nothing else: glibc's dynamic mmap threshold retains freed pages, and a
-  batch following a larger one read back the larger one's footprint
-  (1.88×, 545 MiB at 16 units after 32 against 289 on the ramp).
-  `accelerator_env.rs` pins `MALLOC_MMAP_THRESHOLD_` and
-  `MALLOC_TRIM_THRESHOLD_` to 128 KiB in the CPU worker's environment,
-  which held the floor at 678 MiB and reproduced every size to ≤ 4 MiB.
-  A value the operator set is kept. A larger one keeps freed blocks
-  resident: the ledger charges them to the replica as its footprint, and a
-  batch after a larger one reads back the larger footprint, so later
-  batches are booked above their need and other replicas get less room.
-  Off Linux/glibc, where those are ignored, the residue is an over-read
-  the free intercept and `residual_mb` absorb (7 % on the slope at worst,
-  measured un-mitigated).
+  On the **RAM currency** the worker samples live RSS every 20 ms
+  (`_RssPeakSampler`). On Linux, when the worker can reset `VmHWM` at
+  batch start, it also takes the higher of the sampled peak and that
+  batch's high-water mark. The fit subtracts RSS at load end. The
+  original lifetime high-water counter included the load transient.
+  On CPU, `clip/ViT-B-32_openai` then reported `sample_delta_mb = 0`
+  at seven of eight rungs, fitted nothing and left every grant `pre_fit`
+  charging the whole device. That measurement change needed no store
+  bump because no released build had written `base_method = "rss"` rows.
+
+  RSS includes pages retained from earlier calls. In the original CPU
+  test with glibc's dynamic mmap threshold, 16 units immediately after
+  32 measured 545 MiB against 289 MiB on the way up (1.88×). Fixing
+  both thresholds at 128 KiB held the floor at 678 MiB and reproduced
+  every size to within 4 MiB in that test.
+  There is a time cost to repeatedly faulting in new pages. In one Linux
+  CPU experiment with three threads and six mixed-size docTR pages,
+  three calls of two pages at 128 KiB took 21.1 seconds and peaked at
+  1,578 MiB RSS. A single call of six with glibc defaults took 16.0
+  seconds and peaked at 2,161 MiB. Both used the same weights and input
+  with transparent huge pages disabled. Interleaving 48 blocks across
+  call sizes, allocator settings and worker instrumentation implicated
+  the allocation thresholds in most of the slowdown.
+
+  **CPU worker default on glibc.** `accelerator_env.rs` defaults
+  `MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_` to 16 MiB
+  (16777216 bytes). It preserves each operator override independently.
+  Two Linux CPU comparisons held call sizes fixed between settings and
+  disabled transparent huge pages. Timings cover prediction and worker
+  memory hooks, excluding model load and server scheduling.
+
+  - With three calls of two pages each, docTR took 18.33 s per six pages
+    at 16 MiB versus 20.55 s at 128 KiB (10.8% less time). Across three
+    fresh processes per setting, the average six-page peak rose by 78 MiB
+    and mean RSS between calls rose by 27 MiB.
+  - Two fresh OpenCLIP ViT-B-32 processes per setting each ran two
+    sweeps from 1 image up to 32 and back to 1, doubling then halving
+    batch size. At 16 MiB the 376 measured images took 25.65 s versus
+    29.93 s (14.3% less time). Maximum prediction RSS rose by 33 MiB
+    and mean RSS between calls by 1.4 MiB. The 16-image price after
+    32 differed by at most 2 MiB from the ascent at either setting.
+    At 1–4 images the first descent cost up to 19 MiB more than the
+    ascent at 16 MiB and up to 17 MiB more at 128 KiB. On the second
+    sweep all paired differences were within 1 MiB. The larger setting
+    still raised the 32-image peak above load from 109–110 to 142 MiB.
+
+  The ledger charges higher peaks and retained pages to the replica,
+  reducing room for other replicas. For a smaller footprint set both
+  variables to `131072` before starting the server. Allocator settings
+  are absent from the calibration key, so compare settings using separate
+  local stores. Other allocators may ignore these variables. In the
+  original unmitigated test the fit's free intercept and `residual_mb`
+  absorbed much of the over-read, with at most 7% slope error.
+
   `max_memory_allocated` has no caching hysteresis, so **every** clean
   priced batch is a fit sample, warm pool or not, and the ratchet anchor
   advances on every one — priced in units the per-item ceilings
@@ -1773,6 +1933,15 @@ Worker, per batch within its window:
   n(n − 1)/2, so the median stays among the good slopes however wrong that
   sample is; a least-squares slope would move in proportion to the error.
   At three or four samples one bad sample can still carry the median.
+  So on a discrete GPU, until five local sizes are held, a batch beyond the
+  largest size is also priced on the rise between the two largest sizes,
+  no faster than the larger size's whole cost per unit, whenever that is
+  dearer than the fit. Metal keeps its own heap-step line for the same
+  range. A stale local fit can also leave a new process unable to measure
+  a second size: when the room holds one unit and repeated clean one-unit
+  batches measure under a quarter of the stored intercept and of every
+  stored sample, the ledger drops that local ring and relearns from one
+  unit.
   The intercept is the median of `delta − slope × units`, and `residual_mb`
   is the median absolute residual about that line. The residual and the
   sample count are kept as confidence; the residual is what widens the
@@ -1797,11 +1966,19 @@ Worker, per batch within its window:
     pool the grant is netted against. On the CPU device nothing is netted,
     so there the fixed part is priced only beyond the resident growth the
     replica already holds (taken off before the pool margin).
-  - The store does not hold the intercept. A local profile's sample ring
-    restores it at seeding; a shipped profile has no ring, so its grants
-    are priced by slope alone until this device has fitted (three sizes).
-  - The worker's clamp gets the fixed part with the grant (`fixed_mb`,
-    protocol doc "Memory grants") and scales only the per-unit part.
+  - The store holds the intercept as an optional `intercept_mb`, written
+    from the fit and absent from older rows. At seeding a local profile's
+    sample ring wins over it. A profile with neither, which today includes
+    every shipped file, prices by slope alone until this device has fitted
+    (three sizes).
+  - The fixed part is never below the allocated growth the replica still
+    holds live since load, so a profile without an intercept cannot spend
+    that memory twice.
+  - The worker's clamp gets the fixed part with the grant (`fixed_mb`, and
+    before the pool margin `fixed_allocated_mb`, protocol doc "Memory
+    grants") and scales only the per-unit part. A discrete GPU grant also
+    carries the device reserve (`device_reserve_mb`), which the clamp keeps
+    out of the free reading.
 - **The pool margin bridges the two currencies.** A grant is denominated
   in what the driver sees, so its MB figure is
   `ceil((max(0, intercept) + slope × units) × margin)`.
@@ -1815,21 +1992,33 @@ Worker, per batch within its window:
   `units`, like the fit ring and for a sharper reason: small batches read
   a lower ratio, so a steady state regrowing the pool at one small size
   would otherwise evict the largest sample and under-price every later
-  grant. It is **runtime-only and never
-  persisted**, because the ratio is exactly the quantity measured not to
+  grant. The observed ratio is **runtime-only and never
+  persisted**, because it is exactly the quantity measured not to
   reproduce across runs — clamped, it is a bounded safety multiplier,
-  not a property of the model. `/health` reports it as `pool_margin`.
-  **An out-of-memory window at the room's limit raises it.** The ratio is
+  not a property of the model. One correction to it is kept (below).
+  `/health` reports it as `pool_margin`.
+  **An out-of-memory window at the room's limit can raise it.** The ratio is
   one observation, and the same batch needs more pool when the pool was
   last shaped by another batch size (wd-vit: 1.056 in an emptied pool,
   1.067–1.085 in a reused one). So when a window whose batch the fitted
   price cut to the device's room runs out of memory, the margin of that
   (model, device) is multiplied by 1.1 (`OOM_MARGIN_STEP`), at most three
   times (`OOM_MARGIN_MAX_STEPS`, ×1.331) and still inside the allocator's
-  ceiling. The same room then buys a batch a tenth smaller, and a larger
-  room a proportionally larger one.
-  - It is kept until the server restarts and applies to every replica of
-    the model on that device, so a later job does not repeat the failure.
+  ceiling. A full step reduces what the same room buys by about 9%.
+  Once the ceiling is reached, the margin stays there and the ramp can
+  still reduce the next batch. The allocator can reserve more than this
+  estimate. Earlier MI100 recordings include reserved/allocated ratios
+  above 2.0 without a corresponding allocation failure.
+  - A raise applies to every replica of the model on that device. This
+    reduces the risk of repeating the same failure on the next job.
+    On a discrete GPU with private memory
+    it also survives a restart. The local store keeps it per physical GPU
+    (`device_margins`) for 24 hours, for the same generator and exact
+    torch build, when the failed batch had more than one unit. A new
+    process starts from that floor instead of compounding it with a fresh
+    ratio. A clean batch at or above the failed size on that GPU clears
+    it, and the clearance is stored too, so a late write cannot restore
+    the penalty. Macs, APUs and the CPU device keep the raise for the run.
     Deflation, which halves the ramp value and is repaid after three clean
     windows, would otherwise return to the same size (the room, not the
     ramp, had set it). It is never repaid: a clean window at the smaller
@@ -1838,17 +2027,18 @@ Worker, per batch within its window:
     window; one the queue, the ramp, host RAM or an item cap sized; a share
     of the room beside another replica that is asking; a one-unit window;
     a window while macOS is paging (the pressure cap holds the batch
-    there); an aborted window; a worker death; a spill or a collapse.
+    there); an aborted window; a worker death; a spill or a collapse; a
+    failure where, read again at settle, a new external allocation or a
+    neighbour's overrun had taken the room the grant booked.
     Deflation alone answers those. A Mac at warning with nothing paged out
     does raise it: nothing else there stops the same failure returning
     every time deflation is repaid.
   - Three steps cover the measured spread of the ratio (3–5 % at large
     batches) several times over; a fourth failure has another cause.
-  - Known limits. Another process's usage jumping during a room-sized
-    window fails it in the same way and raises the margin too. The raise
-    is not persisted (the store has no field for it, and its profiles are
-    keyed by architecture, not by card), so each server start can see one
-    such failure per (model, device).
+  - Known limits. Another process's usage that jumps during a room-sized
+    window and is gone again by settle still raises the margin. A stored
+    correction applies only to the same GPU identity, generator and torch
+    build. Any other start can see the failure once more.
   The pool is not released per window to make the margin smaller: that
   release measured as a fixed 1–35 ms per window (20–60 % of a fast
   window, 4–9 % at the largest batches) for a 5–17 % lower peak pool, so
@@ -1863,9 +2053,11 @@ Worker, per batch within its window:
   prevent. So the harness reports `units` only when the executed GPU batch
   matches the planned one, omits it otherwise (an unpriced measurement never
   reaches the fit), and treats an absorbed halving inside the impl as a
-  negative sample. An impl whose own batching is switched off is not granted
-  at all — it is `none`-class for calibration until re-enabled, which is
-  another reason easyOCR's `enable_batching = false` stopgap has to go.
+  negative sample. An impl whose own batching is switched off is not packed:
+  it is `none`-class for calibration until re-enabled ("easyOCR stays
+  per-image", below). If a custom registry prices it anyway, its window still
+  refuses an input above the grant's per-input limit and runs the rest in
+  one call.
 - **Reactive shrink**: grants shrink as external usage rises, but freeing
   our tensors is not enough to give memory *back* — the allocator pool
   holds it — so when the grant falls materially below the pool's
@@ -1889,6 +2081,10 @@ Worker, per batch within its window:
   effect**: it holds the grant far below the pool the pre-knee ramp built, so
   part of the footprint a knee saves is `empty_cache()` rather than smaller
   batches (a wd-vit job at its knee released the pool 9 times, its comparand 0).
+  Between two batches of one window, a discrete GPU worker whose free
+  reading falls below the grant's device reserve also releases, once, when
+  its slack exceeds the next batch's need by 256 MiB (protocol doc,
+  "Reactive shrink and trim").
 - **Trim for idle residents**: the reactive-shrink path only runs in
   workers that are receiving windows — an idle resident gets no frames,
   so its retained pool would squeeze its neighbours indefinitely. When
@@ -2334,10 +2530,12 @@ The worker still checks available host RAM against the physical RAM floor.
 - On a CUDA GPU that spills to system RAM instead of failing a full
   allocation (the Windows display driver model, see "Windows display driver:
   the pool outgrows the card"), the unset reserve is the 1 GiB cap itself.
-  Exact pricing lets a ramp reach the physical edge of the card, and there a
+  Exact pricing lets a trial reach the physical edge of the card, and there a
   co-tenant's transient growth spills us without any error, at a fraction of
-  the speed; the last gigabyte buys no throughput, since the knee ends the
-  ramp before it. The host probe decides this once per GPU
+  the speed. The reserve is protection against that growth, not a statement
+  that the last gigabyte is never faster: it costs an 8 GiB card 1 GiB of
+  admission (12.5 %), which only a model whose working size would reach the
+  card's edge pays. The host probe decides this once per GPU
   (`GpuInventory::spilling_gpus`, `spill_verdict`), and the worker's own
   growth release follows the same verdict. The CPU device is not a CUDA GPU
   and takes its own floor ("Host RAM on the CPU device"); the refusal room
@@ -2414,6 +2612,8 @@ base_method       = "nvml"             # nvml | fdinfo | free_delta | alloc_delt
 slope_mb_per_unit = 0.79               # marginal cost in MiB per unit, fitted
                                        # on allocated deltas (peak_allocated −
                                        # allocated_at_load; see Measurement)
+intercept_mb      = 8                  # optional: the fit's fixed part in
+                                       # allocated MiB (absent: 0)
 knee_units        = 512                # optional: the working batch size, the
                                        # smallest whose rate measured within
                                        # 5 % of the best; a run opens here
@@ -2433,6 +2633,7 @@ local_samples      = 12                # local clean samples; also the
 knee_trials_failed = 3                 # optional: trials in a row that left
 knee_retest_after  = 84                # knee_units in place, and the windows
                                        # to wait before the next (absent: 0)
+                                       # excludes shape-limited trials
 knee_rate_units    = [64, 128, 128]    # optional: what a trial had measured
 knee_rates         = [29.7, 30.1, 31.4] # when its run ended, as units and
                                        # units a second, for the next start
@@ -2440,6 +2641,12 @@ ram_units          = [2, 4]            # optional discrete GPU host RAM history
 ram_delta_mb       = [120, 160]        # paired peaks above the load level
 ram_startup_mb     = 700               # first-batch retained growth
 ram_first_units    = 1                 # largest cold first batch
+ram_retry_units    = 8                 # optional: the limit left by a
+                                       # possible host memory kill
+device_margins     = { "GPU-…" = { changed_us = 1766102400000000, failed_units = 96, margin_ppm = 1100000 } }
+                                       # optional: a recent room-sized OOM's
+                                       # pool margin floor per physical GPU,
+                                       # or its clearance (0 units); 24 h
 ```
 
 Key tuple for lookup: `(inference_id, epoch, arch, unit, aggregation,
@@ -2576,7 +2783,7 @@ ramp, which governs growth regardless (see the extrapolation ratchet).
   (`(units, delta_mb)` pairs; local-only like the ratchet fields,
   stripped on baseline import) allows refitting after a restart. Inserting a
   new size into a full ring evicts the least recently visited size.
-- **Seeding runs once per (model, GPU) per process.** The runtime
+- **Seeding runs once per (model, GPU) while the cost identity holds.** The runtime
   calibration outlives its replica, so after an idle (TTL) unload the reload
   looks the profile up again, and the local store now holds samples that are
   still in memory. The seeded flag is therefore set on the first **attempt**,
@@ -2584,7 +2791,11 @@ ramp, which governs growth regardless (see the extrapolation ratchet).
   and duplicate the ring. An attempt that finds nothing, including one that
   could not look anything up because the GPU's architecture was not yet
   known, still uses up the pair's one seed, so whatever this process
-  measures stays the only evidence for it.
+  measures stays the only evidence for it. If a registry edit changes
+  `epoch`, `unit` or `aggregation`, the next load starts a new calibration
+  and looks up the matching profile. A draining replica releases its
+  outstanding grant without adding the old measurements to the new
+  history. Changes to `seed_units` or `opening_units` alone preserve it.
 - **Merge, never replace**: every card of one architecture in a host shares a
   single profile key (the keyspace is the GPU *architecture*) but carries
   separate runtime state, so a write from one must not overwrite the other's wholesale
@@ -2600,8 +2811,10 @@ ramp, which governs growth regardless (see the extrapolation ratchet).
   baseline, and that entry outranks the baseline (it holds this machine's
   anchor, ring and confirmation count). A lookup therefore takes the fit from
   the highest-ranked candidate that has one and everything else from the
-  winner, and reports whether the fit itself was local — a borrowed shipped
-  slope stays foreign for the confirmation gate.
+  winner. A borrowed fit cannot supply a working size or trial history.
+  Only a fit measured locally on the exact torch build can be written
+  back under that build. A compatible fit from another build can still
+  price a window.
 - **A read failure is not an answer**: the local store is rewritten wholesale,
   so a write from a half that could not be read would truncate it to whatever
   the process happens to hold. A transient failure (a sharing violation while
@@ -2641,15 +2854,18 @@ target role disappears — auto is the target). Per-ID override where an ID
 deviates from its group (`dots_ocr`, `easyocr_*`, `qwen3-vl-embedding-*`
 all deviate from their groups' dimensions and need per-ID `cost` blocks).
 
-One optional key, `canvas_pixels`, is the model's per-item pixel
-ceiling, used only by `pixel`-priced models (see the taxonomy notes and
-`docs/inferio-worker-protocol.md`, "Memory grants"):
+The optional key `canvas_pixels` gives a `pixel`-priced model's per-item
+ceiling. A `pixel`/`sum` model with Nemotron-style dynamic preprocessing
+can also declare a `tile_grid`. The selection rule is in “Memory grants”
+in `docs/inferio-worker-protocol.md`.
 
 ```toml
 [group.clip.inference_ids.nemotron-embed-vl-1b-v2.metadata.cost]
 unit          = "pixel"
 aggregation   = "sum"
-seed_units    = 2000000
+seed_units    = 12000000
+epoch         = 3
+tile_grid     = { size = 512, max_tiles = 6, thumbnail = true }
 canvas_pixels = 1835008   # (6 tiles + thumbnail) x 512^2
 ```
 
@@ -2682,9 +2898,9 @@ buffers and allocator caches still count toward the observed peak. Image
 epoch 4 and text epoch 5 invalidate older fits. The shipped CUDA rows
 retain their measurements because that path is unchanged.
 
-All three scale-bound keys — `seed_units`, `canvas_pixels` and `max_tokens` —
-stop being inherited the moment an ID redeclares `unit`; every other cost key
-is scale-free and inherits key by key.
+An ID that changes its group's `unit` stops inheriting `seed_units`,
+`opening_units`, `canvas_pixels`, `tile_grid` and `max_tokens`. A changed
+grid replaces the whole group grid. Other cost keys inherit individually.
 
 ## Batch size UX: auto everywhere, the number becomes a cap
 
@@ -2718,15 +2934,48 @@ Schema/plumbing (verified): `CronJob.batch_size`, model-config
 
 Migration and surface changes:
 
-- One-time migration nulls **both** the stored last-used defaults
-  (`default_batch_size` in per-model system config) **and** cron rows'
-  `batch_size` to `None` (= auto). The two are not symmetric — a default
-  is only "last selected" and changes nothing until a user manually runs
-  a job, while nulling a cron row silently changes what runs unattended
-  on the user's machine — but auto is the better setting for the vast
-  majority even in cron, re-selecting auto by hand is awkward, and the
-  user base is small; the rare intentional cap is re-entered once. Cron
-  rows themselves are preserved — only the batch number is cleared.
+- One-time migration removes each stored number — the last-used defaults
+  (`default_batch_size` in group and per-model system config) and cron
+  rows' `batch_size` — that equals the default its row had before the
+  upgrade, so the row becomes auto, and keeps every other positive number as
+  a cap at the same scope. Zero and negative values are cleared. Before the
+  migration, a nonpositive schedule value fell through to the model or group
+  setting, but a nonpositive model or group setting could yield a batch of
+  one. A maximum of 1 keeps that behavior.
+
+  The setup wizard populated the registry default on selection and saved
+  it to cron. A threshold-only edit in Scan saved the group default alongside
+  the threshold. Scheduling from Scan copied the group's current number
+  into the cron row. Stored rows carry no origin flag. The migration defines
+  an override by its difference from the legacy default. This enables Auto
+  on untouched installations and preserves smaller limits on unpriced hosts.
+
+  - **Baseline.** `db::batch_auto::LEGACY_GROUPS`, frozen from the built-in
+    registry at every release tag v0.1.0–v0.1.10 (which agree): 4 for
+    florence2, vlm and whisper, 5 for tagmatch, 64 for tags, doctr,
+    textembed, clip, tclip and clap, and no per-id `default_batch_size` in
+    any release. Never the live registry or current defaults, which may
+    change later, and never the user's other rows.
+  - **Scope resolution.** A group row uses its group; a per-id row and a
+    cron row use the part of `inference_id` before the first slash, so an
+    id may contain slashes. A custom group, an id no release shipped, or a
+    per-id row whose prefix is not its own group has no known default and
+    keeps its number, visible as a cap the user can clear. A custom registry
+    that redefined a stock id cannot be detected; its row is compared with
+    the stock default.
+  - **Inheritance.** Clearing removes only that row's cap. The job's cap is
+    then the first positive of request (cron) → per-id → group
+    (`jobs::extraction::resolve_job_defaults`), so a cleared cron row
+    inherits a retained model or group cap, which can be higher than its old
+    number: tags group 128, model 64, cron 64 clears the model and cron rows
+    and the scheduled job's cap rises from 64 to 128; group 8, model 64,
+    cron 64 lets it inherit 8. A retained cron number stays a snapshot even
+    when it equals a retained group cap.
+  - **After the stamp.** A cap entered after the upgrade survives restart
+    even when it equals an old default: the migration never runs again on a
+    stamped database. A database migrated by a build that cleared every
+    number cannot get the numbers back from the migration; only a backup or
+    re-entry restores them.
 
   Mechanics (both values live in the same per-index-DB `config.toml` —
   `job_settings[].default_batch_size` and `cron_jobs[].batch_size` are
@@ -2739,30 +2988,36 @@ Migration and surface changes:
     open/create path (`migrate_databases_on_disk`). Covering both paths
     is what makes the guard airtight for databases created at runtime
     *after* the upgrade: they get stamped at creation, so a cap the user
-    enters later can never be wiped by a delayed first sweep. The null
+    enters later can never be wiped by a delayed first sweep. The rewrite
     runs there too rather than being skipped as a presumed no-op —
     `config.toml` has its own lifetime, and a restored or left-behind one
-    beside a re-created index database holds real caps.
+    beside a re-created index database holds pre-upgrade numbers.
   - **Stamp**: a named-row table in the index schema (the
     `maintenance_state` pattern), created empty by a normal sqlx
     migration. The Rust step checks it and inserts the row after attempting
     the TOML rewrite, including when that attempt fails. A crash between
     the rewrite and the stamp can repeat the cleanup at next startup,
     before the user has had a chance to enter a new cap.
-  - **Rewrite**: `SystemConfigStore` load → null the two fields → save,
+  - **Rewrite**: parse the file → remove the numbers equal to their row's
+    legacy default → save (only when something was removed),
     which goes through the comment-preserving `TomlDocument`
     patch path and the atomic write. A DB directory with no
-    `config.toml` is skipped, not seeded (nothing to null). One
+    `config.toml` is skipped, not seeded (nothing to remove). What was
+    removed and what was kept are logged at INFO. One
     verification for implementation: `patch_serialized` must *remove*
     a key whose value went `Some → None` — TOML has no null.
-  - **Failure handling**: a config that cannot be read, parsed or written
-    is stamped anyway, with a warning naming the file and what to do. The
+  - **Failure handling**. The migration leaves a symlinked settings file
+    intact. A linked parent directory works as usual. If the file itself
+    is a link or cannot be read, parsed or written, the index is stamped
+    anyway, with a warning naming the file, saying that every
+    stored number, old defaults included, now acts as a cap, and what to
+    do. The
     alternative — leaving the database unstamped — retries on every boot,
     and a retry that lands after the user has entered a new cap would
     delete it. Nothing about the config file may abort startup; only the
     stamp's own DB read/write can. In read-only mode the whole hook returns
     early without consuming the one-shot, since stamping without rewriting
-    would record a clearing that did not happen.
+    would record a migration that did not happen.
   - **Cosmetic consequence**: the rewrite goes through `toml_edit`, where a
     comment sitting directly above a removed key is that key's decor and is
     removed with it. Comments elsewhere, including on surviving keys, are
@@ -2860,12 +3115,14 @@ pressure on a squeezed GPU.
    shrink path with `empty_cache()` hysteresis, plus the idle-resident
    trim message.
 3. Core/UI: auto/cap rename, wizard removal, the stamped one-time
-   migration (last-used defaults + cron rows → auto), cron "auto" in the
-   UI.
+   migration (last-used defaults and cron rows equal to their pre-upgrade
+   default → auto, other numbers kept as caps), cron "auto" in the UI.
 4. Throughput-knee capture — fitted in units/sec (heterogeneous batches
    make items/sec noisy for `sum` models) with a minimum-sample gate
    before the knee may cap grants; shipped-baseline directory wiring
-   (format exists from step 1; shipping actual baselines can lag).
+   (format exists from step 1). **Done**, with the throughput half replaced
+   by the measured-gain rule of 2026-10-02 and baselines shipped for Linux
+   CUDA `sm_86`/`sm_120` and Apple M3.
 5. Impl-time verifications flagged in the taxonomy table (moondream
    bounds, doctr recognition variance, qwen3 pixel cap, CLAP window).
    **Done**: every flag resolved against the impls, the table rows and the
@@ -2876,24 +3133,27 @@ pressure on a squeezed GPU.
    any profile measured under the old classification is ignored by two
    independent mechanisms.
 
-### Remaining for the easyOCR acceptance test (step 1)
+### easyOCR stays per-image
 
 Step 5 deliberately did **not** flip `enable_batching`: window depth under
 real core pipelining is what decides whether bucketing holds, and no unit
-test can assert it. On real hardware, in order:
+test can assert it. The acceptance test that would have decided it was not
+run, and easyOCR ships per-image: the three `easyocr_*` ids keep
+`config.enable_batching = false` with `metadata.cost.unit = "none"`, so they
+are unpriced and their memory is flat in the batch. Batching them is a
+separate change, which would need, on real hardware:
 
-1. Remove `config.enable_batching = false` from the three `easyocr_*` ids
-   in `python/inferio/config/inference.toml`, and restore their `pixel` /
+1. Remove `config.enable_batching = false` from the three ids in
+   `python/inferio/config/inference.toml` and restore their `pixel` /
    `max-times-count` / `seed_units` / `canvas_pixels = 6553600` / `epoch = 2`
-   block with it — batched, the pricing applies again.
-   `tools/calibration-protocol/config/registry-C7/registry-C7.toml` holds it.
+   block (`tools/calibration-protocol/config/registry-C7/registry-C7.toml`
+   holds it).
 2. Run a full OCR job (easyOCR *and* docTR) over a realistically mixed
    corpus — thumbnails through 8000×6000 scans — with core pipelining as
    users get it, not a hand-fed window.
 3. Confirm the worker's bucketed `max-times-count` packing keeps batches
    size-homogeneous (batch logs), that no OOM or WDDM throughput collapse
-   is recorded, and that throughput beats today's per-image fallback.
-4. Only then delete the stopgap comments in the registry and this note.
+   is recorded, and that throughput beats the per-image path.
 
 Item 8 of the parent doc (evict residents pre-load using recorded `base`)
 falls out of step 1's footprint data plus the existing generation-guarded
@@ -2927,7 +3187,12 @@ script, not a subsystem.
   `GPU-<unique_id>`/`GPU-BDF-…` key), pins are HIP device indices, and the
   one unverifiable assumption — enumeration order — is cross-checked at
   worker registration, which degrades to unpriced dispatch rather than
-  mis-pricing. No AMD hardware was available: a field pass is still owed.
+  mis-pricing. An earlier revision ran on rented hosts with two RX 6900 XT
+  (`gfx1030`) and one MI100 (`gfx908`); the current code is verified on AMD
+  only in software (the ROCm image without a GPU, and replays of failures
+  recorded on those cards). Enumeration order on unequal GPUs and APUs
+  remain unverified on hardware; that document's field-pass list is what is
+  still owed.
 
   **It was not free on CUDA**, and the full accounting is in that document's
   "What this changed on CUDA hosts". The two an operator can *observe*: the
@@ -2945,6 +3210,6 @@ script, not a subsystem.
   `metadata.cost.canvas_pixels` clamped into the worker's `price_inputs`
   (see the taxonomy notes); and for `token`-class models, as
   `metadata.cost.max_tokens` on the same three tiers.
-- Whisper stays out of v1; if CT2 footprint recording is ever wanted it
-  needs an NVML-based path (no torch allocator) and is Linux-reliable
-  only.
+- Whisper stays out of v1 batching. Its CT2 footprint is recorded only
+  through NVML's own-process figure (`nvml_process`), so where NVML has no
+  per-process figure it is still absent.

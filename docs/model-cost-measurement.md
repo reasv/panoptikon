@@ -120,13 +120,24 @@ replica works toward 16. Memory limits and cold-start item caps still apply.
 
 ## 5. Choose the per-item cap: `canvas_pixels` (`pixel`) or `max_tokens` (`token`)
 
-Only a `pixel`-priced model has a canvas: the largest number of decoded pixels
-one input can cost it, whatever resolution it arrived at — the supremum, not a
-typical value. Read it off the impl or its processor (a tile grid's
-`max_tiles × tile²`, a `max_pixels`, a detector's `canvas_size²`) and record in
+The canvas of a `pixel`-priced model is the maximum number of pixels one
+input can cost it after preprocessing. Read it off the impl or its processor
+(including any thumbnail tile, a `max_pixels` or a detector's `canvas_size²`) and record in
 a comment where it comes from. Omit it when the canvas travels with the
 weights: the worker reads the loaded impl's own attribute and reports it, which
 stays version-correct where a guess here would override it.
+
+For `pixel`/`sum` models using Nemotron VL's dynamic grid selection, declare
+`tile_grid = { size = 512, max_tiles = 6, thumbnail = true }` with the actual
+processor values. The host, worker and ceiling probe compute the area of
+the selected tiles from the input dimensions. `size` is the positive tile
+edge in pixels and `max_tiles` is 1–64 before the optional thumbnail. The
+derived canvas must fit in a positive 32-bit unsigned integer. If you also
+declare `canvas_pixels`, it must match that canvas. The shipped Nemotron
+model can use six tiles plus a thumbnail, so its canvas is 1,835,008.
+It moved to epoch 3 because a small image can also need all seven tiles.
+When changing processor settings, update the grid and the epoch together.
+Check both small and large inputs with `pixmix` before shipping new fits.
 
 An `item`/`count` model declares none even when its preprocess resizes to a
 fixed canvas: `canvas_pixels` is read only for a `pixel` model and ignored
@@ -149,11 +160,11 @@ Declaring or changing either re-denominates what one unit *is*, so bump
 
 ## 6. Where each key goes
 
-`unit`, `aggregation`, `epoch`, `seed_units`, `opening_units`, `canvas_pixels` and `max_tokens`
+`unit`, `aggregation`, `epoch`, `seed_units`, `opening_units`, `canvas_pixels`, `tile_grid` and `max_tokens`
 all live under `[group.G.metadata.cost]`, overlaid key by key by a
 `metadata.cost.<key>` line on the id. Put a figure on the **group** when it is
 true of the whole group, on the **id** when it deviates. `seed_units`,
-`opening_units`, `canvas_pixels` and `max_tokens` depend on the unit. An id
+`opening_units`, `canvas_pixels`, `tile_grid` and `max_tokens` depend on the unit. An id
 that changes `unit` inherits none of these figures.
 
 ## 7. Record it, then test

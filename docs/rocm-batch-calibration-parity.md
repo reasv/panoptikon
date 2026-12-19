@@ -2,10 +2,13 @@
 
 Status: **design decided 2026-07-31, amended same day after adversarial
 review, and implemented the same day** — steps 1–5 (D1+D5, D2, D3, D4,
-D6–D8) on this branch (gaps enumerated 2026-07-30). What remains is the
-field pass listed at the end: no AMD hardware exists on the dev box, so
-every runtime cross-check below has been exercised against fixtures and
-none against a real GPU. The batch-calibration system
+D6–D8) on this branch (gaps enumerated 2026-07-30). It was built without
+AMD hardware, against fixtures. A later revision then ran on rented hosts
+in October 2026 — two RX 6900 XT (`gfx1030`, kernel 6.8) and one MI100
+(`gfx908`, DKMS on 5.15); what that settled is listed before "Still needs
+a field pass" at the end. The code since then is verified on AMD only in
+software (the ROCm image without a GPU, and replays of failures recorded on
+those cards). The batch-calibration system
 (`batch-calibration-design.md`, implemented on the same branch) was a ship
 blocker until this landed. CI has no GPUs at all either, so the design
 below was built to be **correct without hardware verification**: every assumption that could
@@ -37,14 +40,15 @@ takes the unpriced compatibility path:
 - Impl-side `run_with_oom_retry` halving is the recovery mechanism, and
   ROCm-on-Linux raises crisp OOM exceptions (no WDDM sysmem fallback), so
   the backstop is sound there.
-- The auto/cap migration still nulls stored batch numbers: a ROCm user who
-  had tuned numbers *below* the registry defaults falls back to those
-  defaults until they re-enter a cap. This is the one real regression on
-  unpriced hosts and a parity motivation in itself. Note the flip side:
-  every "degrades to unpriced" below therefore lands on *registry
-  defaults*, not on the user's old tuned numbers — degradation is safe,
-  but it is not free, which is why the design works to make the priced
-  path the common case rather than relying on the fallback.
+- The auto/cap migration removes only stored numbers equal to their row's
+  pre-upgrade default and keeps any other number as a cap, so a ROCm user
+  who had tuned numbers *below* the registry defaults keeps them. (An
+  earlier revision nulled every number, which made this the one real
+  regression on unpriced hosts.) A row whose number was the default does
+  land on the registry default wherever the design below degrades to
+  unpriced — degradation is safe, but it is not free, which is why the
+  design works to make the priced path the common case rather than relying
+  on the fallback.
 
 ## Research findings (2026-07-31, documentation/source research)
 
@@ -551,7 +555,11 @@ unchanged, behind the existing `is_initialized` gates.
   the whole record so the two vintages are never added together) —
   `base_method: "fdinfo"` (new provenance value; the
   orchestrator and calibration store treat `base_method` as an opaque
-  string, so this is additive). No amdsmi Python dependency (not on
+  string, so this is additive). **Amended after the field pass:** on
+  `gfx1030` / kernel 6.8 fdinfo read about 53 MiB below KFD's per-process
+  counter, so a discrete GPU now takes the larger of the two, as
+  `base_method: "kfd"` (`docs/inferio-worker-protocol.md`, `base_method`).
+  No amdsmi Python dependency (not on
   PyPI); no root; no PID-namespace caveat, because the worker reads
   *itself*. **Plausibility floor (review F6):** fdinfo memory stats for
   KFD/compute allocations are VM-walk-based and recent (~kernel 6.x); an
@@ -931,10 +939,29 @@ machine:
   local write/read, the `major.minor` torch tier over `+rocm` local
   version tags, and backend isolation in both directions.
 
-Needs a field pass on real hardware (none blocks shipping; every failure
-mode degrades to unpriced + a diagnostic log):
+Settled by the October 2026 field pass (on an earlier revision):
 
-- Openable-KFD-node-order = HIP-order on multi-GPU hosts. Guarded by D3,
+- KFD node order matched HIP's on the two identical RX 6900 XT cards, and
+  `HIP_VISIBLE_DEVICES=<i>` left exactly the one pinned device; the ambient
+  restriction rules held for both a HIP-layer and a ROCR-only variable.
+- HIP context: 199 MiB on `gfx1030`, 286 MiB on `gfx908` (the
+  `HIP_CONTEXT_ESTIMATE_MB` figure above).
+- fdinfo under-read KFD by about 53 MiB on `gfx1030` (see the D4
+  amendment). The MI100's DKMS driver on kernel 5.15 publishes no
+  `drm-client-id`, so clients are deduplicated by `pasid` there.
+- On the MI100 about 140 MiB per worker process appears only in the
+  device's own usage counter. It is booked as other usage, so the margin
+  applies on top of it and the reserve is that much larger than needed.
+- amdgpu's used counter lags a release by roughly 12–40 ms per GiB, so a
+  reading taken right after our own release over-reads other usage briefly.
+- Whisper never runs on an AMD GPU: the CTranslate2 wheel has no ROCm
+  backend, so it runs on the CPU in float32 while its worker is registered
+  on the GPU.
+
+Still needs a field pass on real hardware (none blocks shipping; every
+failure mode degrades to unpriced + a diagnostic log):
+
+- Openable-KFD-node-order = HIP-order on hosts with unequal GPUs. Guarded by D3,
   which since the same-day amendment **warns rather than refuses**: the
   replica is admitted under the GPU its own PCI address resolves to, and
   `ledger::GpuLog::PinDiverged` names both device keys, both BDFs and both
@@ -952,8 +979,10 @@ mode degrades to unpriced + a diagnostic log):
   mode). Deterministic per machine either way, so nothing mis-prices; what a
   field pass settles is whether the figure is absurd enough to need a
   per-shape rule.
-- End-to-end grants/trim/knee on an AMD GPU (mirror of the CUDA
-  dogfooding list).
+- End-to-end grants, trims and batch-size trials of the current code on an
+  AMD GPU (the October pass covered an earlier sizing rule): cold load,
+  restart on the same store, steady pressure and release under load, as in
+  `tools/calibration-protocol/README.md`.
 
 **What a volunteer report should contain.** Six log lines matter, all at
 default level. The three registration alarms carry a `model` field, so grep

@@ -15,9 +15,12 @@ its per-platform readers, DP-7, DP-8's default ceiling, the worker's
 "As implemented" under backend C, above all for *when* the CPU device exists).
 The README support-matrix table under "What stays unpriced" now exists too,
 in `panoptikon/README.md` beside the VRAM-budget reference.
-Everything MPS-specific is covered by fixtures only: no Apple hardware exists
-on the dev box and CI has no Macs yet, so the field-pass list at the end
-stands in full — and the same is true of every APU claim, for the same reason.
+MPS was built against fixtures and has since run on an M3 Mac: memory
+pressure and paging onset and recovery, the Metal pool allowance, cold
+loads, and the shipped M3 profiles were measured there. Apple Silicon
+other than the M3, and Macs under CPU and MPS contention together, are
+untested. Every APU claim is still covered by fixtures only: no AMD APU has
+run it, so the APU half of the field-pass list at the end stands in full.
 The CPU backend is the one that *is* exercised on real hardware, on every
 platform CI runs, since every developer box qualifies as a CPU host the moment
 its configured accelerator resolves to `cpu`.
@@ -118,7 +121,10 @@ orchestrator (docs/inferio-worker-protocol.md, "`"ram"` is the CPU-priced
 host's reading"); orchestrator-side `host_statistics64` via `libc` on
 macOS, `sysinfo`-free reads of `/proc/meminfo` (`MemAvailable`) on Linux,
 `GlobalMemoryStatusEx` via `windows-sys` on Windows. On Linux the CPU
-device subtracts `SReclaimable` on both sides. No new crates. The two
+device subtracts `SReclaimable` on both sides, and under strict overcommit
+(`vm.overcommit_memory = 2`) both sides bound the figure by
+`CommitLimit − Committed_AS`, at least 0. Any other mode, or a missing
+row, leaves the physical and cgroup bound alone. No new crates. The two
 producers must sum the **same terms**: on macOS `mps.rs::available_bytes`
 (the worker's `_mac_available` matches it), on Windows the smaller of
 `ullAvailPhys` and `ullAvailPageFile`; counting anything more on the
@@ -169,7 +175,10 @@ ledger records one synthetic negative (grant halving, never fed to the
 fit) before the death-cleanup path runs, tagged distinctly in the log.
 Scoped to unified-memory devices only — on dGPUs a mid-window death has too many
 non-memory causes to blame the batch size, but on a unified-memory device a death
-mid-batch is overwhelmingly the memory killer.
+mid-batch is overwhelmingly the memory killer. A separate, expiring batch cap
+follows any possible memory kill on every device: it bounds the next batches
+and is never a negative (docs/batch-calibration-design.md, "Host RAM on the
+CPU device").
 
 ### Trim
 
@@ -342,11 +351,19 @@ Single synthetic device:
     reduction. Once reduced, the bound changes only on another qualifying
     window. A batch whose throughput collapse pressure suppressed still
     counts here.
-  - **Growing back.** Each clean window that filled its budget doubles the
-    cap: above normal up to that bound, at normal until it reaches what the
-    ramp admits, where the cap lifts and the bound is forgotten. Above normal
-    the bound also caps the batch when the cap has grown past it, so a
-    warning that returns before the cap lifts runs at most the bound.
+  - **Growing back.** Each clean window that filled a budget of at least
+    the cap doubles the cap: above normal up to that bound, at normal until
+    it reaches what the ramp admits, where the cap lifts and the bound is
+    forgotten. A window squeezed below the cap proves only its own size, so
+    one-unit successes under lasting pressure leave the cap where it is.
+    Above normal the bound also caps the batch when the cap has grown past
+    it, so a warning that returns before the cap lifts runs at most the
+    bound.
+  - **How long it lasts.** The cap belongs to the model and device, so a
+    sibling replica still on that device keeps it. It clears when the last
+    replica there shuts down because it was asked to. A crash, a failed
+    shutdown or a reload after a death keeps it. When a death cap and the
+    paging cap both apply, the smaller batch wins.
   - **Out-of-memory failures in a paging window** still deflate, but do not
     count toward `OOM_WINDOWS_AT_FLOOR` and do not clear it: while paging
     every window is one unit with no room, and three failures there would
@@ -753,6 +770,9 @@ carrying a footnote forever, and the footnote is the whole complaint.
   device"). The cost is one polling thread per batch on a CPU worker, and the
   risk is a spike shorter than the interval — the same trade MPS already
   makes, bounded there and here by the pool figures and the free reading.
+  On Linux the worker also resets `VmHWM` at batch start and takes the larger
+  of it and the sampler, which narrows that gap there; the lifetime peak it
+  reports as `reserved` keeps the peaks the resets removed.
 
   **What the RSS basis does *not* price cleanly: glibc hysteresis.** The
   resident set is not a per-batch counter, so a batch following a larger one
@@ -760,16 +780,21 @@ carrying a footnote forever, and the footnote is the whole complaint.
   threshold each time a large mmap'd block is freed and then retains those
   pages in the arena, and the effect was measured at **1.88×** on this
   currency (16 units after 32 reported a delta of 545 MiB against 289 on the
-  way up, with live RSS unmoved). The mitigation is in the worker's spawn
-  environment: `MALLOC_MMAP_THRESHOLD_=131072` and
-  `MALLOC_TRIM_THRESHOLD_=131072` in the CPU arm of `accelerator_env.rs`,
-  each unless the operator set it, pin the threshold so large blocks stay on
-  `mmap`, where freeing returns the pages — with them the floor held at
-  678 MiB and every size reproduced to within 4 MiB. It is Linux/glibc only;
-  other platforms ignore both. Where the pinning does not reach (musl,
-  Windows, macOS, an allocator the impl brings itself) the residue is an
-  over-read — the safe direction — and the fit's free intercept and
-  `residual_mb` absorb it: un-mitigated, it cost the slope 7 % at worst.
+  way up, with live RSS unmoved). In that test, fixing both glibc
+  thresholds at 128 KiB held the floor at 678 MiB and reproduced every
+  size to within 4 MiB. Without fixed thresholds the fit's free intercept
+  and `residual_mb` absorbed much of the over-read, with at most 7% slope
+  error in the original measurements.
+
+  The CPU arm of `accelerator_env.rs` now defaults to
+  `MALLOC_MMAP_THRESHOLD_=16777216` and `MALLOC_TRIM_THRESHOLD_=16777216`
+  (16 MiB), preserving each operator override independently. In a later
+  OpenCLIP ViT-B-32 CPU test, the price at 16 images immediately after
+  32 stayed within 2 MiB of the ascent at both fixed settings. The
+  16 MiB setting reduced prediction time but increased peak RSS.
+  Setting both variables to `131072` restores the smaller thresholds.
+  These settings apply to glibc. See the
+  [CPU measurements](batch-calibration-design.md).
 - **DP-4 adoption is scoped by the backend, not only by the absent address.**
   A CPU device matches every structural condition the adoption path had — one
   GPU, unified, no PCI address, and a worker reporting neither UUID nor
@@ -845,6 +870,9 @@ Documented in `docs/inferio-worker-protocol.md` when implemented:
   but GTT-inclusive on a worker-verified unified-memory device
   (`PANOPTIKON_UNIFIED_GPU` naming that GPU's PCI address).
 - `base_method`: new values `"mps"`, `"rss"`.
+- Later additions that touch these backends (the strict-overcommit bound on
+  `"ram"`, `rss_before_mb`, the per-batch `VmHWM` reset) are in the protocol
+  doc's "Memory sensing" tables.
 - `gpu_total_mb`: on MPS = recommended-max; on APUs = whatever HIP
   reports (cross-checked either-of, see above).
 - No new message types, no schema break: every field is additive and

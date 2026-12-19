@@ -336,9 +336,30 @@ via the index DB writer actor. Queue status returns the running job first, then
 queued jobs, plus a bounded process-local outcome list for the 256 most recent
 completed, failed, or cancelled jobs. Queued/running jobs can be cancelled via
 the jobs API.
+
+If the server stops abruptly, start it again from the same root with a
+writable local API. A private marker in `runtime/active-extraction.json`
+lets it identify the interrupted extraction and show it as `cancelled` in
+**Job History** and **Failed Files → Job Errors**. File counts reflect
+committed outputs. The displayed end time is the last progress report
+because the exact stop time is unknown. The queue is in memory. Rerun
+the job to process unfinished files. This recovery leaves the configured
+atomic cleanup policy in effect.
+
+Read-only startup leaves the marker alone. An older job, a missing marker,
+a changed database identity or a crash before the marker was written can
+leave an unfinished entry showing as running until the next extraction.
+
 File scan jobs honor the `filescan_filter` (PQL `Match`) during stage-1/2
 filtering, and apply `job_filters` entries that include `file_scan` after
 scans to delete files that violate those rules.
+
+When opening original images, full scans, backfills and continuous scans
+share an estimated memory budget across databases. It is roughly one
+eighth of detected host or container RAM, up to 4 GiB. If a single
+image exceeds the budget, it can run alone. The per-image limit
+`jobs.image_decode_memory_limit_mb` still applies. Codec buffers and
+other work can add to process memory.
 
 An empty included directory is accepted when the selected index database has
 no indexed files beneath it, allowing a new database to begin with a future
@@ -368,14 +389,76 @@ but not necessarily in-place file edits, so scheduled full scans remain the
 ground truth. There is no separate continuous-scan exclude list; the database's
 global `excluded_folders` still apply.
 
+Audio extraction (Whisper transcription and CLAP audio embeddings) decodes one
+audio track per file by default, the main one: tracks flagged default come
+first, then tracks with more channels, then file order. A model whose
+registry entry sets `input_spec.opts.max_tracks` decodes up to that many
+tracks in the same order; a later track that fails to decode is skipped with
+a warning, and only the main track can fail the item. The track count comes
+from the file scan, which records it again only when the file changes, so a
+file whose scan recorded no audio track is processed with no audio input.
+
+### Upgrading CLAP audio embeddings
+
+Earlier releases passed 16 kHz audio to CLAP as if it were 48 kHz.
+The bundled models now receive 48 kHz audio. Existing embeddings keep
+their model IDs and stay searchable. A rescan or another extraction
+skips files that already have embeddings, so old and corrected results
+can appear together. The first writable upgrade checks each index for
+stored vectors from the bundled models and logs the affected model IDs.
+This check cannot determine the original sample rate. An index already
+upgraded by a development build may have no warning.
+
+Keep an offline backup before removing any data. Repeat these steps
+**for each index database** containing older CLAP embeddings.
+
+1. Open **Scan → With Existing Data** and note the CLAP models with data.
+2. In **CLAP Audio Embeddings**, select only the affected models. Click
+   **Delete Data From Selected**. This queues deletion of their extracted
+   data in this index. It leaves the original files and other models alone.
+3. In the same model tab, select the models again and click **Run Job(s)
+   for Selected**. You can queue the run immediately because deletion runs
+   first. A model already on the schedule can instead rebuild at its next
+   scheduled run. After deletion the model disappears from **With Existing
+   Data** until it has results again.
+4. Check Job History and Job Errors before relying on the rebuilt index.
+
+The equivalent API deletion is
+`DELETE /api/jobs/data/extraction?index_db=<database>&inference_ids=clap/<id>`.
+Check the database and model ID before submitting it.
+
+For a custom CLAP group using the bundled checkpoints, set
+`metadata.input_spec.opts.sample_rate = 48000`. The current registry fills
+in a missing decoder rate from the model's `config.sample_rate` (48,000 Hz
+by default) for CLAP audio tracks. Conflicting rates fail validation.
+Older inference servers may omit the rate, causing 16 kHz decoding.
+Upgrade all endpoints together and refresh the gateway's cached metadata
+before rebuilding. A raw array of audio samples carries no rate, so direct
+callers must supply audio at the model's expected rate.
+The shipped processors can sample a random ten-second window from longer
+tracks. Repeating an extraction can therefore produce a different vector.
+
+### Server memory after jobs
+
 On Linux the server caps glibc's allocator at four arenas and returns freed
 memory to the OS when a job ends and, at most every 10 s, at a moment with no
 request or job in flight, so its resident memory falls back to about its idle
 level instead of keeping the buffers of finished work. Inference workers
-return it after every batch; CUDA and ROCm workers also run with four arenas,
-and workers on the CPU device keep fixed malloc thresholds for exact RAM
-pricing. On Windows and macOS the system allocator returns freed memory by
-itself.
+request a trim after each batch. CUDA and ROCm workers also default to
+four arenas.
+
+CPU workers using glibc default to 16 MiB (16777216 bytes) for both
+`MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_`. Compared with
+128 KiB, this reduced prediction time by 10.8% for docTR and 14.3% for
+OpenCLIP ViT-B-32 in two Linux CPU tests. Average peak RSS per six-page
+docTR run rose by 78 MiB and the highest OpenCLIP prediction peak rose by
+33 MiB. Memory left resident between calls also reduces room for other
+workers. Results depend on the workload.
+
+If memory is tight, set `MALLOC_MMAP_THRESHOLD_=131072` and
+`MALLOC_TRIM_THRESHOLD_=131072` before starting the server to use
+128 KiB for both. The server honors each variable independently.
+These glibc settings do not apply on Windows or macOS.
 
 ## Local inference (inferio orchestrator)
 
@@ -402,16 +485,65 @@ proxies upstream (a Python upstream 404s it) with a 10 s deadline, and while
 the gateway holds the upstream frozen it answers 504 at once; see
 `docs/inferio-transport.md`, "Health".
 
-If a remote prediction returns HTTP 504, the gateway records the item in
-**Failed Files → Job Errors**. The upstream may still be processing the
-upload, so the job leaves that item for a later run even when another
-inference server is available. Check the proxy's read
-timeout against the longest prediction you expect.
+For unfinished files, open **Failed Files → Job Errors**. When available,
+the History ID identifies the run in **Job History**. Correct the cause
+and run the job again. An entry here leaves the file eligible for retry.
 
-An incomplete upload or a server too busy to read the request gets one
-whole-item retry. If even a single input exceeds the server or proxy body
-limit (HTTP 413), including during an individual retry, check the limit
-named in **Failed Files**. After increasing it, retry the affected files.
+- **HTTP 429** means the server or proxy is rate limiting requests. Allow
+  the limit to reset or reduce the request rate.
+- **HTTP 502 or 503** can mean a proxy rejected a request or its queue
+  timed out. Check server availability and the proxy's upstream connection
+  limit. A proxy translating HTTP/2 to HTTP/1.1 may need one upstream
+  connection per active prediction. Allow extra capacity for
+  `/api/inference/health`. If checks queue behind long predictions and
+  nothing else answers, the gateway can declare a healthy server frozen.
+- A **503** with `model_unloaded` means the model was unloaded or the server
+  stopped accepting work before this prediction started. The client can
+  retry it. A **503** with `load_cooldown` tells you when to try the model
+  again. Check the reported cause first.
+- **HTTP 504** may mean the server is still processing the upload. The
+  gateway leaves that item for a later run even when another server is
+  available. Check the proxy's read timeout against the longest prediction
+  you expect.
+- A **keep-alive timeout** during an HTTP/2 upload can indicate a congested
+  uplink even if health checks succeed. The gateway sends prediction data
+  in small chunks so a PING can pass between them. Bytes already queued
+  on the link can still delay its answer past 30 seconds. Check available
+  upload bandwidth and proxy buffering. Long predictions can continue
+  while the connection and server respond.
+
+An incomplete upload, a server too busy to read the request, a lost
+connection or a worker that died gets one whole-item retry per run. A 413
+splits the request in two and sends both halves. An input refused even on
+its own is handled by whose limit refused it:
+
+- **The inference server's own limit** (a typed `request_too_large`): the
+  file is recorded as a `resource` failure and listed in **Failed Files**,
+  and later runs skip it. After raising the limit, retry it from Failed
+  Files.
+- **Any other 413**, normally a reverse proxy's body limit: the file fails
+  for this run only and is listed under **Failed Files → Job Errors** with
+  the limit to raise. It is not skipped later: raise the limit and run the
+  job again.
+
+An input refused on its own gets no further whole-item retry in that run.
+Neither limit marks the media as corrupt. Job Errors show local guidance
+and omit proxy error pages and request URLs.
+
+A `completed` extraction has accounted for every selected item. Check
+**Failed Files → Extraction Failures** for recorded input or resource
+failures. A `partial` run left some items unfinished. A systemic failure,
+an early abort or a failed final job record can make a job `failed`. If
+every inference endpoint stops answering its health checks, the job stops
+preparing files and ends `partial` if some work succeeded, `failed`
+otherwise. Cancellation waits for the running tasks to stop and for
+pending output writes before the next job starts. If the job already
+finished, a late cancellation keeps its actual outcome.
+
+When host RAM cannot hold an input for a short while (Auto rechecks over
+about 0.4 s), that input gets a transient refusal instead of risking the
+process: its file stays owed, and Job Errors show the reason. Free memory
+and rerun.
 
 If an extraction task panics, the job lets other items finish and reports
 failure. Check the server logs and rerun the job for unfinished items.
@@ -466,6 +598,9 @@ enabled = true
 # unload_grace_secs = 10
 # terminate_grace_secs = 5
 # port = 7777        # `inferio` subcommand listen port (default: server.port)
+# max_concurrent_loads = 1             # model loads at once per GPU
+# load_failure_cooldown_secs = 2       # per-model cooldown after a failed load,
+# load_failure_cooldown_max_secs = 300 #   doubling up to the max; 0 disables it
 
 # [inference_local.prewarm]
 # enabled = true          # master switch for the warm-worker pool
@@ -475,7 +610,7 @@ enabled = true
 # [inference_local.vram]  # per-GPU admission budget (see below)
 # margin = 0.10           # headroom over OTHER processes' VRAM usage
 # cap_fraction = 0.90     # hard ceiling as a fraction of total VRAM (off by default)
-# knee_max_bucket_dispersion = 0.20   # how noisy a batch-size bucket may be and still knee
+# knee_max_bucket_dispersion = 0.20   # how noisy a batch size's rate may be and still count
 
 # [inference_local.vram.gpu."GPU-1a2b3c4d-5e6f-7890-abcd-ef1234567890"]
 # margin = 0.25           # per-gpu override; absent keys inherit
@@ -509,13 +644,14 @@ set, the admission budget is the smaller:
   workers. On the `CPU` device the RAM floor applies inside the share.
   The system-wide RAM reserve still protects other applications.
 - **`knee_max_bucket_dispersion`** (default `0.20`, or `0.35` on the `CPU`
-  device) — how far the throughput measurements inside one batch-size bucket
-  may disagree, as a relative median absolute deviation, before the
-  batch-size knee refuses to read the curve at all. The default was derived
-  from quiet GPU series at 0.003 and 0.052; a quiet CPU host measures
-  0.13–0.20 in the buckets the ramp lives in, which is why that device ships
-  its own. Raise it on a host whose CPU inference never settles on a knee;
-  lower it to make the knee harder to fit.
+  device) — how far the throughput measurements of one batch size may
+  disagree, as a relative median absolute deviation, before that size has no
+  rate. A size without a rate cannot be compared with its neighbours, so the
+  working batch size (`knee_units` on `/api/inference/health`) does not move
+  on it. The default was derived from quiet GPU series at 0.003 and 0.052; a
+  quiet CPU host measures 0.13–0.20 at the sizes it runs, which is why that
+  device ships its own. Raise it on a host whose batch size never moves
+  because its measurements scatter; lower it to require steadier evidence.
 
 A model on a GPU is sized against host RAM as well. The RAM its batches use
 for decoded inputs, preprocessing and outputs is booked against the `CPU`
@@ -526,7 +662,9 @@ Without enough matching measurements it starts with small batches.
 When memory is tight, the first window uses a smaller batch to leave room
 for inputs that cost more than the saved estimate.
 Before each batch the worker checks available RAM again. On Windows,
-the lower of free physical memory and available commit sets the limit.
+the lower of free physical memory and available commit sets the limit. On
+Linux with strict overcommit (`vm.overcommit_memory = 2`), the commit room
+left (`CommitLimit` minus `Committed_AS`) also bounds it.
 If memory has fallen, Auto allows for fixed costs such as startup before
 calculating how many items still fit. It always tries at least one item.
 
@@ -594,6 +732,11 @@ Restart Panoptikon after changing the limit to refresh the detected capacity.
 
 Panoptikon excludes reclaimable kernel slab from free RAM on Linux and
 asks the kernel to prefer inference workers if it must kill a process.
+Counting slab as used is deliberately cautious: the kernel can usually
+reclaim most of it, and `MemAvailable` already discounts part of it, so on
+a host with large file-system caches (for example after scanning millions
+of files) Auto can hold back several GiB the kernel would have returned,
+and batches stay smaller than they could be.
 The kernel makes the final choice. After a suspected memory kill during
 inference, Auto initially caps the affected model on that device at half
 the failed batch size, with a minimum of one unit. After 12 full clean
@@ -605,7 +748,9 @@ share that profile. The clean-window count starts over after a restart.
 
 If `CUDA_VISIBLE_DEVICES` selects cards by number, Auto may learn the
 card’s identity only when the worker loads. It still budgets host RAM for
-each such load when the NVIDIA inventory is available. Use a GPU UUID
+each such load when the NVIDIA inventory is available: at least 3 GiB, or
+more when a stored profile of any card the mask could select, or an earlier
+load of the same model, needs more. Use a GPU UUID
 to let Auto account for that card’s VRAM before the first load.
 
 Overrides are per **GPU instance**, keyed by GPU UUID (`nvidia-smi -L`
@@ -626,15 +771,25 @@ profile measured on the bigger card *prices* windows on the smaller one, and
 the same rule is what lets one measurement serve a whole GPU generation.
 Profiles record the card they were first measured on as provenance.
 
+Panoptikon ships baseline profiles for Linux CUDA on `sm_86` (for example
+RTX 30-series) and `sm_120` (for example RTX 50-series), and a few for Apple
+M3 under MPS (`python/inferio/config/calibration/`, replaced on upgrade). Windows, ROCm and
+other architectures have none, so a first run there starts from the
+registry's conservative seed and measures.
+
 Where you put a profile someone else measured decides how far it is trusted.
-Copied into the baseline directory (`config/inference/calibration/`, beside the
-model registry) it only prices: batch sizes still ramp up from the model's seed
-and are still bounded by your card's live free memory. Dropped into the local
-store (`<data folder>/inferio/calibration.toml`, the file the orchestrator
-writes itself) it is treated as this machine's own measurement, so it also
-confers its batch-size anchor and the ramp starts near the size the other card
-reached — still re-derived against your card's free memory, but without the
-ramp's caution. Copy shared profiles into the baseline directory.
+Copied into the baseline directory (`config/inference/calibration/`, beside
+your model registry; it overrides the shipped one on an identical key), a
+profile with a fit supplies the memory price, its largest measured batch as
+the growth anchor and its working batch size as the size the run opens at.
+Your machine still checks all of it against live free memory, prices it with
+a wider margin until local measurements confirm it, and trials neighbouring
+sizes before it keeps any size of its own. Dropped into the local store
+(`<data folder>/inferio/calibration.toml`, the file the orchestrator writes
+itself) it is treated as this machine's own measurement: its samples, its
+host-RAM measurements and its wait before the next trial carry over too, and
+the wider margin does not apply. Copy shared profiles into the baseline
+directory.
 
 Two details of how these keys are read. **Leaving `margin` commented out is
 not the same as writing `margin = 0.10`.** An absent key means you have
@@ -646,16 +801,20 @@ Except on a Mac, the default reserve is also at least 3 % of the GPU (at most
 1 GiB): with little else on the card a tenth of other usage is a few MiB, and
 batches sized to fill the card would run at its physical limit.
 Where a full NVIDIA GPU spills to system RAM instead of failing (Windows, WSL2,
-Docker Desktop), the default reserve on each CUDA GPU is that 1 GiB flat: the
-last gigabyte buys no throughput, and a spill makes inference several times
-slower. The Desktop app edits `margin` under Server → GPU memory.
+Docker Desktop), the default reserve on each CUDA GPU is that 1 GiB flat:
+another program's growth into the last gigabyte would spill our batches
+silently and make inference several times slower. On an 8 GiB card that
+reserve is an eighth of the memory, which only a model whose batches would
+otherwise fill the card gives up. The Desktop app edits `margin` under
+Server → GPU memory.
 That is why the shipped configs carry these keys as comments — an uncommented
 default would freeze on your disk and never track a later change. And UUID
 keys are matched **case-insensitively but exactly**: copy a UUID out of a log
 in any case and it will be found, but there is no prefix matching (unlike the
-abbreviations CUDA itself accepts), and two `[inference_local.vram.gpu."…"]`
-tables naming the same GPU in different cases are rejected at startup rather
-than one of them being silently dropped.
+abbreviations CUDA itself accepts). Keep one
+`[inference_local.vram.gpu."…"]` table per GPU. Startup rejects duplicate
+device keys even if the case difference is in an enclosing table name,
+such as `GPU` and `gpu`.
 
 `GET /api/inference/health` reports each GPU's `margin`, `cap_fraction`,
 `limit_mb` and `headroom_mb`. The `reserve_mb` and `reserve_rule` fields
@@ -668,6 +827,13 @@ two or more sizes. Before it can fit a curve, Auto uses measured costs
 for repeat batches so a short job can leave memory for other models.
 On Apple Silicon, an allocation that ended between samples can look free.
 Auto excludes these zero readings from the cost estimate.
+
+Auto can try larger batches quickly when a model starts. Once it has
+established a working size, it checks that a speedup repeats before
+increasing that size. You may see the worker alternate between its usual
+batch size and a larger one. This helps distinguish a real gain from a
+brief change in system load. Other applications can still skew timings,
+so compare performance under similar load.
 
 When Panoptikon can monitor system RAM, Auto reserves it for each discrete
 GPU worker before loading, even on the first load after a restart. Multiple
@@ -685,8 +851,9 @@ Free system memory before retrying.
 If an inference worker crashes, queued requests can run on a fresh set of
 workers. Other workers have up to the configured unload grace period to
 finish their current batches. A possible system memory kill triggers
-immediate teardown instead. Three consecutive fatal batches on the same
-automatically sized model and device pause further loads for
+immediate teardown instead. Three consecutive fatal predictions for the
+same model and device pause further loads, including for models without
+automatic sizing. The pause lasts for
 `[inference_local].load_failure_cooldown_max_secs` (five minutes by default).
 Setting this maximum to zero removes that pause.
 
@@ -704,15 +871,84 @@ failure recurs.
 #### Where automatic batch sizing applies
 
 **Max Batch Size** limits the number of items in a batch. Auto can choose
-a smaller batch. A positive job limit takes precedence over the model's
-setting, then the group's setting. With no limit at any level, Auto chooses
-the size.
+a smaller batch. The first positive number wins, in this order: the job's
+own limit (a manual run's field, or the number stored on a schedule entry),
+the model's setting, the group's setting. With no limit at any level, Auto
+chooses the size.
 
 The schedule and queue show **From settings** when the job has no explicit
 limit. Extraction checks the model and group settings when it starts.
 When you add a model to the schedule with a numeric limit, the schedule
 keeps that number even if you later change the group to Auto. Remove and
 re-add the model to pick up the new setting.
+
+Each scheduled entry runs independently, including entries for the same
+model. **Remove Selected** removes only the checked entries. If the
+schedule changes during removal, check the current list and select the
+entries again. With a matching gateway, a save also checks the configuration
+version read just before the edit. If another save wins in between, review
+the latest settings before trying again. A read-only server refuses saves.
+
+##### Batch sizes after an upgrade
+
+Before Auto, a stored batch size was the size every batch used, and nothing
+recorded whether you chose it: the setup wizard and the Scan page saved the
+model's default, and scheduling from Scan copied the group's number into the
+schedule. Once per index database, on its first start under this version,
+Panoptikon therefore compares each stored number in that database's
+`config.toml` (group settings, model settings and schedule entries, each on
+its own) with the default that row had in the releases before Auto: 4 for
+Florence-2, VLM and Whisper, 5 for tag matching, and 64 for tags, docTR and
+EasyOCR, text embeddings, CLIP and CLAP. A number equal to that default is
+removed, so the row uses Auto. Any other positive number stays as a maximum
+at the same level. A custom group, or a model id no release shipped, keeps its
+positive number, because its old default is unknown. If you reuse a
+built-in group or model ID in a custom registry, the comparison still
+uses the released default for that name. Check those settings after
+upgrading. Zero and negative values are cleared. Older releases could
+clamp a nonpositive group or model size to one item. If you need that
+limit, set a maximum of 1.
+
+| Stored before the upgrade | After the upgrade |
+|---|---|
+| Florence-2 group 4, nothing else | Auto, which can grow past 4 where that is faster |
+| docTR group 4 (default 64) | Maximum 4, including on the first scheduled run |
+| tags group 128 (default 64) | Maximum 128; Auto may use less |
+| tags group 8, model 64, schedule 64 | Model and schedule cleared; the scheduled job inherits 8 |
+| tags group 8, model 6, schedule 3 | All kept: the scheduled run uses 3, a manual run of that model 6, the group's other models 8 |
+
+A cleared schedule entry inherits the model maximum or, if absent, the
+group maximum. This takes effect on the first unattended run. For example,
+a schedule that used the old default of 64 can now use up to 128 if you
+set 128 for the group. That also applies when the host cannot measure the
+model's memory use. A number you enter after upgrading survives restarts
+even if it equals an old default. The migration runs once per database.
+The server log lists what was removed and what was kept.
+
+To return a group to Auto, clear its maximum on the Scan page. When
+you schedule a model from Scan, the schedule copies its current maximum.
+If you want an existing schedule to follow later settings changes, stop
+the server and remove `batch_size` from that entry under `[[cron_jobs]]`
+in the index database's `config.toml`. To clear a model-specific maximum,
+remove `default_batch_size` from its `[[job_settings]]` entry. Restart
+the server and check the effective limits on the Scan page. A group
+maximum still applies where there is no more specific override.
+
+If the migration cannot read or write the settings, or `config.toml`
+itself is a symbolic link, the server logs a warning and leaves the file
+alone. Old defaults that remain in a readable file still act as limits.
+The server records this attempt, so check the settings after repairing
+the file. Read-only mode defers migration until the next writable start.
+
+On an older index that still needs the job history migration, the Scan
+page shows **Job History** using outcomes derived from the existing log.
+Failure reasons and per-item **Job Errors** are unavailable until a
+writable start migrates the index. The migration cannot recover details
+that earlier versions never recorded.
+
+Keeping a non-default number matters most where Auto cannot measure memory
+(the *backstopped* rows below): there a job with no maximum runs at the
+registry default, 64 items for tags and docTR.
 
 Automatic sizing replaced the manual batch-size setting, so where it does not
 apply is a decision rather than an omission. *Calibrated* means a real
@@ -740,14 +976,40 @@ GPU's *external* term instead. On a **CPU** host there is no such gap: its
 resident memory is the same memory the device is made of, so it is measured
 (`base_method: "rss"`) and priced like any other model. `none`-class models
 stay unpriced everywhere, since they declare that nothing about them scales
-with batch size.
+with batch size. In the shipped registry these are the Moondream tagger and
+VLM models, tag matching, Whisper, the Jina API models and the three EasyOCR
+models. EasyOCR reads one page at a time (`config.enable_batching = false`), so
+its memory does not grow with the batch; a batch only decides how many pages
+one request carries.
 
 The three unified-memory rows — APU, Apple Silicon and CPU — are budgeted
 against memory the whole machine shares, so their free reading is clamped by
 what the OS says it can actually deliver and a worker killed by the OS
 mid-batch is itself recorded as a negative sample
-(`docs/unified-memory-admission.md`). MPS and APU pricing is fixture-verified
-only: no Apple Silicon or AMD hardware was available when it was written.
+(`docs/unified-memory-admission.md`). MPS pricing has run on an M3 Mac,
+including memory pressure and paging. APU pricing has been tested with
+fixtures only, never on an AMD APU.
+
+A model's `metadata.accelerators` list takes precedence over its group's
+list. When the list omits the host accelerator, Panoptikon uses the CPU
+only if the list includes `cpu`. Explicit device pins still apply. Whisper
+uses CTranslate2 on NVIDIA CUDA or the CPU. Its batch size stays unpriced,
+but on CUDA the worker can report its own device memory through NVML so
+other models take it into account. The dots.ocr registry entry requires
+CUDA or ROCm and a compatible FlashAttention 2 installation. Panoptikon
+does not install FlashAttention 2. Florence-2 on Apple Silicon (MPS) was
+observed to grow its memory with every batch. Prefer another captioning
+model there.
+
+If another worker holds the space needed for a single item, the dispatcher
+can wait briefly without reserving more memory. It may still attempt that
+item on the GPU. The separate host RAM check can refuse it. After six
+consecutive failures at the minimum batch size under device contention,
+the server temporarily stops trying that model on that device. The pause
+uses `load_failure_cooldown_max_secs`. Once the other workload finishes,
+that contention alone cannot leave the model marked too large. A batch
+budget estimates memory use. Driver allocations and individual inputs can
+still exceed it.
 
 #### Windows note: the driver's sysmem fallback
 
@@ -759,7 +1021,10 @@ slower. The calibrator watches for exactly that shape (a pool-growing batch
 whose throughput craters relative to the previous step) and backs off as if
 it had seen an OOM, but each detection costs one slow batch. Setting the
 policy to **"Prefer No Sysmem Fallback"** (NVIDIA Control Panel → Manage 3D
-Settings, driver ≥ 546; globally or just for the venv's `python.exe`)
+Settings, driver ≥ 546; globally or just for the interpreter that runs the workers: the
+`python.exe` in the folder on the `home` line of the venv's `pyvenv.cfg`,
+or the `[inference_local].python` interpreter, or its `home` interpreter if
+it is itself a venv; the venv's own `python.exe` is only a launcher)
 restores a crisp OOM signal, which the calibrator handles faster and more
 precisely. Recommended on machines used primarily for inference; on a
 machine that also games, the global setting trades the slowdown for hard
@@ -826,11 +1091,24 @@ then the registry default, then `default_max_batch`) and the impls' OOM-retry
 halving is the backstop — which is crisp on Linux dGPUs, where `hipMalloc`
 never spills to host memory.
 
-**Field reports welcome.** No AMD hardware was available when this was
-written, so the one unverifiable assumption — that the KFD node order the
-inventory pins by is HIP's device order — is guarded at worker registration
-rather than proven. If something looks wrong, the gateway log lines worth
-including are: `this replica was pinned to one gpu and came up on another`
+**What has been verified.** An earlier revision ran on rented hosts: one
+with two Radeon RX 6900 XT cards (`gfx1030`), where pinning to either card
+matched HIP's device order, and one with an Instinct MI100 (`gfx908`). Since
+then, the current code has been checked on AMD only with software: the ROCm
+image without a GPU attached, and replays of failures recorded on those
+cards. Hosts with unequal GPUs and APUs have not run on hardware, so the
+assumption that the KFD node order the inventory pins by is HIP's device
+order is guarded at worker registration rather than proven in general.
+Known differences from CUDA:
+
+- Whisper runs on the CPU in float32 and registers there. The CTranslate2
+  wheel has no ROCm backend.
+- On the MI100, each worker process held about 140 MiB that only the
+  device's own usage counter shows. Auto books it as other usage, so the
+  margin is applied on top of it.
+
+**Field reports welcome.** If something looks wrong, the gateway log lines
+worth including are: `this replica was pinned to one gpu and came up on another`
 (the enumeration alarm; the replica is still priced against the GPU it is
 physically on, but the pin's row order is wrong), the two refusals
 `does not agree with the gpu it was matched to` and `is on a PCI address no
@@ -847,14 +1125,24 @@ Open **Server → Accelerator setup** in the Desktop control window, or use
 **Review setup** in the accelerator notice. Save other Server changes and
 finish running jobs first. **Save and run setup** restarts the local Server
 and synchronizes its managed Python environment. Downloads can take several
-GB. Check Server status and logs for completion. Choosing **Auto** here
-probes the machine again even if a CPU build is already installed. An
-ordinary restart keeps the existing setup policy.
+GB. Check Server status and logs for completion; while setup runs, the
+status stays **Installing** for up to an hour before Desktop gives up
+waiting. Choosing **Auto** here probes the machine again even if a CPU build
+is already installed. An ordinary restart keeps the existing setup policy.
+
+If setup fails, Desktop shows **Degraded** ("The local AI environment
+could not be prepared"). Press **Save and run setup** again with the same
+values to retry. If a sync fails or is interrupted by a restart, Quit or a
+crash, the next start retries the selected build and reinstalls its locked
+packages. This can take as long as the initial install. Saving other Server
+changes restarts the Server, so wait for installation to finish first.
 
 This control requires enabled local inference, automatic setup, and no
 custom Python interpreter. Desktop preserves TOML environment bindings
 and edits the corresponding variable in its own `.env`. A variable inherited
 from the process that launched Desktop takes precedence at Server startup.
+If `.env` assigns the same variable twice, the last assignment wins, for the
+Server and for Desktop.
 
 On x86-64 Linux, **ROCm GPU override** sets `HSA_OVERRIDE_GFX_VERSION`.
 Leave it blank for normal detection. Forcing a different GPU target can
@@ -864,7 +1152,7 @@ override saved here, clear the field and run setup again.
 ### The managed Python environment (`panoptikon setup`)
 
 ```bash
-panoptikon setup [--accelerator auto|cuda|rocm|mps|cpu] [--force]
+panoptikon setup [--accelerator auto|cuda|rocm|mps|cpu] [--if-needed] [--force]
 ```
 
 Creates or updates the managed inference venv at **`python/.venv`** (fixed
@@ -881,11 +1169,10 @@ location, relative to the working directory like every other path; a
    against SHA-256 checksums pinned in the binary (from the release's
    `.sha256` companion files) before extraction.
 2. **Accelerator selection** — `--accelerator` beats
-   `[inference_local.python_env] accelerator` (default `"auto"`), and when
-   both say `auto` the accelerator the managed venv was last synced for
-   (its completion sentinel's `extra=`) beats a fresh probe, so a re-sync
-   never swaps the installed torch build; pass `--accelerator auto` to force
-   the probe. A sentinel naming an accelerator this platform has no wheels
+   `[inference_local.python_env] accelerator` (default `"auto"`). Without a
+   CLI override, `auto` resumes a pending sync, otherwise it keeps the last
+   installed build. Pass `--accelerator auto` to force a fresh probe.
+   A sentinel naming an accelerator this platform has no wheels
    for — a data folder carried from a Mac — is ignored and the host probed.
    Auto detection: macOS → default PyPI wheels (MPS on Apple Silicon); CUDA when
    `nvidia-smi` is on PATH, `System32\nvidia-smi.exe` exists (Windows), or
@@ -901,24 +1188,32 @@ location, relative to the working directory like every other path; a
    ROCm 7.2 wheels; the committed `uv.lock` is authoritative and covers all
    variants). Child output streams to the log.
 
-Re-running converges (idempotent, fast when nothing changed); `--force`
-deletes the managed venv first. As a safety guard, setup refuses to operate
-on any venv other than the active managed one (`python/.venv` in a source
-checkout, `runtime/venv` in extracted bundled mode) — a user-configured
-`[inference_local].python` interpreter is never touched.
+Setup operates only on the active managed venv. It refuses a symlink at
+the venv directory and leaves custom `[inference_local].python` interpreters
+alone. By default, `panoptikon setup` always syncs. Use `--if-needed` to
+skip an already complete environment with a matching lock and any explicitly
+requested wheels. `--force` deletes and rebuilds the managed venv even with
+`--if-needed`.
 
-After every successful sync, setup writes a completion sentinel
-(`python/.venv/.panoptikon-setup-complete`, recording the installed extra
-and the `uv.lock` hash). With `auto_setup = true` (the default) and no
-explicit `python` configured, startup (gateway and `inferio` modes) re-runs
-setup automatically when the environment doesn't exist yet, when the
-sentinel is missing (an interrupted first sync leaves an interpreter but no
-sentinel), or when it is stale (`uv.lock` changed, e.g. after a pull). A
-legacy pre-restructure root `.venv` without a managed venv suppresses the
-trigger — it keeps working and is never auto-managed. An explicit
-`panoptikon setup` always runs regardless of the sentinel. Auto-setup runs
-blocking before the orchestrator serves; on failure the server continues
-with local inference unavailable.
+Before syncing, setup records the requested build as pending in
+`.panoptikon-setup-complete` inside the managed venv. After success it
+atomically replaces that file with the installed build and `uv.lock` hash.
+With `auto_setup = true` (the default) and no explicit `python` configured,
+gateway and `inferio` startup run setup when the environment is absent, the
+lock has changed, or the file is missing or pending. A legacy root `.venv`
+without a managed venv still suppresses automatic setup in a source checkout.
+
+An interrupted install can leave package metadata in place while module
+files are missing. For an existing managed interpreter with a missing or
+pending completion file, setup adds `--reinstall` to the locked sync to
+restore all selected packages. Offline recovery requires the full selection
+in the uv cache. An interrupted uninstall can also leave an empty package
+metadata directory that hides the new version from Python. Setup removes
+only empty, obsolete torch, torchvision or torchaudio metadata directories
+listed in the lock, after checking the requested replacement. If recovery
+reports ambiguous duplicates or a linked directory, inspect the reported
+path before retrying. Failed syncs stay pending. The server waits for
+automatic setup and can continue with local inference unavailable if it fails.
 
 Concurrent runs (e.g. a gateway and an `inferio` process starting together)
 are serialized by an exclusive lock on `runtime/setup.lock`: the second
@@ -944,10 +1239,12 @@ queries. If the check fails for a particular precision, the worker expands
 the key and value heads for that precision so other fused kernels can run.
 This reduces the risk of allocating a full attention matrix.
 
-On shutdown, local inference workers are stopped via the graceful
-unload → terminate → kill ladder after the job queue stops and before the
-index writers flush; workers are additionally covered by a kill-on-close Job
-Object so a forced exit cannot leak processes.
+Local workers use private temporary directories when possible. The
+supervisor removes its own directory after each worker exits. Files
+created before the handshake or outside that directory, including shared
+compiler caches, stay in their usual locations. A forced server exit or
+permissions that prevent removal can leave temporary files behind. Later
+starts do not sweep old directories. See [Logging and shutdown](#logging-and-shutdown).
 
 To add migrations, use SQLx's CLI against the appropriate source directory:
 
@@ -970,18 +1267,25 @@ explicit error instead of silently assuming the wrong schema. Freshly created
 DBs get the alembic head revision stamped into `alembic_version` so they
 remain manageable by the Python server during the transition.
 
-On Linux and macOS, in Docker or not, before migrating, the server checks that
-it can write every database in `data_folder` (with its `-wal`, `-shm` and
-folder) and the folders it still has to create databases in. After a run as
-another user (`sudo panoptikon`) that created a database, the next start stops
-with an error naming it and its owner. Change the owner of the folder the error
-names (a symlink's target, when there is one) with
-`sudo chown -R "$USER" <folder>` (Docker volumes: "Running as another user" in
-the [root README](../README.md#docker)). For an archive another user owns, the
-error offers moving it out: an index folder as root, or its link from a writable
-`index/`; a `user_data` database file with its `-wal` and `-shm`, or its link.
-The check lets a read-only filesystem through; it is named when a migration
-fails on it.
+Before a writable migration on Linux or macOS, Panoptikon checks access
+to the database files, their `-wal` and `-shm` files, and the directories
+needed to open or create them. A prior run as another user can leave files
+the current user cannot write. The error names the affected paths. Check
+where each symlink points before changing permissions. Fix access only on
+the intended application data. Never take ownership of an entire shared or
+system directory to fix a link.
+
+* If the files are yours, restore write access to the named database and
+  sidecar files. The directories need search access and, where SQLite
+  creates files, write access too.
+* If an archive belongs to another user, move the index directory or its
+  link out of `index/`, or the user database and its sidecars or their link
+  out of `user_data/`. Stop all writers first and keep the files together
+  on durable storage. In Docker, keep the archive on a persistent volume.
+  For dedicated volume ownership, see [Running as another user](../README.md#docker).
+* To serve an up-to-date database without writes, use `readonly = true`.
+  The access check permits a read-only filesystem. A migration that needs
+  to write there will name that filesystem when it fails.
 
 ## Production UI
 
@@ -1343,7 +1647,7 @@ embedding_cache_size = 1024
 
 [jobs]
 # loader_concurrency = 8
-# intermediate_data_budget_mb = 1024
+# intermediate_data_budget_mb = 1024  # default: RAM/16, at most 1024
 # atomic_extraction_jobs = false  # delete (not fail) incomplete jobs at start
 # Explicit tool paths; empty string = unset (use the built-in search order).
 # The shipped configs template these from env, e.g. "${PDFIUM_PATH:-}".
@@ -1445,13 +1749,28 @@ Routine policy and proxy request-completion events are logged at `DEBUG`, so
 the default `INFO` level does not act as an access log. Policy denials are
 `WARN`, while proxy preparation and transport failures are `ERROR`.
 
-On SIGINT/SIGTERM (Ctrl-C, `docker stop`, systemd) the gateway shuts down
-gracefully: it stops accepting connections, drains in-flight requests, stops
-the cron scheduler and continuous scan actors, cancels the running job (same
-path as `POST /api/jobs/cancel`), and flushes the index DB writers so every
-queued write commits. Cleanup is bounded by a 10s grace period and a 20s hard
-deadline; a second signal exits immediately. Anything cut off is a single
-SQLite transaction, which rolls back on next open.
+On SIGINT or SIGTERM the gateway stops accepting connections and new
+local predictions. It drains HTTP requests, stops scheduled scans, drops
+queued jobs and cancels the running job. Running worker batches get a
+grace period to finish. The supervisor can force a wedged worker to exit.
+Queued local predictions return HTTP 503 with `model_unloaded`.
+
+The gateway allows 10 seconds for job cleanup and the index writer flush,
+then waits for workers until 18 seconds from the first signal. A second
+signal exits immediately. At 20 seconds the gateway forces exit. Give
+the service manager at least this long for a graceful shutdown. A forced
+exit can lose pending writes. SQLite rolls back incomplete transactions
+on the next open. On Unix a helper that starts its own session can escape
+the worker process group. On Windows a kill-on-close Job Object also
+covers child processes.
+
+On Linux, workers can start a small guard process that kills remaining
+helpers in their group after a worker exits. This requires pidfd support.
+The guard is disabled when the gateway itself runs as PID 1, as in the
+default Docker image. Stopping that container also stops its processes.
+Use `docker run --init` or Compose `init: true` to enable the guard in a
+container and reap orphaned children. This is especially important if
+you run the gateway under a wrapper that does not reap children.
 
 ## Running locally
 

@@ -254,6 +254,49 @@ Then open http://127.0.0.1:6342.
   data folder at the same time** — both would schedule cron and extraction
   jobs.
 
+### Upgrading
+
+**Back up first.** Stop Panoptikon, then copy the whole data folder (`data/`
+by default: every index database with its `config.toml`, the user data and
+storage databases, and `inferio/calibration.toml`) together with
+`config/`. In Docker, back up the `panoptikon-data` and `panoptikon-config`
+volumes; for Panoptikon Desktop, its Server root. Copy them while the server
+is stopped, so the databases and their write-ahead logs are consistent.
+
+Things that change when you first start a version with automatic batch
+sizing:
+
+- **Batch sizes become Auto.** A stored batch size is now a maximum, and no
+  number means Auto. Once per index database, Panoptikon removes limits
+  matching a known old default and keeps other positive values as maximums.
+  A cleared model or schedule can inherit a group maximum, even a larger
+  one, starting with the first scheduled run. See
+  "Batch sizes after an upgrade" in
+  [`panoptikon/README.md`](panoptikon/README.md) for the exact rules and how
+  to clear a kept number.
+- **Rebuild CLAP audio embeddings made by earlier releases.** Those releases
+  passed 16 kHz audio to models expecting 48 kHz. Existing results stay
+  searchable and a rescan skips them. In each affected index, open
+  **Scan → CLAP Audio Embeddings**. Select only the CLAP models to rebuild,
+  click **Delete Data From Selected**, then select those models again and
+  click **Run Job(s) for Selected**. The queue runs the deletion first.
+  [See the upgrade notes](panoptikon/README.md#upgrading-clap-audio-embeddings)
+  for backups, schedules and custom models.
+- On the first writable start, Panoptikon must be able to update every
+  database, including its SQLite `-wal` and `-shm` files. If startup fails,
+  stop the server, check permissions on the named path and its directory,
+  and retry. Earlier databases may already have migrated. Keep the backup.
+- An older version can refuse a writable startup after this upgrade.
+  Read-only access or an already running server can bypass that check.
+  Always restore the backup before rolling back.
+- If you ever ran an unreleased development build on this data folder, read
+  [`docs/development-index-recovery.md`](docs/development-index-recovery.md)
+  before upgrading. Release-only installations are not affected.
+
+**Rolling back.** Stop Panoptikon, restore the whole backup (databases and
+configuration together), and only then start the older version. Work done
+since the backup, such as new scans, extracted data and bookmarks, is lost.
+
 ### Remote inference
 
 A machine that only lends its GPU can run the standalone inference service,
@@ -295,6 +338,9 @@ allow = "*"
 ```
 
 `hosts` matches the host the request was sent to, not the client's address.
+A refusal's 403 body names the reason: `"reason": "no_policy"` when no policy
+matches the host the gateway dials, `"ruleset_denied"` when the policy's
+ruleset does not allow the route. The server logs the host it evaluated.
 To allow every request that reaches the server's listener instead, use
 `endpoints = ["default"]` in place of `hosts`. `trust_forwarded_headers =
 true` trusts `X-Forwarded-Host` from any client that can reach the port, so
@@ -309,7 +355,9 @@ base_url = "http://192.168.1.16:7777"
 ```
 
 **TLS in front of the server.** A reverse proxy that offers HTTP/2 through
-ALPN or only HTTP/1.1 both work. For a self-signed certificate or a private
+ALPN or only HTTP/1.1 both work. To offer HTTP/2 from nginx, write
+`listen 443 ssl http2;` on nginx 1.24 and earlier, or `listen 443 ssl;` plus
+`http2 on;` on 1.25.1 and later. For a self-signed certificate or a private
 CA, the gateway must trust the issuing CA:
 
 - Linux: start the gateway with `SSL_CERT_FILE=/path/to/ca.pem`. The file
@@ -325,10 +373,19 @@ default; nginx needs `proxy_set_header Host $host;`).
 
 A single inference request can be about 1 GiB (one very large input, such
 as long audio, is sent alone and can be larger). Raise the proxy's body
-limit accordingly, or items fail with 413 on every run: nginx's default
-`client_max_body_size` is 1 MiB, so set `client_max_body_size 0;` (no
-limit) or `2g`; Caddy has no limit unless a `request_body { max_size … }`
-is set. A request can also wait minutes for its answer while the server is
+limit accordingly: nginx's default `client_max_body_size` is 1 MiB, so set
+`client_max_body_size 0;` (no limit) or `2g`; Caddy has no limit unless a
+`request_body { max_size … }` is set. When the proxy answers 413, the
+gateway splits the request and sends the halves. An input that is refused
+even on its own fails its file for this run, and **Failed Files → Job
+Errors** names the proxy's body limit. The file is not put on the skip
+list: raise the limit and run the job again. (A 413 from the inference
+server's own limit is different: see "Local inference" in
+[`panoptikon/README.md`](panoptikon/README.md).) A 429 from a rate limit is
+retried a few times with a delay; files still refused stay owed, the job
+ends `partial`, and the next run tries them again.
+
+A request can also wait minutes for its answer while the server is
 busy, and nginx's 60 s `proxy_read_timeout` then answers 504: set
 `proxy_read_timeout` and `proxy_send_timeout` to a large value such as
 `1h`. If a prediction gets HTTP 504, Panoptikon stops retrying that item
@@ -339,6 +396,8 @@ A server that stops answering (a frozen process) is noticed through the
 proxy too: once a request has waited 30 s, the gateway checks the server's
 `/api/inference/health`, and after two checks go unanswered (about 50 s) it
 fails the waiting requests and the new ones until the server answers again.
+While it holds the server frozen, the gateway's own `/api/inference/*`
+routes answer 504 at once instead of waiting.
 A running job then ends `partial`, or `failed` if no item had succeeded;
 either way its items are owed, and the next run retries them.
 
@@ -440,21 +499,38 @@ on your client (see above).
 **Running as another user.** The container runs as the image's `ubuntu` user
 (uid 1000). `/app` and `/home/ubuntu` belong to that user and to group 0 with
 the same permissions, and `HOME` is `/home/ubuntu` in every process the
-container starts, so root (`--user 0`, `user: "0"`, or a host that only runs
+container starts. So root (`--user 0`, `user: "0"`, or a host that only runs
 containers as root) and any other uid in group 0 (`--user 1234`, or
 `--user <uid>:0` when you give a group or the uid exists in the image) work
-too, with models on the cache volume.
+too, with models on the cache volume (Hugging Face, torch and EasyOCR
+weights, and torch's compile cache; a login session as root keeps its own
+`HOME` but uses the same caches through `/etc/environment`).
 
 What one user writes to the volumes belongs to that user, and no other user
 but root can write to it: a start on another user's database stops with an error
 naming the owner, and model downloads into another user's cache fail. Hand the
-volumes to the user that will run the container first (here the default user;
-`1234:0` for `--user 1234`):
+volumes to the user that will run the container. Stop the service and check
+the volume mounts first. Use the following command only for volumes dedicated
+to Panoptikon. It changes ownership of everything under the three paths.
+Replace `ubuntu` with `1234` for `--user 1234`.
 
 ```bash
 docker compose run --rm --user 0 --entrypoint chown panoptikon \
-  -R ubuntu:0 /app/data /app/config /home/ubuntu/.cache
+  -R ubuntu /app/data /app/config /home/ubuntu/.cache
 ```
+
+Another uid in group 0 works out of the box only on fresh volumes. Files an
+earlier container wrote under a different uid belong to that uid and its own
+group, so recreating the container under a new uid on the same volumes stops
+at startup with an error naming the folder and its owner. Keep one uid for a
+set of volumes, or hand them over with the command above before you switch.
+
+The server reads `config/server/docker.toml` from the config volume. If that
+file is missing, for example because an empty host folder is mounted over
+`/app/config`, the server logs a warning naming the path and starts on
+built-in defaults: it listens on `127.0.0.1` inside the container, so the
+published port and the health check cannot reach it. Mount a folder that
+holds the config, or let the image seed an empty named volume.
 
 The server uses `/app` whatever the working directory, through
 `PANOPTIKON_ROOT` and `PANOPTIKON_CONFIG_PATH`: the image sets both in its
@@ -462,6 +538,9 @@ environment, and in `/etc/environment` for login sessions (SSH on a rented GPU
 host). A shell with neither starts an empty root in its own directory and
 reports no Python environment; pass both there:
 `panoptikon --root /app --config /app/config/server/docker.toml accelerator`.
+A shell with neither whose working directory is `/app` also writes the
+shipped server configs and the example inference registry into the config
+volume wherever they are missing; it never overwrites an existing file.
 `PANOPTIKON_*` values you override with `-e` reach `docker exec` but not always
 SSH sessions, which read `/etc/environment`: pass `--root`/`--config` there too.
 
