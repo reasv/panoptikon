@@ -16,9 +16,9 @@
 //! the repository does not pin, and re-running converges (idempotent). A
 //! successful sync writes a completion sentinel ([`SETUP_SENTINEL`])
 //! recording the extra and the uv.lock hash; the startup auto-trigger keys
-//! on it, so an interrupted first sync (which leaves an interpreter but no
-//! sentinel) or a changed lock (a git pull in dev, a re-extracted source
-//! set after a version bump in bundled mode) re-arms it.
+//! on it. A changed lock triggers a sync. A pending or missing sentinel
+//! in an existing venv triggers a locked reinstall: uv can leave package
+//! metadata behind before it finishes installing the package files.
 //!
 //! Safety: this module refuses to operate on any venv other than the
 //! active mode's managed venv — a user-configured
@@ -27,7 +27,7 @@
 //! `UV_PROJECT_ENVIRONMENT`, pinned on every child so ambient uv
 //! configuration cannot redirect the sync).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -100,7 +100,9 @@ const STDERR_TAIL_LINES: usize = 20;
 /// sync, so interpreter existence alone cannot distinguish a complete
 /// environment from an interrupted first setup — the sentinel (recording
 /// the synced extra and the uv.lock hash) does. Deleted along with the venv
-/// by `--force`.
+/// by `--force`. During a sync, it holds the
+/// pending form instead: no hash, the last completed `extra=` (if any) and
+/// the requested `pending_extra=`.
 const SETUP_SENTINEL: &str = ".panoptikon-setup-complete";
 
 /// The legacy pre-restructure venv at the repo root. Setup NEVER touches
@@ -214,12 +216,29 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
     // held for the whole run, released when dropped at return.
     let _setup_lock = SetupLock::acquire().await?;
 
+    let previous = read_sentinel(&venv)?;
+    let previous = previous.as_deref();
     let configured = settings.inference_local.python_env.accelerator;
-    let installed = installed_accelerator();
-    let requested = requested_accelerator(options.accelerator, configured, installed);
+    let installed = previous
+        .and_then(sentinel_extra)
+        .and_then(extra_accelerator);
+    let pending = previous
+        .and_then(sentinel_pending_extra)
+        .and_then(extra_accelerator);
+    // The Mac extras share wheels. Keep using the configuration there.
+    let (installed, pending) = if cfg!(target_os = "macos") {
+        (None, None)
+    } else {
+        (installed, pending)
+    };
+    let requested = requested_accelerator(options.accelerator, configured, pending.or(installed));
     let (accelerator, mut evidence) = resolve_accelerator(requested)?;
     if options.accelerator.is_none() && configured == Accelerator::Auto && requested != configured {
-        evidence = "the extra the managed venv was synced for".into();
+        evidence = if pending.is_some_and(|pending| pending == requested) {
+            "the extra an interrupted setup was installing".into()
+        } else {
+            "the extra the managed venv was synced for".into()
+        };
     }
     let extra = accelerator_extra(accelerator);
     let wheels = wheel_extra(accelerator);
@@ -245,6 +264,19 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
             installed = ?installed,
             "venv is complete but holds a different accelerator; re-syncing"
         );
+    }
+
+    let lock_hash = current_lock_hash(&managed.uv_lock)?;
+    let had_interpreter = venv.join(python_relpath()).is_file();
+    let reinstall = needs_reinstall(had_interpreter, options.force, previous, &lock_hash);
+    if had_interpreter {
+        // Record the request before even locating/downloading uv. Every
+        // actual sync can modify the venv, including a same-extra retry.
+        mark_sync_pending(&venv, previous, extra)?;
+    }
+    if reinstall {
+        // Refuse links before uv can follow one while repairing packages.
+        recovery_metadata(&venv)?;
     }
 
     let uv = locate_uv().await?;
@@ -275,15 +307,18 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
             "uv venv",
         )
         .await?;
+        // A newly created venv has no earlier installation to repair.
+        mark_sync_pending(&venv, None, extra)?;
     }
 
     tracing::info!(
         extra,
         wheels,
+        reinstall,
         "syncing the locked environment (uv sync); the first run downloads \
          several GB of packages and can take a while"
     );
-    let sync_args = uv_sync_args(wheels);
+    let sync_args = uv_sync_args(wheels, reinstall);
     run_uv_logged(&uv.path, &sync_args, &python_dir, &venv, "uv sync").await?;
 
     let interpreter = venv.join(python_relpath());
@@ -293,7 +328,11 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
             interpreter.display()
         );
     }
-    write_sentinel(&venv, extra, &managed.uv_lock)?;
+    if reinstall {
+        guard_managed_venv(&venv)?;
+        finish_interrupted_uninstall(&venv, wheels, &managed.uv_lock, &lock_hash)?;
+    }
+    write_sentinel(&venv, extra, &managed.uv_lock, &lock_hash)?;
     prefetch_static_ffmpeg(&interpreter).await;
     crate::accelerator_env::probe_after_setup(accelerator, &interpreter).await?;
     tracing::info!(
@@ -339,7 +378,7 @@ async fn prefetch_static_ffmpeg(interpreter: &Path) {
 /// plus the hash of the uv.lock it was synced from. Its absence marks an
 /// interrupted setup; a hash mismatch marks a changed lock — both re-arm
 /// the startup auto-trigger.
-fn write_sentinel(venv: &Path, extra: &str, uv_lock: &Path) -> Result<()> {
+fn write_sentinel(venv: &Path, extra: &str, uv_lock: &Path, expected_hash: &str) -> Result<()> {
     guard_managed_venv(venv)?;
     let hash = current_lock_hash(uv_lock).with_context(|| {
         format!(
@@ -347,10 +386,67 @@ fn write_sentinel(venv: &Path, extra: &str, uv_lock: &Path) -> Result<()> {
             uv_lock.display()
         )
     })?;
+    if hash != expected_hash {
+        bail!("uv.lock changed during setup; leaving the environment pending for the next run");
+    }
     let path = venv.join(SETUP_SENTINEL);
-    std::fs::write(&path, format!("extra={extra}\nuv_lock_sha256={hash}\n"))
-        .with_context(|| format!("failed to write '{}'", path.display()))?;
+    panoptikon_config::atomic_write(
+        &path,
+        format!("extra={extra}\nuv_lock_sha256={hash}\n").as_bytes(),
+    )
+    .with_context(|| format!("failed to write '{}'", path.display()))?;
     Ok(())
+}
+
+fn read_sentinel(venv: &Path) -> Result<Option<String>> {
+    let path = venv.join(SETUP_SENTINEL);
+    match std::fs::read_to_string(&path) {
+        Ok(content) => Ok(Some(content)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| format!("failed to read '{}'", path.display())),
+    }
+}
+
+/// Atomically replace both forms. A crash before publishing pending
+/// leaves the previous environment untouched. Once uv can modify it, a
+/// failed or interrupted sync must retain the request until completion.
+fn mark_sync_pending(venv: &Path, current: Option<&str>, extra: &str) -> Result<()> {
+    guard_managed_venv(venv)?;
+    let path = venv.join(SETUP_SENTINEL);
+    panoptikon_config::atomic_write(&path, pending_sentinel(current, extra).as_bytes())
+        .with_context(|| format!("failed to write '{}'", path.display()))
+}
+
+/// Retain the last completed build for reporting. Only the pending
+/// target is used to resume an interrupted request under `auto`.
+fn pending_sentinel(current: Option<&str>, extra: &str) -> String {
+    let mut content = String::new();
+    if let Some(installed) = current.and_then(sentinel_extra) {
+        content.push_str(&format!("extra={installed}\n"));
+    }
+    content.push_str(&format!("pending_extra={extra}\n"));
+    content
+}
+
+/// Decide from the state before publishing the new request. An interpreter
+/// without a completed sync can contain a partially installed wheel. A
+/// fresh venv (including `--force`) has no such packages to reinstall.
+fn needs_reinstall(
+    had_interpreter: bool,
+    force: bool,
+    previous: Option<&str>,
+    lock_hash: &str,
+) -> bool {
+    had_interpreter
+        && !force
+        && sentinel_status_from(previous, Some(lock_hash)) == SentinelStatus::Missing
 }
 
 /// SHA-256 (hex) of the active uv.lock, as recorded in the sentinel.
@@ -388,11 +484,14 @@ fn sentinel_status_from(content: Option<&str>, current_lock_hash: Option<&str>) 
     let Some(content) = content else {
         return SentinelStatus::Missing;
     };
+    if sentinel_pending_extra(content).is_some() {
+        return SentinelStatus::Missing;
+    }
     let recorded = content
         .lines()
         .find_map(|line| line.trim().strip_prefix("uv_lock_sha256="));
     match (recorded, current_lock_hash) {
-        (None, _) => SentinelStatus::Missing,
+        (None | Some(""), _) => SentinelStatus::Missing,
         (Some(recorded), Some(current)) if recorded == current => SentinelStatus::Valid,
         // Unreadable current lock also counts as stale: something is off
         // enough that a re-run (which will surface the real error) is right.
@@ -464,6 +563,156 @@ fn guard_managed_venv(venv: &Path) -> Result<()> {
             managed.display()
         );
     }
+    if let Some(parent) = venv.parent() {
+        guard_venv_directory(parent)?;
+    }
+    guard_venv_directory(venv)
+}
+
+/// A symlink at the managed path could redirect a reinstall into an
+/// unrelated environment. The interpreter *inside* a venv can be a link.
+fn guard_venv_directory(venv: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(venv) {
+        Ok(metadata) if metadata.is_dir() => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt as _;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    bail!(
+                        "refusing to operate on a linked directory '{}'",
+                        venv.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Ok(_) => bail!(
+            "refusing to operate on venv '{}': the managed directory cannot be a link or file",
+            venv.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect '{}'", venv.display())),
+    }
+}
+
+/// Inspect only the managed interpreter's package directory. The venv
+/// itself, its layout directories and each .dist-info directory must be
+/// real directories. Files inside them can be uv's links into its cache.
+fn recovery_site_packages(venv: &Path) -> Result<PathBuf> {
+    if let Some(parent) = venv.parent() {
+        guard_venv_directory(parent)?;
+    }
+    guard_venv_directory(venv)?;
+    let relative = if cfg!(windows) {
+        "Lib/site-packages".to_owned()
+    } else {
+        format!("lib/python{PYTHON_VERSION}/site-packages")
+    };
+    let mut site = venv.to_path_buf();
+    for component in Path::new(&relative) {
+        site.push(component);
+        guard_venv_directory(&site)?;
+    }
+    Ok(site)
+}
+
+fn recovery_metadata(venv: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
+    let site = recovery_site_packages(venv)?;
+    let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
+    if site.try_exists()? {
+        for entry in std::fs::read_dir(site)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some((name, _)) = file
+                .to_str()
+                .and_then(|s| s.strip_suffix(".dist-info"))
+                .and_then(|s| s.split_once('-'))
+            else {
+                continue;
+            };
+            if matches!(name, "torch" | "torchvision" | "torchaudio") {
+                guard_venv_directory(&entry.path())?;
+                groups
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(entry.path());
+            }
+        }
+    }
+    Ok(groups)
+}
+
+/// uv 0.6 can leave the *empty* old .dist-info directory behind after a
+/// kill during uninstall. Python can find it first and report no version,
+/// which breaks transformers even when the new wheel imports correctly.
+/// Only rmdir an empty, locked wheel directory beside its completed
+/// replacement. Unknown or nonempty duplicates keep setup pending.
+fn finish_interrupted_uninstall(venv: &Path, wheels: &str, lock: &Path, hash: &str) -> Result<()> {
+    let mut groups = recovery_metadata(venv)?;
+    groups.retain(|_, dirs| dirs.len() > 1);
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let source = std::fs::read_to_string(lock)?;
+    if sha256_hex_of(source.as_bytes()) != hash {
+        bail!("uv.lock changed during setup; leaving the environment pending for the next run");
+    }
+    let parsed: toml::Value = toml::from_str(&source)?;
+    let packages = parsed
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .context("missing package list in uv.lock")?;
+    let mut empty = Vec::new();
+    for (name, dirs) in groups {
+        let mut replacements = 0;
+        for dir in dirs {
+            let version = packages
+                .iter()
+                .filter(|p| p.get("name").and_then(toml::Value::as_str) == Some(name.as_str()))
+                .filter_map(|p| p.get("version")?.as_str())
+                .find(|version| dir.ends_with(format!("{name}-{version}.dist-info")))
+                .with_context(|| {
+                    format!(
+                        "unrecognized duplicate metadata '{}', inspect before retrying setup",
+                        dir.display()
+                    )
+                })?;
+            let selected = match version.split_once('+') {
+                Some((_, tag)) if wheels == "rocm" => tag.starts_with("rocm"),
+                Some((_, tag)) => tag == wheels,
+                None => cfg!(target_os = "macos") && wheels == "cpu",
+            };
+            let complete = || {
+                ["METADATA", "RECORD"].iter().all(|file| {
+                    std::fs::metadata(dir.join(file)).is_ok_and(|m| m.is_file() && m.len() > 0)
+                })
+            };
+            if selected && complete() {
+                replacements += 1;
+            } else if !selected && std::fs::read_dir(&dir)?.next().is_none() {
+                empty.push(dir);
+            } else {
+                bail!(
+                    "ambiguous duplicate metadata '{}', inspect before retrying setup",
+                    dir.display()
+                );
+            }
+        }
+        if replacements != 1 {
+            bail!("no unique completed {name} replacement for {wheels}, leaving setup pending");
+        }
+    }
+    for dir in empty {
+        // Nonrecursive rmdir also fails if a file appeared since inspection.
+        std::fs::remove_dir(&dir).with_context(|| {
+            format!(
+                "failed to remove empty metadata directory '{}'",
+                dir.display()
+            )
+        })?;
+        tracing::info!(path = %dir.display(), "removed empty metadata directory from interrupted uninstall");
+    }
     Ok(())
 }
 
@@ -486,13 +735,20 @@ fn uv_venv_args(venv: &Path) -> Vec<String> {
 /// the default groups (the inference set) plus exactly one accelerator
 /// extra. `--locked` makes the committed lock authoritative — setup never
 /// re-resolves, so it can never drift from the repository state.
-fn uv_sync_args(extra: &str) -> Vec<String> {
-    vec![
+fn uv_sync_args(extra: &str, reinstall: bool) -> Vec<String> {
+    let mut args = vec![
         "sync".into(),
         "--locked".into(),
         "--extra".into(),
         extra.into(),
-    ]
+    ];
+    // A kill can leave .dist-info in place with missing package files.
+    // An ordinary sync then skips the damaged package and reports success.
+    // Any dependency can be affected, including a transitive one.
+    if reinstall {
+        args.push("--reinstall".into());
+    }
+    args
 }
 
 /// The sentinel label for each resolved accelerator (`extra=`). Differs from
@@ -528,6 +784,8 @@ fn macos_default(arch: &str) -> Accelerator {
 /// What a setup run asks for: the CLI choice, else the configured one, else
 /// (both `auto`) the accelerator the venv was already synced for, if this
 /// platform can install it, so a re-sync keeps a deliberate CPU install.
+/// `run` passes the extra an interrupted sync was installing in place of
+/// the installed one, so an automatic restart finishes that request.
 fn requested_accelerator(
     cli: Option<Accelerator>,
     configured: Accelerator,
@@ -620,6 +878,12 @@ fn sentinel_accelerator() -> Option<Accelerator> {
     let managed = ManagedPython::active();
     let content = std::fs::read_to_string(managed.venv.join(SETUP_SENTINEL)).ok()?;
     sentinel_extra(&content).and_then(extra_accelerator)
+}
+
+fn sentinel_pending_extra(content: &str) -> Option<&str> {
+    content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pending_extra="))
 }
 
 /// The `extra=` line of a sentinel file, if present.
@@ -1560,7 +1824,7 @@ mod tests {
             assert_eq!(wheel_extra(accelerator), accelerator_extra(accelerator));
         }
         assert_eq!(
-            uv_sync_args("cu128"),
+            uv_sync_args("cu128", false),
             ["sync", "--locked", "--extra", "cu128"]
         );
         let venv = std::env::temp_dir().join("pan-venv");
@@ -1612,7 +1876,12 @@ mod tests {
         let active_mode = crate::resources::py_source_mode();
         let active = ManagedPython::for_mode(active_mode).venv;
         let managed = std::path::absolute(&active).unwrap();
-        assert!(guard_managed_venv(&managed).is_ok());
+        // A checkout may itself link the managed path to another venv.
+        if managed.is_symlink() {
+            assert!(guard_managed_venv(&managed).is_err());
+        } else {
+            guard_managed_venv(&managed).unwrap();
+        }
 
         let other_mode = match active_mode {
             Dev => Extracted,
@@ -1793,13 +2062,224 @@ mod tests {
         assert!(auto_setup_decision(false, false, Missing).is_some());
     }
 
+    /// A switch marks the sentinel pending before `uv sync` touches the venv.
+    /// The pending form is `Missing`, so a restart after a kill re-runs setup
+    /// (the old sentinel stayed `Valid` for a half-replaced venv), and `auto`
+    /// resumes the requested extra instead of the one being replaced.
+    #[test]
+    fn an_interrupted_switch_re_arms_setup_and_resumes_its_extra() {
+        let hash = Some("abc123");
+        let cpu = "extra=cpu\nuv_lock_sha256=abc123\n";
+        let pending = pending_sentinel(Some(cpu), "cu128");
+        assert_eq!(pending, "extra=cpu\npending_extra=cu128\n");
+        assert_eq!(sentinel_status_from(Some(cpu), hash), SentinelStatus::Valid);
+        assert_eq!(
+            sentinel_status_from(Some(pending.as_str()), hash),
+            SentinelStatus::Missing
+        );
+        assert!(auto_setup_decision(true, false, SentinelStatus::Missing).is_some());
+        // The installed build is still what `extra=` says until a sync
+        // completes; the resumed request comes from `pending_extra=`.
+        assert_eq!(
+            sentinel_extra(&pending).and_then(extra_accelerator),
+            Some(Accelerator::Cpu)
+        );
+        let resumed = sentinel_pending_extra(&pending).and_then(extra_accelerator);
+        assert_eq!(resumed, Some(Accelerator::Cuda));
+        assert_eq!(
+            requested_accelerator(None, Accelerator::Auto, resumed.or(Some(Accelerator::Cpu))),
+            Accelerator::Cuda
+        );
+        // A configured accelerator still wins over the interrupted one.
+        assert_eq!(
+            requested_accelerator(None, Accelerator::Cpu, resumed),
+            Accelerator::Cpu
+        );
+        // A second interruption keeps the last completed build.
+        assert_eq!(
+            pending_sentinel(Some(pending.as_str()), "rocm"),
+            "extra=cpu\npending_extra=rocm\n"
+        );
+        // First sync and a lock change are pending too.
+        assert_eq!(pending_sentinel(None, "cpu"), "pending_extra=cpu\n");
+        assert_eq!(
+            pending_sentinel(Some("extra=cpu\nuv_lock_sha256=OLD\n"), "cpu"),
+            "extra=cpu\npending_extra=cpu\n"
+        );
+        // Even a same-extra sync may repair a missing dependency.
+        assert_eq!(
+            pending_sentinel(Some(cpu), "cpu"),
+            "extra=cpu\npending_extra=cpu\n"
+        );
+        assert_eq!(
+            pending_sentinel(Some(cpu), "mps"),
+            "extra=cpu\npending_extra=mps\n"
+        );
+    }
+
+    /// Real uv may install torch's .dist-info before its module files.
+    /// A retry must reinstall every locked package even if uv considers
+    /// its version current. A failed retry keeps requiring this repair.
+    #[test]
+    fn interrupted_sync_reinstalls_the_full_locked_selection() {
+        let old = "extra=cu128\nuv_lock_sha256=abc123\n";
+        assert!(!needs_reinstall(false, false, None, "abc123"));
+        assert!(!needs_reinstall(true, false, Some(old), "abc123"));
+        assert!(!needs_reinstall(true, false, Some(old), "changed"));
+        let interrupted = pending_sentinel(Some(old), "cpu");
+        assert!(!needs_reinstall(true, true, Some(&interrupted), "abc123"));
+        for state in [
+            None,
+            Some("pending_extra=cpu\n"),
+            Some(interrupted.as_str()),
+            Some("extra=cpu\npending_ex"),
+            Some("extra=cpu\nuv_lock_sha256=\n"),
+            Some("extra=cpu\npending_extra=cpu\nuv_lock_sha256=abc123\n"),
+        ] {
+            let repair = needs_reinstall(true, false, state, "abc123");
+            for extra in ["cpu", "cu128", "rocm"] {
+                assert_eq!(
+                    uv_sync_args(extra, repair),
+                    ["sync", "--locked", "--extra", extra, "--reinstall"]
+                );
+                let retry = pending_sentinel(state, extra);
+                assert!(needs_reinstall(true, false, Some(&retry), "changed"));
+                assert_eq!(sentinel_pending_extra(&retry), Some(extra));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_cannot_redirect_a_managed_reinstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user");
+        let managed = dir.path().join("managed");
+        std::fs::create_dir(&user).unwrap();
+        guard_venv_directory(&managed).unwrap();
+        guard_venv_directory(&user).unwrap();
+        std::os::unix::fs::symlink(&user, &managed).unwrap();
+        assert!(guard_venv_directory(&managed).is_err());
+        assert!(read_sentinel(&user).unwrap().is_none());
+    }
+
+    fn interrupted_wheel(site: &Path, name: &str, tag: &str, complete: bool) -> PathBuf {
+        let dir = site.join(format!("{name}-1.0+{tag}.dist-info"));
+        std::fs::create_dir_all(&dir).unwrap();
+        if complete {
+            std::fs::write(
+                dir.join("METADATA"),
+                format!("Name: {name}\nVersion: 1.0+{tag}\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("RECORD"), format!("{name}/__init__.py,,\n")).unwrap();
+        }
+        dir
+    }
+
+    fn interrupted_lock(root: &Path) -> (PathBuf, String) {
+        let mut source = String::new();
+        for name in ["torch", "torchvision", "torchaudio"] {
+            for tag in ["cpu", "cu128", "rocm7.2"] {
+                source.push_str(&format!(
+                    "[[package]]\nname='{name}'\nversion='1.0+{tag}'\n"
+                ));
+            }
+        }
+        let lock = root.join("uv.lock");
+        std::fs::write(&lock, &source).unwrap();
+        (lock, sha256_hex_of(source.as_bytes()))
+    }
+
+    #[test]
+    fn recovery_removes_only_empty_locked_metadata_beside_a_complete_replacement() {
+        for (old, new, wheels) in [
+            ("cpu", "cu128", "cu128"),
+            ("cu128", "rocm7.2", "rocm"),
+            ("rocm7.2", "cpu", "cpu"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (lock, hash) = interrupted_lock(root.path());
+            let venv = root.path().join("venv");
+            let site = recovery_site_packages(&venv).unwrap();
+            let unrelated = interrupted_wheel(&site, "other", old, false);
+            let mut pairs = Vec::new();
+            for name in ["torch", "torchvision", "torchaudio"] {
+                let stale = interrupted_wheel(&site, name, old, false);
+                let replacement = interrupted_wheel(&site, name, new, true);
+                pairs.push((stale, replacement));
+            }
+            finish_interrupted_uninstall(&venv, wheels, &lock, &hash).unwrap();
+            assert!(unrelated.is_dir());
+            for (stale, replacement) in pairs {
+                assert!(!stale.exists());
+                assert!(replacement.join("RECORD").is_file());
+            }
+            // A second interruption before publishing completion is safe.
+            finish_interrupted_uninstall(&venv, wheels, &lock, &hash).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_ambiguous_metadata_and_rejects_lock_drift() {
+        let root = tempfile::tempdir().unwrap();
+        let (lock, hash) = interrupted_lock(root.path());
+        let venv = root.path().join("venv");
+        let site = recovery_site_packages(&venv).unwrap();
+        let old = interrupted_wheel(&site, "torch", "cpu", false);
+        let active = interrupted_wheel(&site, "torch", "cu128", false);
+        let repair = || finish_interrupted_uninstall(&venv, "cu128", &lock, &hash);
+        assert!(repair().is_err(), "empty replacement");
+        assert!(old.is_dir() && active.is_dir());
+        interrupted_wheel(&site, "torch", "cu128", true);
+        assert!(finish_interrupted_uninstall(&venv, "cu128", &lock, "different").is_err());
+        assert!(old.is_dir());
+        let unknown = interrupted_wheel(&site, "torchvision", "other", false);
+        interrupted_wheel(&site, "torchvision", "cu128", true);
+        assert!(repair().is_err(), "unrecognized wheel");
+        assert!(old.is_dir() && unknown.is_dir());
+        std::fs::remove_dir(&unknown).unwrap();
+        let user = old.join("keep.txt");
+        std::fs::write(&user, "keep").unwrap();
+        assert!(repair().is_err(), "a nonempty directory must survive");
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), "keep");
+        assert!(active.join("METADATA").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_rejects_linked_package_directories_before_and_after_sync() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let (lock, hash) = interrupted_lock(root.path());
+        let venv = root.path().join("venv");
+        let site = recovery_site_packages(&venv).unwrap();
+        let user = root.path().join("user");
+        let stale = interrupted_wheel(&user, "torch", "cpu", false);
+        interrupted_wheel(&user, "torch", "cu128", true);
+        std::fs::create_dir_all(site.parent().unwrap()).unwrap();
+        symlink(&user, &site).unwrap();
+        assert!(recovery_metadata(&venv).is_err());
+        assert!(finish_interrupted_uninstall(&venv, "cu128", &lock, &hash).is_err());
+        std::fs::remove_file(&site).unwrap();
+        interrupted_wheel(&site, "torch", "cu128", true);
+        let linked = site.join(stale.file_name().unwrap());
+        symlink(&stale, &linked).unwrap();
+        assert!(recovery_metadata(&venv).is_err());
+        assert!(finish_interrupted_uninstall(&venv, "cu128", &lock, &hash).is_err());
+        assert!(stale.is_dir() && linked.is_symlink());
+    }
+
     /// Sentinel write/read round-trip against the real managed venv path
     /// requires the venv to exist; instead verify the writer's guard: it
     /// refuses any path but the managed venv.
     #[test]
     fn write_sentinel_is_guarded() {
         let dir = tempfile::tempdir().unwrap();
-        let err = write_sentinel(dir.path(), "cpu", Path::new("python/uv.lock")).unwrap_err();
+        let err =
+            write_sentinel(dir.path(), "cpu", Path::new("python/uv.lock"), "hash").unwrap_err();
+        assert!(err.to_string().contains("refusing to operate"), "{err}");
+        let err = mark_sync_pending(dir.path(), None, "cpu").unwrap_err();
         assert!(err.to_string().contains("refusing to operate"), "{err}");
     }
 }
