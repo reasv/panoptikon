@@ -1408,6 +1408,98 @@ mod tests {
         assert!(error.to_string().contains("between 0 and 100"), "{error}");
     }
 
+    /// The GPU memory view counts only the GPU tables that set their own
+    /// margin, and its local-inference flag follows `[inference_local]
+    /// enabled`.
+    #[test]
+    fn the_gpu_memory_view_counts_custom_margins_and_follows_local_inference() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let gpus = concat!(
+            "[inference_local.vram.gpu.\"GPU-1\"]\nmargin = 0.3\n",
+            "[inference_local.vram.gpu.\"GPU-2\"]\ncap_fraction = 0.5\n",
+            "[inference_local.vram.gpu.\"GPU-3\"]\n",
+            "[inference_local.vram.gpu.\"GPU-4\"]\nmargin = 0.1\ncap_fraction = 0.9\n",
+            "[inference_local.vram.gpu.\"CPU\"]\nmargin = 0.2\n",
+        );
+        fs::write(&config, format!("{}\n{gpus}", fixture())).unwrap();
+        let memory = load(root.path(), &config).unwrap().performance.gpu_memory;
+        assert!(memory.local_inference);
+        assert_eq!(memory.custom_gpus, 3, "GPU-1, GPU-4 and CPU set a margin");
+
+        let disabled = fixture().replace("[inference_local]\nenabled = true", "[inference_local]");
+        assert_ne!(
+            disabled,
+            fixture(),
+            "the shipped file enables local inference"
+        );
+        fs::write(&config, format!("{disabled}\n{gpus}")).unwrap();
+        let memory = load(root.path(), &config).unwrap().performance.gpu_memory;
+        assert!(!memory.local_inference);
+        assert_eq!(memory.custom_gpus, 3);
+    }
+
+    /// The `desktop.toml` an existing install was seeded with (the file is
+    /// create-once): the shipped file without the blocks this branch added.
+    fn seeded_before_vram_fixture() -> String {
+        let new = fixture();
+        let cut = |from: &str, to: &str| (new.find(from).unwrap(), new.find(to).unwrap());
+        let (a, b) = cut("# How many models may load", "[inference_local.python_env]");
+        let (c, d) = cut("# How much of each GPU", "# Backend video transcoding");
+        let old = format!("{}{}{}", &new[..a], &new[b..c], &new[d..]);
+        assert!(!old.contains("[inference_local.vram]"));
+        old
+    }
+
+    /// An upgraded install has no `[inference_local.vram]` table: a custom
+    /// margin creates it in place, and the accelerator setup saves around it.
+    #[test]
+    fn an_upgraded_config_takes_a_gpu_margin_and_an_accelerator() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = seeded_before_vram_fixture().replace(
+            "${PANOPTIKON_ACCELERATOR:-auto}",
+            "${PK_TEST_ACC_UPGRADE:-auto}",
+        );
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert!(current.performance.gpu_memory.margin.is_none());
+        assert!(current.managed_python);
+        assert_eq!(current.accelerator.value, "auto");
+
+        let mut update = unchanged_update(&current);
+        update.performance.gpu_margin = Some(0.25);
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        assert_eq!(
+            saved.performance.gpu_memory.margin.as_ref().unwrap().value,
+            0.25
+        );
+        let text = fs::read_to_string(&config).unwrap();
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            lookup(&parsed, &GPU_MARGIN_PATH).and_then(toml::Value::as_float),
+            Some(0.25)
+        );
+        // Comments and the rest of the user's file survive.
+        assert!(
+            text.starts_with("# Panoptikon Server configuration"),
+            "{text}"
+        );
+        assert!(text.contains("accelerator = \"${PK_TEST_ACC_UPGRADE:-auto}\""));
+
+        let saved = save_accelerator(root.path(), &config, &saved.revision, "cpu", "").unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+        assert_eq!(
+            saved.performance.gpu_memory.margin.as_ref().unwrap().value,
+            0.25
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(root.path().join(".env")).unwrap(),
+            "PK_TEST_ACC_UPGRADE=\"cpu\"\n"
+        );
+    }
+
     #[test]
     fn a_written_gpu_margin_is_kept_unless_changed() {
         let root = tempfile::tempdir().unwrap();

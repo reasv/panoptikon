@@ -53,23 +53,13 @@ jobs:
         with:
           version: "0.11.28"
 
-      # tauri-build requires the sidecar and, on macOS, the framework dylib
-      # to exist; release.yml stages the real ones.
-      - name: Stage placeholder Desktop resources
-        run: |
-          set -euo pipefail
-          ext=""; if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
-          mkdir -p panoptikon-desktop/src-tauri/binaries panoptikon-desktop/src-tauri/resources/pdfium
-          touch "panoptikon-desktop/src-tauri/binaries/panoptikon-${{ matrix.triple }}${ext}"
-          touch panoptikon-desktop/src-tauri/resources/pdfium/libpdfium.dylib
-
       - name: Check
         id: check
         run: cargo check --workspace --all-targets --features panoptikon/bundled
 
       - name: Platform tests
         if: ${{ !cancelled() && steps.check.outcome == 'success' }}
-        run: cargo test -p panoptikon --bin panoptikon -- ownership inferio::mps inferio::cpu inferio::ledger::tests::host_ram host_paths probe_dispatches_on case_drifted walkers_casing non_utf8_database
+        run: cargo test -p panoptikon --bin panoptikon -- ownership inferio::mps inferio::cpu inferio::ledger::tests::host_ram host_paths probe_dispatches_on case_drifted walkers_casing non_utf8_database render_html_screenshot
 
       - name: Worker tests
         if: ${{ !cancelled() }}

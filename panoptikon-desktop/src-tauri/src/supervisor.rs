@@ -511,13 +511,20 @@ async fn wait_for_readiness(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()?;
-    let deadline = Instant::now() + Duration::from_secs(if explicit_setup { 3600 } else { 180 });
+    let started = Instant::now();
     let gateway = format!("http://127.0.0.1:{port}/api/client-config");
     let ui = format!("http://127.0.0.1:{port}/search");
     let mut delay = Duration::from_millis(150);
     let mut gateway_seen = false;
     loop {
-        if Instant::now() >= deadline {
+        // The Server binds only after setup, so an automatic first-run setup
+        // reported in its output gets the explicit setup's deadline too.
+        let setup = explicit_setup
+            || app
+                .state::<crate::RuntimeState>()
+                .automated_setup_seen
+                .load(Ordering::Acquire);
+        if started.elapsed() >= readiness_deadline(setup) {
             bail!("Server readiness timed out on port {port}");
         }
         let child_is_running = app
@@ -572,6 +579,12 @@ async fn wait_for_readiness(
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(2));
     }
+}
+
+/// How long a start may take to serve the UI: an hour once Python setup runs
+/// (it downloads several GB before the Server binds), else three minutes.
+fn readiness_deadline(setup: bool) -> Duration {
+    Duration::from_secs(if setup { 3600 } else { 180 })
 }
 
 fn client_config_is_desktop_managed(value: &serde_json::Value) -> bool {
@@ -673,6 +686,14 @@ mod tests {
         assert_eq!(args[1], paths.server_root.as_os_str());
         assert_eq!(args[3], OsString::from("config/server/desktop-dev.toml"));
         assert_eq!(args[5], OsString::from("--desktop-managed"));
+    }
+
+    /// A first-run automatic setup downloads several GB before the Server
+    /// binds; three minutes declared such a start failed while it worked.
+    #[test]
+    fn a_start_running_setup_gets_the_setup_deadline() {
+        assert_eq!(readiness_deadline(false), Duration::from_secs(180));
+        assert_eq!(readiness_deadline(true), Duration::from_secs(3600));
     }
 
     /// PDFium uses Tauri's signed Frameworks location on macOS and its
