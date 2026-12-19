@@ -69,7 +69,12 @@ class DoctrModel(InferenceModel):
         # Undecodable payloads are excluded before the batch is assembled and
         # come back as error slots (docs/inferio-worker-protocol.md).
         images, kept, slots = decode_image_inputs(inputs, what="OCR")
-        image_inputs: List[np.ndarray] = [np.array(image) for image in images]
+        # Each decoded image is dropped as it is copied into its array, so the
+        # pages are not held twice through the model call.
+        images.reverse()
+        image_inputs: List[np.ndarray] = []
+        while images:
+            image_inputs.append(np.array(images.pop()))
 
         pages = run_with_oom_retry(
             lambda chunk: list(self.model(list(chunk)).pages), image_inputs

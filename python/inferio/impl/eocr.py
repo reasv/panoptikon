@@ -292,7 +292,12 @@ class EasyOCRModel(InferenceModel):
                 if param in first_config:
                     batch_params[param] = first_config[param]
 
-        raw_images: List[np.ndarray] = [np.array(image) for image in images]
+        # Each decoded image is dropped as it is copied into its array, so the
+        # pages are not held twice through the model calls.
+        images.reverse()
+        raw_images: List[np.ndarray] = []
+        while images:
+            raw_images.append(np.array(images.pop()))
 
         use_batched = self.enable_batching and len(raw_images) > 1
 

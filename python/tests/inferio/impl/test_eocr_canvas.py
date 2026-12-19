@@ -114,7 +114,7 @@ def test_fit_to_canvas_matches_the_detectors_own_arithmetic():
     assert len({image.shape for image in padded}) == 1, "one common size"
     for image in padded:
         assert image.shape[0] * image.shape[1] <= CANVAS_PIXELS
-    # What it used to be: the scan padded to the sheet's raw 8000x6000.
+    # Even the padded scan stays well below the sheet's raw 8000x6000.
     assert padded[0].shape[0] * padded[0].shape[1] < SHEET[0] * SHEET[1] / 7
 
 
@@ -200,9 +200,8 @@ def test_recognition_crops_come_from_the_raw_image():
 
 
 def test_each_easyocr_parameter_goes_to_exactly_one_call():
-    """The batched path routes what `readtext_batched` used to, so a parameter
-    belongs to exactly one call — and the detector must not be left to filter
-    by a raw-pixel `min_size`."""
+    """Each parameter belongs to either detection or recognition. The model
+    applies `min_size` in original image pixels after detection."""
     assert not (DETECT_PARAMS & RECOGNIZE_PARAMS)
     model = stubbed(canvas_size=256)
     model.predict(
