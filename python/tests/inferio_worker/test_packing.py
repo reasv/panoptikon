@@ -3591,14 +3591,33 @@ def test_metal_packs_dense_text_at_the_padded_length(limit):
     assert [m["units"] for m in payload["measurements"]] == [400, 360]
 
 
-def test_off_a_mac_the_input_limit_compares_the_hosts_byte_price(fake_torch):
-    """The host prices tokens by bytes and so does its `max_input_units` off
-    a Mac: the processed-length refinement is Metal's only. 411 bytes are
-    102 tokens and run; 1211 are 302, over 200, and are refused."""
+def test_a_cuda_worker_packs_dense_text_at_the_processed_length(fake_torch):
+    """Digits tokenize at about one token per byte, so a byte price of 103
+    can run as 400 tokens. Priced by bytes, all three share one batch padded
+    to 1,200 tokens against a budget of 500."""
 
     class Counted(Recorder):
         def processed_tokens(self, inputs):
-            return [400 for _ in inputs]
+            return [180, 400, 180]
+
+    model = Counted()
+    inputs = [PredictionInput(data={"text": c * 400}) for c in "abc"]
+    payload = packing.run_window(
+        model, inputs,
+        grant(unit_budget=500, unit="token", aggregation="max-times-count"),
+    )
+    assert model.batches == [[inputs[1]], [inputs[0], inputs[2]]]
+    assert [m["units"] for m in payload["measurements"]] == [400, 360]
+
+
+def test_off_a_mac_the_input_limit_compares_the_processed_length(fake_torch):
+    """`max_input_units` off a Mac is the host RAM room, in the units the
+    worker measured. 400 bytes count 150 tokens and run; 1,200 bytes count
+    400, over 200, and are refused."""
+
+    class Counted(Recorder):
+        def processed_tokens(self, inputs):
+            return [150, 400]
 
     model = Counted()
     inputs = [PredictionInput(data={"text": "x" * n}) for n in (400, 1_200)]
@@ -3612,9 +3631,47 @@ def test_off_a_mac_the_input_limit_compares_the_hosts_byte_price(fake_torch):
     assert refused["class"] == "transient"
     assert refused["message"].startswith(
         "This input is too large for the available host RAM. Estimated size "
-        "in tokens is 302, with room for 200."
+        "in tokens is 400, with room for 200."
     )
-    assert [m["units"] for m in payload["measurements"]] == [102]
+    assert [m["units"] for m in payload["measurements"]] == [150]
+
+
+@pytest.mark.parametrize(
+    "counter",
+    [None, RuntimeError("private input"), [400]],
+    ids=["absent", "raises", "short"],
+)
+def test_without_a_usable_count_a_cuda_worker_keeps_the_byte_price(
+    fake_torch, monkeypatch, caplog, counter
+):
+    """An impl with no counter (sentence-transformers) is priced by bytes,
+    as before. A counter that fails is warned about once per process."""
+    monkeypatch.setattr(packing, "_token_count_warned", False)
+
+    class Model(Recorder):
+        pass
+
+    if counter is not None:
+        def processed_tokens(self, inputs):
+            if isinstance(counter, Exception):
+                raise counter
+            return counter
+
+        Model.processed_tokens = processed_tokens
+
+    inputs = [PredictionInput(data={"text": "x" * 400}) for _ in range(2)]
+    with caplog.at_level(logging.WARNING, logger=packing.logger.name):
+        for _ in range(2):
+            model = Model()
+            payload = packing.run_window(
+                model, inputs,
+                grant(unit_budget=500, unit="token", aggregation="max-times-count"),
+            )
+            assert model.batches == [inputs]
+            assert [m["units"] for m in payload["measurements"]] == [204]
+    warned = [r for r in caplog.records if "token count" in r.getMessage()]
+    assert len(warned) == (0 if counter is None else 1)
+    assert "private input" not in caplog.text
 
 
 # --- Grant fields `fixed_allocated_mb` and `device_reserve_mb` ---

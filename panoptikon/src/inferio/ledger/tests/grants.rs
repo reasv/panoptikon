@@ -42,6 +42,52 @@ fn an_indivisible_input_increases_the_reservation_but_not_the_packing_target() {
     assert_eq!(ledger.headroom_mb(GPU), before);
 }
 
+/// The worker prices text at its processed length on CUDA too, so a lone
+/// dense input can fill the model's token cap. Its reservation must cover
+/// that, as on Metal, without moving the packing target.
+#[test]
+fn a_dense_text_input_is_booked_at_the_token_cap_on_a_discrete_gpu() {
+    let ledger = ledger(100_000, no_margin());
+    let handle = loaded(Some(1_000), Some(0));
+    let cost = CostDimension {
+        unit: CostUnit::Token,
+        aggregation: Some(CostAggregation::MaxTimesCount),
+        max_tokens: Some(256),
+        ..item_cost(4)
+    };
+    let admission = ledger
+        .register_worker("g/text", cost, &handle, None)
+        .unwrap();
+    push_memory(&handle, 90_000, 0);
+    for units in [4, 8, 16, 32] {
+        measured_window(&handle, &admission, units);
+    }
+    let booked = |largest| {
+        let token = admission
+            .request_grant_byte_bound(
+                WindowUnits {
+                    total: 256,
+                    largest,
+                },
+                None,
+                1,
+                0,
+                false,
+            )
+            .unwrap();
+        (token.grant().unit_budget, token.grant().mb)
+    };
+    let (budget, _) = booked(1);
+    assert!(
+        budget < 256,
+        "the packing target stays below the cap: {budget}"
+    );
+    // 56 byte-priced tokens of digits plus the prompt can fill all 256
+    // positions.
+    assert_eq!(booked(56), booked(256));
+    assert!(booked(56).1 > booked(1).1);
+}
+
 /// Every grant states the model's per-item pixel canvas, from the cost
 /// dimension resolved at load.
 #[test]

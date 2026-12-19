@@ -827,26 +827,50 @@ def executed_clamp(
     return clamped
 
 
-def _metal_token_units(
+_token_count_warned = False
+
+
+def _processed_token_units(
     instance: Any, inputs: Sequence[Any], units: list[int]
 ) -> list[int]:
-    """Raise byte estimates to the processed length for dense text. Use
-    the same price for packing and learning. Measuring a 3,600-token peak
-    as 900 tokens can make a repeat of that very input look too large."""
+    """Raise byte estimates to the impl's processed length on every device.
+    Dense text (digits, OCR noise, markup) can cost one token per byte, and
+    padding multiplies the miss by the batch's item count. Use the same
+    price for packing and learning: measuring a 3,600-token peak as 900
+    tokens can make a repeat of that very input look too large. Never below
+    the byte estimate, so no batch costs fewer units than in byte-priced
+    fits. An impl without `processed_tokens` keeps the byte estimate."""
     counter = getattr(instance, "processed_tokens", None)
     if not callable(counter):
         return units
     try:
         counts = list(counter(inputs))
     except Exception as exc:
-        logger.debug("processed token count failed: %s", exc)
+        _warn_token_count_once(f"raised {type(exc).__name__}")
         return units
     if len(counts) != len(units):
+        _warn_token_count_once(
+            f"returned {len(counts)} counts for {len(units)} inputs"
+        )
         return units
     return [
         max(price, _positive_int(count) or 0)
         for price, count in zip(units, counts)
     ]
+
+
+def _warn_token_count_once(problem: str) -> None:
+    """Warn once per process that dense text is priced by bytes again."""
+    global _token_count_warned
+    if _token_count_warned:
+        logger.debug("processed token count failed: %s", problem)
+        return
+    _token_count_warned = True
+    logger.warning(
+        "the impl's processed token count %s; pricing these inputs by bytes, "
+        "which can undercount dense text such as digits by up to 4x",
+        problem,
+    )
 
 
 def _raw_token_units(inputs: Sequence[Any]) -> list[int]:
@@ -1318,12 +1342,12 @@ def _input_slots(
 ) -> tuple[list[int], list[int], list[Any]]:
     """One input may exceed the packing target. A fitted per-input limit
     instead describes what fits alone. Keep each refusal in its original
-    output slot and leave it out of the measured work. Only Metal raises
-    the host's byte estimate to the processed token length."""
+    output slot and leave it out of the measured work. A token price is
+    raised to the impl's processed length where it reports one."""
     outputs: list[Any] = [None] * len(inputs)
     on_mac = memory.device_kind() == "mps"
-    if unit == "token" and on_mac:
-        units = _metal_token_units(instance, inputs, units)
+    if unit == "token":
+        units = _processed_token_units(instance, inputs, units)
     pending = []
     for index, price in enumerate(units):
         if limit is not None and price > limit:

@@ -364,14 +364,13 @@ impl VramLedger {
             // Packing still obeys every cut. A long input runs alone,
             // so price it without loosening the budget for smaller items.
             let mut largest = window_units.largest;
-            if state.metal_allocator
-                && gpu != cpu::DEVICE_KEY
-                && entry.unit == CostUnit::Token
+            if entry.unit == CostUnit::Token
                 && let Some(cap) = entry.max_tokens
             {
-                // Only the worker has the tokenizer. Dense OCR can cost one
-                // token per byte. Allow for the prompt (20 tokens for Qwen),
-                // byte rounding and the worker's 64-token padding step.
+                // Only the worker has the tokenizer, and it packs text at
+                // its processed length on every device. Dense OCR can cost
+                // one token per byte. Allow for the prompt (20 tokens for
+                // Qwen), byte rounding and the worker's 64-token padding step.
                 let cap = u64::from(cap);
                 let bytes = largest.min(cap) * crate::inferio::dispatch::BYTES_PER_TOKEN;
                 largest = (bytes + 32).next_multiple_of(64).min(cap);

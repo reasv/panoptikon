@@ -9,6 +9,7 @@ from inferio.impl.utils import (
     clear_cache,
     get_device,
     load_image_or_slot,
+    run_with_oom_retry,
     select_dtype,
     serialize_array,
 )
@@ -92,6 +93,9 @@ class Qwen3VLEmbeddingModel(InferenceModel):
 
         self._model_loaded: bool = False
         self.embedder = None
+        # Halve a padded batch on OOM, as the other impls do. Metal keeps
+        # its separately qualified behaviour: the window fails.
+        self._halve_on_oom: bool = False
 
     @classmethod
     def name(cls) -> str:
@@ -121,6 +125,7 @@ class Qwen3VLEmbeddingModel(InferenceModel):
             attn_implementation=attention,
             **(self.init_args or {}),
         )
+        self._halve_on_oom = device.type != "mps"
         self._model_loaded = True
 
     def predict(self, inputs: Sequence[PredictionInput]) -> Sequence[Union[bytes, dict, list, str]]:
@@ -168,20 +173,32 @@ class Qwen3VLEmbeddingModel(InferenceModel):
             payloads.append(payload)
             kept.append(idx)
 
-        results: List[bytes] = []
-        if payloads:
-            embeddings = self.embedder.process(payloads)
+        embedder = self.embedder
+
+        def embed(chunk: List[dict]) -> List[bytes]:
+            embeddings = embedder.process(chunk)
             # numpy has no bf16: cast before converting.
             embeddings_np = embeddings.detach().float().cpu().numpy()
-            results = [
-                serialize_array(embeddings_np[i]) for i in range(len(payloads))
-            ]
+            return [serialize_array(row) for row in embeddings_np]
+
+        results: List[bytes] = []
+        if payloads:
+            # One dense text pads every neighbour to its length. Halving
+            # turns an OOM into smaller calls; the worker reports it as a
+            # negative sample and caps the rest of the window.
+            results = (
+                run_with_oom_retry(embed, payloads, logger=logger)
+                if self._halve_on_oom
+                else embed(payloads)
+            )
         return assemble_slots(len(inputs), kept, results, slots)
 
     def processed_tokens(self, inputs: Sequence[PredictionInput]) -> List[int | None]:
-        """Each text-only input's sequence length after the chat template and
-        truncation, or None. Byte prices undercount dense text (digits, OCR
-        noise, markup) by up to 4x. Metal uses this to bound padded batches."""
+        """Each text-only input's sequence length after the chat template,
+        truncation and Metal's 64-token padding step, or None. Byte prices
+        undercount dense text (digits, OCR noise, markup) by up to 4x. The
+        worker uses this on every device to bound padded batches. Keep the
+        tokenizer arguments aligned with `Qwen3VLEmbedder._preprocess_inputs`."""
         embedder = self.embedder
         lengths: List[int | None] = [None] * len(inputs)
         if embedder is None:

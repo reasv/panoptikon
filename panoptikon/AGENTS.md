@@ -404,11 +404,17 @@ Behavior (important)
     batches when updating transformers. Pure text uses right padding in
     64-token steps to limit the number of Metal graphs retained by the
     worker. Keep the prompt, truncation and padding in `processed_tokens`
-    aligned with the processor. For Metal token windows the worker takes
-    the larger of that count and the byte estimate for admission, packing
-    and measurements. Pricing the same peak at a smaller number of units
-    can make the next identical input look too expensive. On the host
-    reserve for a dense single input up to the configured token cap.
+    aligned with the processor. For token windows on every device the
+    worker takes the larger of that count and the byte estimate for
+    admission, packing and measurements. Never let it fall below the byte
+    estimate: a batch then never costs fewer units than in stored byte-unit
+    fits (design doc, after "text epoch 5"). Pricing the same peak at a
+    smaller number of units can make the next identical input look too
+    expensive. Impls without the method
+    keep the byte estimate. On the host reserve for a dense single input
+    up to the configured token cap on every device. Keep the byte-based
+    window target. Qwen3-VL wraps `process` in `run_with_oom_retry`
+    off Metal only.
   - For discrete GPUs, `oom_class.host_ram` and `INFERENCE_OOM_HOST_RAM:`
     trigger a temporary item cap in `ledger/grants.rs`. Preserve independent
     GPU negatives. CPU, MPS and unified AMD devices price RAM directly.

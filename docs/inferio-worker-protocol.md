@@ -653,17 +653,39 @@ RAM elsewhere. It never runs and contributes no measurement. A refusal of every
 input returns the aligned errors and an empty measurement list. Older
 workers ignore the field. The estimate can still miss a peak.
 
-On Metal, the server reserves extra room for a single dense text input
-when the registry specifies a token cap. Only there can the worker
-refine the byte estimate, using an implementation's `processed_tokens(inputs)`
-method; elsewhere the limit is compared with the host's own byte price.
-Each returned count includes the prompt, truncation and padding. A
-missing count leaves the estimate unchanged. The larger value governs
-the single-input check, padded batch size and measurements, including
-measurements before a fit exists. Qwen3-VL counts text-only inputs this
-way and pads them on the right in steps of 64 when the context size
-permits it. The padding mask keeps these extra positions out of the
-embedding. Mixed image and text inputs keep the original price.
+The server reserves extra room for a single dense text input
+when the registry specifies a token cap. On every device the worker
+refines the byte estimate of a `token` input with an implementation's
+`processed_tokens(inputs)` method, where it has one. Each returned
+count includes the prompt, truncation and padding. A missing count
+leaves the estimate unchanged; a method that raises or returns the
+wrong number of counts leaves every estimate unchanged and logs one
+warning per process. The larger value governs the single-input check,
+padded batch size and measurements, including measurements before a fit
+exists. The price never falls below the byte estimate, so a batch
+priced before the change costs at least as many units now (see the
+design note on epochs).
+Qwen3-VL counts text-only inputs this way. On Metal it pads them on
+the right in steps of 64 when the context size permits it; elsewhere
+the count is the unpadded length and the batch pads to its longest
+member, as `max-times-count` prices it. The padding mask keeps padded
+positions out of the embedding. Mixed image and text inputs keep the
+original price. Implementations without the method, such as
+`sentence_transformers`, keep the byte estimate and pay no tokenizer
+pass.
+
+The server sizes the window by bytes. For the largest single input
+it allows one token per byte plus 32 tokens for the prompt and rounding,
+rounded up to a multiple of 64 and limited by the model's token cap.
+That allowance increases the reservation without increasing the packing
+target. The worker runs an input that exceeds the target alone.
+
+Qwen3-VL embedding halves a call that runs out of memory through
+`inferio.impl.utils.run_with_oom_retry` on CUDA, ROCm and CPU. The
+worker reports the absorbed failure as a negative sample and caps the
+rest of the window at the chunk that ran. One input that still fails
+raises `INFERENCE_OOM_BATCH_SIZE_1:`. On Metal a failed call still
+fails the window.
 
 `ok` payloads:
 

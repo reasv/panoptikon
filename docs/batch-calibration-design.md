@@ -1154,13 +1154,16 @@ Under auto:
   bounds the next window just as hard.
 - **Window estimates include the largest input.** At enqueue the dispatcher
   reads image headers, estimates tokens from bytes and uses a fixed allowance
-  for audio. It sums the estimates to size the window, including for
-  `max-times-count` where the worker has yet to form batches. The worker
-  packs up to its unit budget but runs an oversized input by itself. Price
-  the reservation at the larger of that budget and the largest input, within
-  the device share and the host RAM ceiling. This protects peers without
-  increasing how many smaller items the worker can combine. A single input
-  can still exceed the available memory or cost more than estimated.
+  for audio. The worker can raise a token estimate to the impl's processed
+  length (`processed_tokens`), never lower it. The dispatcher sums the
+  estimates to size the window, including for `max-times-count` where
+  the worker has yet to form batches. The worker packs up to its unit
+  budget but runs an oversized input by itself. Price the reservation at
+  the larger of that budget and the largest input, within the device share
+  and the host RAM ceiling. With a token cap, allow one token per byte
+  plus prompt and rounding for that single input, up to the cap. This
+  protects peers without changing the packing target for smaller inputs. A single input can still exceed
+  the available memory or cost more than estimated.
 - **The user cap travels per request.** Windows are partitioned by cap
   value — capped jobs are the exception under auto, so mixed-cap queues
   are rare and the partition costs nothing — and the worker enforces the
@@ -2946,6 +2949,19 @@ This limits the scores for one call. The rest of the model, intermediate
 buffers and allocator caches still count toward the observed peak. Image
 epoch 4 and text epoch 5 invalidate older fits. The shipped CUDA rows
 retain their measurements because that path is unchanged.
+
+The worker prices Qwen3-VL text at the larger of its processed token
+count and the byte estimate on every device, not only on Metal. Before
+this, a CUDA batch of short English texts beside one text of digits
+priced near the 21,000-unit seed could pad to about 65,000 tokens and
+fail. Stored and shipped fits keep epoch 5. A new price is never below
+the old one, so a learned unit budget never admits more text than it
+did. A slope measured on text with at least one token per 4 bytes is an
+upper bound. A slope measured on English prose, where the byte estimate
+runs about 5-10 % above the processed count, can under-predict dense
+text by that fraction, against about 3-4x before. A bump to epoch 6
+would remove that residual at the cost of every stored and shipped fit,
+including the Metal ones already measured at these prices.
 
 An ID that changes its group's `unit` stops inheriting `seed_units`,
 `opening_units`, `canvas_pixels`, `tile_grid` and `max_tokens`. A changed

@@ -693,10 +693,20 @@ calculating how many items still fit. It always tries at least one item.
 If a model recovers from an allocation failure by processing smaller chunks,
 Auto uses the reported smaller chunk size as a cap for the rest of that
 window. The next window follows the server's updated memory budget.
+The Qwen3-VL embedding models recover this way on CUDA, ROCm and CPU.
 
 Auto allows for the largest input when reserving memory for a batch.
 A long document or large image can still exceed the available memory
 even if processed alone.
+
+Token-priced text models are sized by one token per 4 bytes of text.
+Digits, OCR noise and markup can use up to one token per byte, and a
+batch pads every text to its longest one. On every device the worker
+counts the actual tokens of each Qwen3-VL text, including its prompt,
+and uses the larger of the two numbers when building batches. Other
+text models use the byte estimate. Where the model specifies a token
+limit, Auto reserves extra room for a single dense text up to that
+limit without increasing the batch size.
 
 If another application needs memory on a discrete GPU, Auto can ask a
 worker to return cached memory before starting the next batch. When an
@@ -735,8 +745,8 @@ matching profile still uses an estimate. M3 Macs include measured load
 sizes for the 2B and 8B Qwen3-VL embedding models. On Metal, those models
 compute large attention matrices in smaller pieces. This can take more
 time on long texts but keeps the full context. For text alone, the
-worker counts tokens before batching and pads similar lengths to a
-common size. This reduces the memory macOS retains as text lengths vary.
+worker pads similar token counts to a common size. This reduces the
+memory macOS retains as text lengths vary.
 When Auto can estimate the memory cost of a text or image on Metal,
 it skips an input that would be too large even on its own. Other inputs
 can still run. If a file needs several inputs, a transient refusal leaves
