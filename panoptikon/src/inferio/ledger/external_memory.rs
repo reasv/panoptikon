@@ -395,12 +395,7 @@ impl VramLedger {
         let ledger = Arc::clone(self);
         let probed = gpu.clone();
         let handle = tokio::task::spawn_blocking(move || {
-            let guard = ProbeGuard::new(&ledger, &probed);
-            // One snapshot of every GPU, so readings share one instant.
-            let gpus = ledger.run_memory_query(&probed);
-            let source = ledger.memory_query_for(&probed).free_source();
-            ledger.record_external_probe(&probed, gpus, source);
-            guard.settled();
+            ledger.probe_now(&probed);
         });
         // A task that never ran runs no guard, so the join is watched.
         let ledger = Arc::clone(self);
@@ -418,14 +413,15 @@ impl VramLedger {
     /// cheap read, unlike a GPU driver query. Only when [`may_probe`];
     /// otherwise [`Self::record_paging_free_locked`].
     pub(super) fn refresh_host_ram_now(&self, device: &str) {
-        let due = self.lock().gpus.get(device).is_some_and(may_probe);
-        if !due || !self.probes_the_host() {
-            Self::record_paging_free_locked(&mut self.lock(), device);
+        let can_probe = self.probes_the_host();
+        let mut state = self.lock();
+        if !can_probe || !state.gpus.get(device).is_some_and(may_probe) {
+            Self::record_paging_free_locked(&mut state, device);
             return;
         }
-        let gpus = self.run_memory_query(device);
-        let source = self.memory_query_for(device).free_source();
-        self.record_external_probe(device, gpus, source);
+        state.gpus.get_mut(device).expect("present").refreshing = true;
+        drop(state);
+        self.probe_now(device);
     }
 
     /// While a Mac pages, record `device`'s stored reading again at the
@@ -549,8 +545,9 @@ impl VramLedger {
         self.await_probe(gpu).await;
     }
 
-    /// Recheck a retained pool at the idle trim threshold. A desktop app
-    /// can claim several GiB before the normal 10 s probe interval elapses.
+    /// Recheck a stale reading before an idle replica resumes. A retained
+    /// pool warrants the earlier trim threshold because a desktop app can
+    /// claim several GiB before the normal 10 s probe interval elapses.
     pub(super) async fn refresh_external_for_idle_resume(self: &Arc<Self>, worker: WorkerId) {
         if !self.probes_the_host() {
             return;
@@ -564,16 +561,19 @@ impl VramLedger {
             let Some(entry) = state.workers.get(&worker) else {
                 return;
             };
-            if !entry.grants.is_empty() || entry.reusable_pool_mb() < TRIM_SLACK_MB {
+            if !entry.grants.is_empty() || entry.gpu == cpu::DEVICE_KEY {
                 return;
             }
-            let gpu = entry.gpu.clone(); // CPU workers have no reusable pool.
+            let max_age = if entry.reusable_pool_mb() >= TRIM_SLACK_MB {
+                IDLE_BEFORE_TRIM
+            } else {
+                EXTERNAL_SAMPLE_MAX_AGE
+            };
+            let gpu = entry.gpu.clone();
             let Some(gpu_ledger) = state.gpus.get_mut(&gpu) else {
                 return;
             };
-            if gpu_ledger.unified_ram_mb.is_some()
-                || !refresh_due_after(gpu_ledger, IDLE_BEFORE_TRIM)
-            {
+            if gpu_ledger.unified_ram_mb.is_some() || !refresh_due_after(gpu_ledger, max_age) {
                 return;
             }
             let age_ms = gpu_ledger
@@ -587,9 +587,36 @@ impl VramLedger {
             worker,
             gpu = %gpu,
             sample_age_ms = ?age_ms,
-            "probing the host for this GPU's free memory before an idle \
-             replica holding pool resumes"
+            "probing the host for this GPU's free memory before an idle replica resumes"
         );
+        self.await_probe(&gpu).await;
+    }
+
+    /// A material release missing from a private card's free counter
+    /// could be driver lag or a new external tenant. Never infer that
+    /// those bytes are free. Consult the driver once, subject to backoff.
+    pub(super) async fn refresh_after_trim(self: &Arc<Self>, worker: WorkerId) {
+        if !self.probes_the_host() {
+            return;
+        }
+        let gpu = {
+            let mut state = self.lock();
+            let Some(entry) = state.workers.get(&worker) else {
+                return;
+            };
+            if entry.gpu == cpu::DEVICE_KEY || state.metal_allocator {
+                return;
+            }
+            let gpu = entry.gpu.clone();
+            let Some(device) = state.gpus.get_mut(&gpu) else {
+                return;
+            };
+            if device.unified_ram_mb.is_some() || !may_probe(device) {
+                return;
+            }
+            device.refreshing = true;
+            gpu
+        };
         self.await_probe(&gpu).await;
     }
 
@@ -599,11 +626,7 @@ impl VramLedger {
         let ledger = Arc::clone(self);
         let probed = gpu.to_owned();
         let probe = move || {
-            let guard = ProbeGuard::new(&ledger, &probed);
-            let gpus = ledger.run_memory_query(&probed);
-            let source = ledger.memory_query_for(&probed).free_source();
-            ledger.record_external_probe(&probed, gpus, source);
-            guard.settled();
+            ledger.probe_now(&probed);
         };
         if tokio::runtime::Handle::try_current().is_err() {
             // No runtime (a synchronous test): probe inline.
@@ -660,10 +683,45 @@ impl VramLedger {
         self.memory_query_for(device).run()
     }
 
+    /// Sample RAM-side residents with host free memory. A live reading
+    /// can include a sibling's in-flight growth or release, so netting it
+    /// against that worker's previous batch would count the change twice.
+    /// Stamp *before* reading. A batch that settles while the probe runs
+    /// must win over the older observation even if this lock is taken last.
+    fn probe_now(&self, gpu: &str) {
+        let guard = ProbeGuard::new(self, gpu);
+        let at = Instant::now();
+        let mut live = Vec::new();
+        if gpu == cpu::DEVICE_KEY {
+            let workers: Vec<_> = self
+                .lock()
+                .workers
+                .iter()
+                .filter(|(_, entry)| entry.has_ram_side())
+                .filter_map(|(&id, entry)| Some((id, entry.ram_pid?)))
+                .collect();
+            for (id, pid) in workers {
+                if let Some(rss) = cpu::process_rss_mb(pid) {
+                    live.push((id, rss));
+                }
+            }
+        }
+        let gpus = self.run_memory_query(gpu);
+        let source = self.memory_query_for(gpu).free_source();
+        self.record_external_probe(gpu, gpus, source, at, &live);
+        guard.settled();
+    }
+
     /// Record a host probe's answer for every GPU it enumerated, and settle
     /// the in-flight flag and failure backoff of `gpu`, the one it ran for.
-    fn record_external_probe(&self, gpu: &str, gpus: Option<Vec<GpuMemory>>, source: &str) {
-        let at = Instant::now();
+    pub(super) fn record_external_probe(
+        &self,
+        gpu: &str,
+        gpus: Option<Vec<GpuMemory>>,
+        source: &str,
+        at: Instant,
+        live: &[(WorkerId, u64)],
+    ) {
         let mut state = self.lock();
         let mut answered = false;
         let mut refreshed = Vec::new();
@@ -676,6 +734,17 @@ impl VramLedger {
             if let Some((free_mb, probe_total_mb, gtt)) = found {
                 if uuid == gpu {
                     answered = true;
+                }
+                // A report may have completed while we were reading. Even
+                // an unchanged RSS can leave an older free observation
+                // stale. Keep the two sides of the snapshot together.
+                if uuid == cpu::DEVICE_KEY
+                    && state
+                        .workers
+                        .values()
+                        .any(|entry| entry.has_ram_side() && entry.ram_seen_at >= at)
+                {
+                    continue;
                 }
                 let previous_age_ms = state
                     .gpus
@@ -699,14 +768,24 @@ impl VramLedger {
                     }),
                     gtt,
                 );
-                let total_mb = state.gpus.get(&uuid).map_or(0, |gpu| gpu.total_mb);
-                let external_mb = self.external_locked(&state, &uuid).unwrap_or(0);
-                // The record may drop this reading; log whether it took.
+                // Only apply paired readings when their free sample won.
                 let recorded = state
                     .gpus
                     .get(&uuid)
                     .and_then(|gpu| gpu.free.as_ref())
                     .is_some_and(|sample| sample.at == at);
+                if recorded && uuid == cpu::DEVICE_KEY {
+                    for &(id, rss) in live {
+                        if let Some(entry) = state.workers.get_mut(&id)
+                            && entry.ram_seen_at < at
+                        {
+                            entry.ram_seen_at = at;
+                            entry.ram_live_mb = Some(rss);
+                        }
+                    }
+                }
+                let total_mb = state.gpus.get(&uuid).map_or(0, |gpu| gpu.total_mb);
+                let external_mb = self.external_locked(&state, &uuid).unwrap_or(0);
                 refreshed.push((
                     uuid,
                     free_mb,

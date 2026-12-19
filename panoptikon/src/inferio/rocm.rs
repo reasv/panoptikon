@@ -1,7 +1,8 @@
 //! ROCm GPU inventory and live VRAM, read from kernel sysfs.
 //!
-//! Assumes (untested on AMD hardware): ascending KFD topology node order is
-//! ROCr's agent order and therefore HIP's device index; a GPU is usable iff
+//! Assumes: ascending KFD topology node order is ROCr's agent order and
+//! therefore HIP's device index (matched on two identical `gfx1030` cards in
+//! the October 2026 field pass; untested on unequal GPUs); a GPU is usable iff
 //! its `/dev/dri/renderD<minor>` opens read-write. amd-smi/rocm-smi are not
 //! used because they enumerate in PCI order, which is not HIP's. Live memory
 //! comes from amdgpu's `mem_info_vram_{total,used}` (plus `gtt` on an APU)

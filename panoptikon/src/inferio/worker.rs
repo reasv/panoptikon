@@ -28,7 +28,8 @@
 //! - Graceful stop is the `unload` → terminate → kill ladder with the
 //!   deadlines from [`WorkerDeadlines`]. The child additionally sits under a
 //!   kill-on-close Job Object on Windows (with PR_SET_PDEATHSIG plus
-//!   process-group SIGKILL filling that role on Unix) and tokio
+//!   process-group SIGKILL filling that role on Unix, and on Linux the
+//!   worker's own group guard for helpers it started) and tokio
 //!   `kill_on_drop`, so neither a drop path nor gateway death itself can
 //!   leak a worker tree.
 
@@ -42,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use rmpv::Value;
+use rmpv::{Value, ValueRef};
 use serde_json::Value as JsonValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
@@ -65,6 +66,7 @@ const PROTOCOL_VERSION: u64 = 2;
 /// key ignores it; not a [`PROTOCOL_VERSION`] bump, which would break every
 /// older worker venv over an additive key.
 const BATCH_MEMORY_FRAMES_FIELD: &str = "batch_memory_frames";
+const REQUEST_RECEIPTS_FIELD: &str = "request_receipts";
 
 /// That frame's type: the in-flight request id and a memory sample.
 const MEMORY_FRAME_TYPE: &str = "memory";
@@ -93,7 +95,7 @@ pub(crate) fn estimate_input_bytes(input: &WorkerInput) -> usize {
         .as_ref()
         .map(|value| value.to_string().len())
         .unwrap_or(0);
-    let file = input.file.as_ref().map(Vec::len).unwrap_or(0);
+    let file = input.file.as_ref().map_or(0, |bytes| bytes.len());
     data + file + 64
 }
 
@@ -209,7 +211,10 @@ impl WorkerSpawnConfig {
 #[derive(Debug, Clone, Default)]
 pub struct WorkerInput {
     pub data: Option<JsonValue>,
-    pub file: Option<Vec<u8>>,
+    pub file: Option<axum::body::Bytes>,
+    /// Retain the HTTP body charge while the inputs are queued or executing,
+    /// even if the caller goes away or a dead replica hands them back.
+    pub(super) _body_permit: Option<Arc<tokio::sync::SemaphorePermit<'static>>>,
 }
 
 /// One entry of a `predict` response: msgpack bin stays bytes (serialized
@@ -362,8 +367,8 @@ pub struct BatchMeasurement {
     pub regrow_mb: Option<u64>,
     /// The release re-grown from: `"trim"`, `"shrink"`, `"growth"` or `"spill"`.
     pub regrow_after: Option<String>,
-    /// A CUDA or ROCm worker's resident set: its in-batch maximum, and after
-    /// the batch.
+    /// A CUDA or ROCm worker's resident set before, during and after a batch.
+    pub rss_before_mb: Option<u64>,
     pub peak_rss_mb: Option<u64>,
     pub rss_after_mb: Option<u64>,
 }
@@ -410,10 +415,32 @@ pub struct BatchSample {
     pub measurement: BatchMeasurement,
 }
 
+/// A packer attempt, announced before inference. It is never a measured
+/// batch and contributes no price or throughput sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BatchAttempt {
+    pub(super) units: u64,
+    pub(super) items: u32,
+}
+
+impl BatchAttempt {
+    fn parse(frame: &Value, input_count: usize) -> Option<Self> {
+        let map = map_get(frame.as_map()?, "memory")?.as_map()?;
+        let units = map_get(map, "next_batch_units")?.as_u64()?;
+        let items = u32::try_from(map_get(map, "next_batch_items")?.as_u64()?).ok()?;
+        (units > 0 && items > 0 && items as usize <= input_count).then_some(Self { units, items })
+    }
+}
+
 /// What a worker has told us about its memory, plus its spawn pin. Shared
 /// with the manager, which prices it; the dispatcher owns the [`Worker`].
 #[derive(Debug, Clone, Default)]
 pub struct WorkerTelemetry {
+    /// The Python process from the handshake (a launcher may be the child).
+    /// Used only for live RSS sampling, never for signalling or reaping.
+    pub(super) pid: Option<u32>,
+    /// Last attempted batch if the most recent predict failed.
+    pub(super) failed_batch: Option<BatchAttempt>,
     /// Resolved device pin, for operators; the ledger keys on the worker's
     /// own report.
     pub gpu: Option<String>,
@@ -547,18 +574,20 @@ impl fmt::Display for DeathAttribution {
 
 impl WorkerDeath {
     /// An external SIGKILL can be a kernel memory kill. Windows reports
-    /// STATUS_NO_MEMORY or STATUS_COMMITMENT_LIMIT instead.
+    /// STATUS_NO_MEMORY or STATUS_COMMITMENT_LIMIT instead. A MemoryError
+    /// outside the worker's request handler exits with code 4.
     pub(super) fn possible_memory_kill(&self) -> bool {
         !self.attribution.killed_by_gateway()
             && (self.signal == Some(9)
                 || self
                     .status
                     .and_then(|status| status.code())
-                    .is_some_and(|code| matches!(code as u32, 0xC000_0017 | 0xC000_012D)))
+                    .is_some_and(|code| matches!(code as u32, 4 | 0xC000_0017 | 0xC000_012D)))
     }
 
     fn status_text(&self) -> String {
         match self.status {
+            Some(status) if status.code() == Some(4) => format!("{status} (host RAM exhausted)"),
             Some(status) => status.to_string(),
             None => "still running (kill timed out)".to_owned(),
         }
@@ -653,16 +682,22 @@ pub struct Worker {
     /// keeps the spawn-time impl_class prefix for the worker's whole life
     /// (its identity — a pooled worker may serve any model of the family).
     label: String,
-    child: Child,
+    /// Taken only on drop, so an aborted task can still reap its child
+    /// before deleting anything in the worker's temporary directory.
+    child: Option<Child>,
+    scratch: Option<PathBuf>,
     /// Latched at spawn: the reap clears `Child::id()`.
     pid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr: Arc<Mutex<StderrTail>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
-    _job_guard: JobGuard,
+    job_guard: Option<JobGuard>,
     telemetry: TelemetryHandle,
     deadlines: WorkerDeadlines,
+    /// Negotiated on both sides. A bounded frame header earns one receipt
+    /// before the worker buffers the payload. Older workers send no receipts.
+    request_receipts: bool,
     /// Request ids are strictly increasing per worker (sanity checking only,
     /// per the protocol doc).
     next_id: u64,
@@ -696,6 +731,17 @@ enum FatalCause {
     ExitedIdle,
 }
 
+/// Asks `python -m inferio_worker` to arm its process-group guard
+/// (docs/inferio-worker-protocol.md, "Environment"). Consumed by the worker.
+const WORKER_GROUP_GUARD_ENV_VAR: &str = "PANOPTIKON_WORKER_GROUP_GUARD";
+
+/// Linux only, and never for a gateway that is PID 1 (a container without an
+/// init). Nothing there would reap the guard or the helpers it stops, and
+/// the container's end kills its whole PID namespace anyway.
+fn group_guard_wanted(gateway_pid: u32) -> bool {
+    cfg!(target_os = "linux") && gateway_pid != 1
+}
+
 /// The child command for one worker, with its environment
 /// (docs/inferio-worker-protocol.md, "Environment"). Exactly one visibility
 /// variable is written.
@@ -713,6 +759,15 @@ fn worker_command(cfg: &WorkerSpawnConfig, device: Option<&str>) -> Result<Comma
         .env("PYTHONIOENCODING", "utf-8")
         // Never valid for a venv interpreter; AppImage launchers export one.
         .env_remove("PYTHONHOME");
+    // The worker leads its own group (`detach_from_console`), so its entry
+    // point can arm the guard that kills that group once the worker is gone,
+    // even when no gateway code runs. Set before the model's env, which can
+    // still remove it. Never inherited.
+    if group_guard_wanted(std::process::id()) {
+        command.env(WORKER_GROUP_GUARD_ENV_VAR, "1");
+    } else {
+        command.env_remove(WORKER_GROUP_GUARD_ENV_VAR);
+    }
     if !cfg.pythonpath.is_empty() {
         let mut entries = cfg.pythonpath.clone();
         if let Some(existing) = env::var_os("PYTHONPATH") {
@@ -782,7 +837,89 @@ fn colliding_device_variables(cfg: &WorkerSpawnConfig, spec: &SpawnSpec) -> Vec<
     overrides
 }
 
+/// Prefer Python's effective temporary root, including model-specific
+/// environment edits. A bad override must not prevent a worker from loading.
+fn worker_scratch(cfg: &WorkerSpawnConfig) -> Option<PathBuf> {
+    let roots = ["TMPDIR", "TEMP", "TMP"].into_iter().filter_map(|key| {
+        if cfg.env_remove.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+            return None;
+        }
+        let root = cfg
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, value)| PathBuf::from(value))
+            .or_else(|| env::var_os(key).map(PathBuf::from))?;
+        if root.as_os_str().is_empty() {
+            return None;
+        }
+        Some(match &cfg.cwd {
+            Some(cwd) => cwd.join(root),
+            None => root,
+        })
+    });
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("pan-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    for root in roots.chain(std::iter::once(env::temp_dir())) {
+        let Ok(root) = std::path::absolute(root) else {
+            continue;
+        };
+        if root.to_str().is_none() {
+            continue;
+        }
+        // Keep room for filenames on hosts with the legacy MAX_PATH limit.
+        #[cfg(windows)]
+        if root.to_string_lossy().encode_utf16().count() + 80 >= 260 {
+            continue;
+        }
+        if let Ok(dir) = builder.tempdir_in(root) {
+            return Some(dir.keep());
+        }
+    }
+    tracing::warn!(
+        "could not create private worker scratch, using the worker's normal temporary directory"
+    );
+    None
+}
+
+/// The process has been signalled but a cancelled dispatcher could not await
+/// it. Reap off the runtime thread. Never remove a live child's directory.
+fn remove_scratch(path: PathBuf, mut child: Option<Child>) {
+    if let Some(child) = child.as_mut() {
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() < FATAL_REAP_GRACE => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    tracing::warn!(
+                        "worker exit was not confirmed, leaving its temporary directory in place"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    if let Err(err) = std::fs::remove_dir_all(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(kind = ?err.kind(), "could not remove the worker's temporary directory");
+    }
+}
+
 impl Worker {
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("only taken on drop")
+    }
+
     /// Spawn `python -m inferio_worker` per the protocol's spawn contract
     /// and perform the identity handshake (no instantiation). On failure the
     /// child is killed and the error carries the traceback or stderr tail.
@@ -832,18 +969,20 @@ impl Worker {
 
         let mut worker = Worker {
             label: impl_class.to_owned(),
-            child,
+            child: Some(child),
+            scratch: worker_scratch(cfg),
             pid,
             stdin,
             stdout,
             stderr: tail,
             stderr_task: Some(stderr_task),
-            _job_guard: job_guard,
+            job_guard: Some(job_guard),
             telemetry: Arc::new(Mutex::new(WorkerTelemetry {
                 gpu: device.clone(),
                 ..WorkerTelemetry::default()
             })),
             deadlines: cfg.deadlines,
+            request_receipts: false,
             next_id: 1,
             in_flight: false,
             dead: false,
@@ -858,7 +997,7 @@ impl Worker {
             .iter()
             .map(|dir| Value::from(dir.to_string_lossy().into_owned()))
             .collect();
-        let fields = vec![
+        let mut fields = vec![
             (
                 Value::from("protocol_version"),
                 Value::from(PROTOCOL_VERSION),
@@ -866,7 +1005,11 @@ impl Worker {
             (Value::from("impl_class"), Value::from(impl_class)),
             (Value::from("impl_dirs"), Value::Array(impl_dirs)),
             (Value::from(BATCH_MEMORY_FRAMES_FIELD), Value::from(true)),
+            (Value::from(REQUEST_RECEIPTS_FIELD), Value::from(true)),
         ];
+        if let Some(dir) = worker.scratch.as_deref().and_then(|path| path.to_str()) {
+            fields.push((Value::from("worker_temp_dir"), Value::from(dir)));
+        }
         let deadline = worker.deadlines.handshake;
         let payload = match worker.roundtrip("handshake", fields, Some(deadline)).await {
             Ok(payload) => payload,
@@ -890,6 +1033,11 @@ impl Worker {
                     FatalCause::Desync,
                 )
                 .await);
+        }
+        worker.request_receipts =
+            map_get(&payload, REQUEST_RECEIPTS_FIELD).and_then(Value::as_bool) == Some(true);
+        if let Ok(mut telemetry) = worker.telemetry.lock() {
+            telemetry.pid = handshake_pid(&payload);
         }
         Ok(worker)
     }
@@ -1034,26 +1182,7 @@ impl Worker {
         grant: Option<&Grant>,
         fit: Option<&FitSnapshot>,
     ) -> Result<Vec<WorkerOutput>> {
-        let entries = inputs
-            .iter()
-            .map(|input| {
-                Value::Map(vec![
-                    (
-                        Value::from("data"),
-                        input.data.as_ref().map(json_to_rmpv).unwrap_or(Value::Nil),
-                    ),
-                    (
-                        Value::from("file"),
-                        input
-                            .file
-                            .as_ref()
-                            .map(|bytes| Value::Binary(bytes.clone()))
-                            .unwrap_or(Value::Nil),
-                    ),
-                ])
-            })
-            .collect();
-        let mut fields = vec![(Value::from("inputs"), Value::Array(entries))];
+        let mut fields = Vec::new();
         if let Some(grant) = grant {
             fields.push((Value::from("grant"), encode_grant(grant)));
         }
@@ -1061,7 +1190,7 @@ impl Worker {
             fields.push((Value::from("fit"), encode_fit(fit)));
         }
         let mut payload = self
-            .roundtrip("predict", fields, None)
+            .roundtrip_with_inputs("predict", fields, None, Some(inputs))
             .await
             .with_context(|| format!("predict failed for inferio worker {}", self.label))?;
         let outputs = match take_field(&mut payload, "outputs") {
@@ -1184,9 +1313,11 @@ impl Worker {
         let grace = self.deadlines.unload_grace;
         let stdin = &mut self.stdin;
         let stdout = &mut self.stdout;
-        let child = &mut self.child;
+        let child = self.child.as_mut().expect("only taken on drop");
+        let receipts = self.request_receipts.then_some(grace);
         let graceful = async {
-            send_bytes(stdin, &bytes).await?;
+            let mut received = false;
+            send_request(stdin, stdout, &bytes, receipts, &mut received).await?;
             let value = read_frame(stdout).await?;
             let map = match value {
                 Value::Map(map) => map,
@@ -1218,6 +1349,7 @@ impl Worker {
         match outcome {
             Ok(status) => {
                 self.drain_stderr().await;
+                self.cleanup_scratch().await;
                 Ok(status)
             }
             Err(err) => {
@@ -1248,17 +1380,29 @@ impl Worker {
             );
         }
         // Group first: after the reap the group kill would be a no-op.
-        kill_process_group(&self.child);
-        let _ = self.child.start_kill();
-        if timeout(self.deadlines.terminate_grace, self.child.wait())
+        kill_process_group(self.child_mut());
+        let _ = self.child_mut().start_kill();
+        if timeout(self.deadlines.terminate_grace, self.child_mut().wait())
             .await
             .is_err()
         {
             // kill() = terminate + wait; the job object / kill_on_drop are
             // the last resort if even this hangs.
-            let _ = self.child.kill().await;
+            let _ = self.child_mut().kill().await;
         }
         self.drain_stderr().await;
+        self.cleanup_scratch().await;
+    }
+
+    async fn cleanup_scratch(&mut self) {
+        if self.child_mut().id().is_some() {
+            return;
+        }
+        // On Windows closing the job also stops any remaining grandchildren.
+        self.job_guard = None;
+        if let Some(path) = self.scratch.take() {
+            let _ = tokio::task::spawn_blocking(move || remove_scratch(path, None)).await;
+        }
     }
 
     /// Join the stderr forwarder (bounded by [`STDERR_JOIN_GRACE`]) so the
@@ -1275,8 +1419,19 @@ impl Worker {
     async fn roundtrip(
         &mut self,
         request_type: &str,
+        fields: Vec<(Value, Value)>,
+        deadline: Option<Duration>,
+    ) -> Result<Vec<(Value, Value)>> {
+        self.roundtrip_with_inputs(request_type, fields, deadline, None)
+            .await
+    }
+
+    async fn roundtrip_with_inputs(
+        &mut self,
+        request_type: &str,
         mut fields: Vec<(Value, Value)>,
         deadline: Option<Duration>,
+        inputs: Option<&[WorkerInput]>,
     ) -> Result<Vec<(Value, Value)>> {
         if self.dead {
             return Err(Unattempted::error(format!(
@@ -1297,8 +1452,8 @@ impl Worker {
                 .await);
         }
         // Not `Unreachable`: this request did not kill it.
-        if (!self.exit_hidden() && matches!(self.child.try_wait(), Ok(Some(_))))
-            || leader_is_unwinding(self.pid)
+        if !self.exit_hidden()
+            && (matches!(self.child_mut().try_wait(), Ok(Some(_))) || leader_is_unwinding(self.pid))
         {
             let why = format!("the worker process had exited before this {request_type} request");
             return Err(self.fatal(why, FatalCause::ExitedIdle).await);
@@ -1312,7 +1467,11 @@ impl Worker {
         frame.append(&mut fields);
         // Serialize fully before sending: an over-limit or unencodable frame
         // fails without a byte hitting the stream, so only this request fails.
-        let bytes = match encode_frame(&Value::Map(frame)) {
+        let encoded = match inputs {
+            Some(inputs) => encode_predict_frame(&frame, inputs),
+            None => encode_frame(&Value::Map(frame)),
+        };
+        let bytes = match encoded {
             Ok(bytes) => bytes,
             Err(err) => {
                 return Err(anyhow::Error::new(WorkerError {
@@ -1327,14 +1486,24 @@ impl Worker {
         let stdin = &mut self.stdin;
         let stdout = &mut self.stdout;
         let telemetry = &self.telemetry;
+        let receipts = self.request_receipts.then_some(self.deadlines.handshake);
+        let mut received = false;
+        let mut attempted = None;
         let cycle = async {
-            send_bytes(stdin, &bytes).await?;
+            send_request(stdin, stdout, &bytes, receipts, &mut received).await?;
+            drop(bytes);
             // Skip this request's per-batch `memory` frames; any other frame
             // falls through to the checks below. The deadline covers the loop.
             loop {
                 let frame = read_frame(stdout).await?;
                 if !is_batch_memory_frame(&frame, id) {
                     return Ok(frame);
+                }
+                if let Some(inputs) = inputs
+                    && receipts.is_some()
+                    && let Some(batch) = BatchAttempt::parse(&frame, inputs.len())
+                {
+                    attempted = Some(batch);
                 }
                 record_memory_frame(telemetry, &frame);
             }
@@ -1346,16 +1515,37 @@ impl Worker {
             },
             None => cycle.await,
         };
+        if inputs.is_some()
+            && receipts.is_some()
+            && let Ok(mut telemetry) = telemetry.lock()
+        {
+            // A standalone retry must not inherit the merged window's size.
+            telemetry.failed_batch = match &outcome {
+                Ok(Value::Map(fields))
+                    if map_get(fields, "type").and_then(Value::as_str) == Some("ok") =>
+                {
+                    None
+                }
+                _ => attempted,
+            };
+        }
         let value = match outcome {
             Ok(value) => value,
             Err(err) => {
-                return Err(self
-                    .fatal_request(
-                        request_type,
+                let (detail, cause) = if received {
+                    (
                         format!("{request_type} request failed: {err:#}"),
                         FatalCause::Unreachable,
                     )
-                    .await);
+                } else {
+                    (
+                        format!(
+                            "worker stopped before acknowledging the {request_type} header: {err:#}"
+                        ),
+                        FatalCause::ExitedIdle,
+                    )
+                };
+                return Err(self.fatal_request(request_type, detail, cause).await);
             }
         };
         let map = match value {
@@ -1447,10 +1637,19 @@ impl Worker {
 
     /// Sampled before the fatal path signals anything.
     async fn attribute_death(&mut self) -> DeathAttribution {
-        if !self.exit_hidden() && matches!(self.child.try_wait(), Ok(Some(_))) {
+        if !self.exit_hidden() && matches!(self.child_mut().try_wait(), Ok(Some(_))) {
             return DeathAttribution::ReapedBeforeSignal;
         }
-        if self.stdout_at_eof().await || leader_is_unwinding(self.pid) {
+        // Closing the protocol stream does not prove process death. Wait
+        // briefly for its real status before a gateway kill could mask it.
+        // A zombie leader is taken to be in a group exit.
+        if leader_is_unwinding(self.pid)
+            || (self.stdout_at_eof().await
+                && matches!(
+                    timeout(FATAL_REAP_GRACE, self.child_mut().wait()).await,
+                    Ok(Ok(_))
+                ))
+        {
             return DeathAttribution::Dying;
         }
         DeathAttribution::StillRunning
@@ -1480,13 +1679,14 @@ impl Worker {
     /// stderr, and record and log the death.
     async fn record_death(&mut self, why: String, cause: FatalCause) -> WorkerDeath {
         self.dead = true;
-        self.unreachable = matches!(cause, FatalCause::Unreachable);
         self.in_flight = false;
         // Before the kill below, which would read as `signal: 9`.
         let attribution = self.attribute_death().await;
-        kill_process_group(&self.child);
-        let _ = self.child.start_kill();
-        let status = match timeout(FATAL_REAP_GRACE, self.child.wait()).await {
+        self.unreachable =
+            matches!(cause, FatalCause::Unreachable) && !attribution.killed_by_gateway();
+        kill_process_group(self.child_mut());
+        let _ = self.child_mut().start_kill();
+        let status = match timeout(FATAL_REAP_GRACE, self.child_mut().wait()).await {
             Ok(Ok(status)) => Some(status),
             Ok(Err(err)) => {
                 tracing::debug!(worker = %self.label, "reaping the dead worker failed: {err}");
@@ -1495,6 +1695,7 @@ impl Worker {
             Err(_) => None,
         };
         self.drain_stderr().await;
+        self.cleanup_scratch().await;
         let (signal, core_dumped) = status.as_ref().map(signal_of).unwrap_or((None, false));
         let death = WorkerDeath {
             worker: self.label.clone(),
@@ -1528,7 +1729,7 @@ impl Worker {
         if self.dead {
             return None;
         }
-        match self.child.try_wait() {
+        match self.child_mut().try_wait() {
             Ok(Some(_)) => Some(
                 self.record_death(
                     "the worker process exited while idle (no request was in flight)".to_owned(),
@@ -1569,8 +1770,8 @@ impl Worker {
     /// external/OOM kill.
     #[cfg(test)]
     pub(crate) async fn kill_child_externally_for_test(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
+        let _ = self.child_mut().start_kill();
+        let _ = self.child_mut().wait().await;
     }
 
     /// Test hook: strand the stream as a dropped request future would.
@@ -1587,22 +1788,28 @@ impl Worker {
     }
 }
 
-/// On Unix a dropped Worker's `kill_on_drop` only reaches the direct child;
-/// SIGKILL its process group too, so drop-kill paths (e.g. the dispatcher
-/// aborting in-flight windows) cannot orphan worker descendants. A no-op
-/// after the explicit kill paths — they reap the child, clearing its id.
-/// Windows needs no Drop: the worker's job object drops with it.
-#[cfg(unix)]
+/// A dropped in-flight window cannot await graceful shutdown. Stop the
+/// whole group and hand off the reap and scratch cleanup together.
 impl Drop for Worker {
     fn drop(&mut self) {
-        if self.child.id().is_some() {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if child.id().is_some() {
             tracing::debug!(
                 worker = %self.label,
                 pid = ?self.pid,
                 "dropping a live inferio worker; its process group is being killed by the gateway"
             );
+            kill_process_group(&child);
+            let _ = child.start_kill();
         }
-        kill_process_group(&self.child);
+        self.job_guard = None;
+        if let Some(path) = self.scratch.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || remove_scratch(path, Some(child)));
+        }
     }
 }
 
@@ -1611,36 +1818,7 @@ impl Drop for Worker {
 /// oversized chunks are flushed as their own log lines instead.
 const STDERR_LINE_CAP: u64 = 64 * 1024;
 
-/// A run of identical stderr lines: the first is forwarded, the rest are
-/// counted and reported in one line when the run ends.
-#[derive(Default)]
-struct RepeatedLines {
-    last: Option<String>,
-    repeats: u64,
-}
-
-impl RepeatedLines {
-    /// The lines to forward for `line`: none while it repeats the last one.
-    fn push(&mut self, line: String) -> Vec<String> {
-        if self.last.as_deref() == Some(line.as_str()) {
-            self.repeats += 1;
-            return Vec::new();
-        }
-        let mut out: Vec<String> = self.finish().into_iter().collect();
-        self.last = Some(line.clone());
-        out.push(line);
-        out
-    }
-
-    /// The count line for the run in progress, if it repeated.
-    fn finish(&mut self) -> Option<String> {
-        let repeats = std::mem::take(&mut self.repeats);
-        (repeats > 0).then(|| format!("(the line above repeated {repeats} more times)"))
-    }
-}
-
-/// Forward worker stderr lines to tracing and the shared tail buffer, a run
-/// of identical lines once plus a count.
+/// Forward worker stderr lines to tracing and the shared tail buffer.
 ///
 /// The forwarder must stay alive for the worker's whole life no matter what
 /// bytes arrive: if it exits early the stderr pipe fills, the worker blocks
@@ -1651,13 +1829,6 @@ impl RepeatedLines {
 async fn forward_stderr(stderr: ChildStderr, inference_id: String, tail: Arc<Mutex<StderrTail>>) {
     let mut reader = BufReader::new(stderr);
     let mut buf: Vec<u8> = Vec::new();
-    let mut repeated = RepeatedLines::default();
-    let forward = |line: String| {
-        tracing::info!(worker = %inference_id, "{line}");
-        if let Ok(mut tail) = tail.lock() {
-            tail.push(line);
-        }
-    };
     loop {
         buf.clear();
         // `take` caps a single accumulated line at STDERR_LINE_CAP; a chunk
@@ -1684,16 +1855,54 @@ async fn forward_stderr(stderr: ChildStderr, inference_id: String, tail: Arc<Mut
             continue;
         }
         let line = String::from_utf8_lossy(&buf).into_owned();
-        repeated.push(line).into_iter().for_each(&forward);
+        tracing::info!(worker = %inference_id, "{line}");
+        if let Ok(mut tail) = tail.lock() {
+            tail.push(line);
+        }
     }
-    repeated.finish().into_iter().for_each(&forward);
+}
+
+/// Borrow multipart file buffers directly until the encoder writes the
+/// bounded frame. A Value::Binary would clone every input before encoding.
+fn encode_predict_frame(fields: &[(Value, Value)], inputs: &[WorkerInput]) -> Result<Vec<u8>> {
+    let data: Vec<Value> = inputs
+        .iter()
+        .map(|input| input.data.as_ref().map(json_to_rmpv).unwrap_or(Value::Nil))
+        .collect();
+    let entries = inputs
+        .iter()
+        .zip(&data)
+        .map(|(input, data)| {
+            ValueRef::Map(vec![
+                (ValueRef::from("data"), data.as_ref()),
+                (
+                    ValueRef::from("file"),
+                    input
+                        .file
+                        .as_deref()
+                        .map(ValueRef::Binary)
+                        .unwrap_or(ValueRef::Nil),
+                ),
+            ])
+        })
+        .collect();
+    let mut frame: Vec<_> = fields
+        .iter()
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        .collect();
+    frame.push((ValueRef::from("inputs"), ValueRef::Array(entries)));
+    encode_frame_ref(&ValueRef::Map(frame))
+}
+
+fn encode_frame(value: &Value) -> Result<Vec<u8>> {
+    encode_frame_ref(&value.as_ref())
 }
 
 /// Serialize one frame payload, enforcing [`MAX_FRAME_BYTES`] before any
 /// byte is written (a failure here never corrupts the stream).
-fn encode_frame(value: &Value) -> Result<Vec<u8>> {
+fn encode_frame_ref(value: &ValueRef<'_>) -> Result<Vec<u8>> {
     let mut payload = Vec::new();
-    rmpv::encode::write_value(&mut payload, value).context("failed to encode frame payload")?;
+    rmpv::encode::write_value_ref(&mut payload, value).context("failed to encode frame payload")?;
     if payload.len() > MAX_FRAME_BYTES {
         bail!(
             "refusing to send a {}-byte frame (over the {MAX_FRAME_BYTES}-byte limit)",
@@ -1701,6 +1910,40 @@ fn encode_frame(value: &Value) -> Result<Vec<u8>> {
         );
     }
     Ok(payload)
+}
+
+/// Read the optional receipt concurrently with the send. The worker can
+/// therefore acknowledge before buffering a large payload without either
+/// end waiting on a full pipe. Its receipt never replaces the id-checked
+/// reply, and its own deadline never bounds the time allowed for inference.
+async fn send_request(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    payload: &[u8],
+    receipt_timeout: Option<Duration>,
+    received: &mut bool,
+) -> Result<()> {
+    let Some(limit) = receipt_timeout else {
+        *received = true;
+        return send_bytes(stdin, payload).await;
+    };
+    let receipt = async {
+        let frame = timeout(limit, read_frame_limited(stdout, 64))
+            .await
+            .context("waiting for worker request receipt")??;
+        let Value::Map(map) = frame else {
+            bail!("worker request receipt is not a map");
+        };
+        if map_get(&map, "type").and_then(Value::as_str) != Some("receipt")
+            || map_get(&map, "length").and_then(Value::as_u64) != Some(payload.len() as u64)
+        {
+            bail!("worker request receipt does not match the frame header");
+        }
+        *received = true;
+        Ok(())
+    };
+    tokio::try_join!(biased; receipt, send_bytes(stdin, payload))?;
+    Ok(())
 }
 
 /// Write a length-prefixed frame. Any error here is fatal for the caller
@@ -1721,23 +1964,36 @@ async fn send_bytes(stdin: &mut ChildStdin, payload: &[u8]) -> Result<()> {
 /// Read one length-prefixed msgpack frame. Any error (EOF, oversized
 /// declared length, invalid msgpack) is fatal for the caller.
 async fn read_frame(stdout: &mut BufReader<ChildStdout>) -> Result<Value> {
+    read_frame_limited(stdout, MAX_FRAME_BYTES).await
+}
+
+async fn read_frame_limited(stdout: &mut BufReader<ChildStdout>, max: usize) -> Result<Value> {
     let mut header = [0u8; 4];
     stdout
         .read_exact(&mut header)
         .await
         .context("reading frame header from worker stdout")?;
     let length = u32::from_le_bytes(header) as usize;
-    if length > MAX_FRAME_BYTES {
-        bail!("worker declared a {length}-byte frame (over the {MAX_FRAME_BYTES}-byte limit)");
+    if length > max {
+        bail!("worker declared a {length}-byte frame (over the {max}-byte limit)");
     }
     let mut payload = vec![0u8; length];
     stdout
         .read_exact(&mut payload)
         .await
         .context("reading frame payload from worker stdout")?;
-    let value = rmpv::decode::read_value(&mut payload.as_slice())
-        .context("frame payload is not valid msgpack")?;
+    let mut input = payload.as_slice();
+    let value =
+        rmpv::decode::read_value(&mut input).context("frame payload is not valid msgpack")?;
+    if !input.is_empty() {
+        bail!("unexpected bytes after the worker's msgpack frame");
+    }
     Ok(value)
+}
+
+fn handshake_pid(payload: &[(Value, Value)]) -> Option<u32> {
+    let pid = map_get(payload, "process_id")?.as_u64()?;
+    u32::try_from(pid).ok().filter(|pid| *pid != 0)
 }
 
 /// Whole-MiB field: integers as sent, floats rounded, negatives unknown.
@@ -1883,6 +2139,7 @@ impl BatchMeasurement {
                     alloc_retries: field_u64(map, "alloc_retries"),
                     regrow_mb: field_u64(map, "regrow_mb"),
                     regrow_after: field_string(map, "regrow_after"),
+                    rss_before_mb: field_u64(map, "rss_before_mb"),
                     peak_rss_mb: field_u64(map, "peak_rss_mb"),
                     rss_after_mb: field_u64(map, "rss_after_mb"),
                 })
@@ -1929,7 +2186,7 @@ fn field_bool(map: &[(Value, Value)], key: &str) -> bool {
 
 /// The `grant` map on a `predict` request frame.
 fn encode_grant(grant: &Grant) -> Value {
-    Value::Map(vec![
+    let mut fields = vec![
         (Value::from("unit_budget"), Value::from(grant.unit_budget)),
         (
             Value::from("max_input_units"),
@@ -1964,6 +2221,14 @@ fn encode_grant(grant: &Grant) -> Value {
                 .unwrap_or(Value::Nil),
         ),
         (Value::from("fixed_mb"), Value::from(grant.fixed_mb)),
+        (
+            Value::from("fixed_allocated_mb"),
+            Value::from(grant.fixed_allocated_mb),
+        ),
+        (
+            Value::from("device_reserve_mb"),
+            Value::from(grant.device_reserve_mb),
+        ),
         (Value::from("ram_mb"), Value::from(grant.ram_mb)),
         (Value::from("ram_fixed_mb"), Value::from(grant.ram_fixed_mb)),
         (
@@ -1971,7 +2236,18 @@ fn encode_grant(grant: &Grant) -> Value {
             Value::from(grant.ram_reserve_mb),
         ),
         (Value::from("keep_pool"), Value::Boolean(grant.keep_pool)),
-    ])
+    ];
+    if let super::cost::CostAggregation::TiledSum(grid) = grant.aggregation {
+        fields.push((
+            Value::from("tile_grid"),
+            Value::Map(vec![
+                (Value::from("size"), Value::from(grid.size)),
+                (Value::from("max_tiles"), Value::from(grid.max_tiles)),
+                (Value::from("thumbnail"), Value::Boolean(grid.thumbnail)),
+            ]),
+        ));
+    }
+    Value::Map(fields)
 }
 
 /// The `fit` map; sent only when the fitted cost model moved.
@@ -2165,7 +2441,7 @@ mod tests {
     fn one(data: JsonValue) -> [WorkerInput; 1] {
         [WorkerInput {
             data: Some(data),
-            file: None,
+            ..WorkerInput::default()
         }]
     }
 
@@ -2196,6 +2472,8 @@ mod tests {
             max_tokens: None,
             squeezed: false,
             fixed_mb: 0,
+            fixed_allocated_mb: 0,
+            device_reserve_mb: 0,
             ram_mb: 0,
             ram_fixed_mb: 0,
             ram_reserve_mb: 0,
@@ -2317,11 +2595,14 @@ mod tests {
             // Its memory is priced as resident set, like a CPU host's workers:
             // the CPU thresholds the operator did not set, not the GPU
             // workers' arena cap.
-            let operator_set = std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some();
-            assert_eq!(
-                env_of(&on_cpu, Some(""), "MALLOC_MMAP_THRESHOLD_").as_deref(),
-                (!operator_set).then_some("131072")
-            );
+            for key in ["MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_"] {
+                let operator_set = std::env::var_os(key).is_some();
+                assert_eq!(
+                    env_of(&on_cpu, Some(""), key).as_deref(),
+                    (!operator_set).then_some("16777216"),
+                    "{key}"
+                );
+            }
             assert_eq!(env_of(&on_cpu, Some(""), "MALLOC_ARENA_MAX"), None);
         }
     }
@@ -2416,7 +2697,8 @@ mod tests {
             one(data.clone())[0].clone(),
             WorkerInput {
                 data: None,
-                file: Some(vec![0x00, 0x01, 0xfe, 0xff]),
+                file: Some(vec![0x00, 0x01, 0xfe, 0xff].into()),
+                ..WorkerInput::default()
             },
         ];
         let outputs = worker
@@ -2550,6 +2832,10 @@ mod tests {
             .clone();
         assert_eq!(batch.items, Some(1));
         assert!(batch.oom && batch.oom_class.unwrap().host_ram);
+        assert_eq!(
+            telemetry.lock().unwrap().failed_batch,
+            Some(BatchAttempt { units: 1, items: 1 })
+        );
         worker.shutdown().await.unwrap();
     }
 
@@ -2645,8 +2931,8 @@ mod tests {
         worker.kill().await;
     }
 
-    /// A worker is spawned as the kernel's first out-of-memory victim, so a
-    /// batch that outgrows RAM kills it and no other program.
+    /// The maximum score adjustment makes the worker a preferred OOM victim.
+    /// The kernel still decides which process to kill.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_worker_is_the_first_oom_victim() {
@@ -2655,6 +2941,131 @@ mod tests {
         let adj = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).expect("readable");
         assert_eq!(adj.trim(), "1000");
         worker.shutdown().await.expect("graceful shutdown");
+    }
+
+    /// Linux workers are asked for their group guard, except under a PID 1
+    /// gateway. The model's `env_remove` is applied after it and can still
+    /// drop it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_worker_is_asked_to_guard_its_process_group() {
+        assert!(group_guard_wanted(2));
+        assert!(!group_guard_wanted(1), "no init would reap the guard");
+        let guard = |env_remove: Vec<String>| {
+            let cfg = WorkerSpawnConfig {
+                env_remove,
+                ..test_spawn_config_unchecked()
+            };
+            worker_command(&cfg, None)
+                .expect("the command composes")
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| key.to_str() == Some(WORKER_GROUP_GUARD_ENV_VAR))
+                .expect("the guard marker must be explicitly set or cleared")
+                .1
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            guard(Vec::new()).as_deref(),
+            (std::process::id() != 1).then_some("1")
+        );
+        assert_eq!(guard(vec![WORKER_GROUP_GUARD_ENV_VAR.to_owned()]), None);
+    }
+
+    /// A spawn config whose interpreter is never run.
+    #[cfg(target_os = "linux")]
+    fn test_spawn_config_unchecked() -> WorkerSpawnConfig {
+        WorkerSpawnConfig {
+            python: PathBuf::from("python"),
+            impl_dirs: Vec::new(),
+            pythonpath: Vec::new(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            cwd: None,
+            deadlines: WorkerDeadlines::default(),
+            pin_env_var: crate::inferio::gpu::CUDA_PIN_ENV_VAR,
+        }
+    }
+
+    /// F4: a helper in the worker's group (ffmpeg, a DataLoader worker) dies
+    /// with the worker even when no gateway code stops that group. After a
+    /// gateway SIGKILL or a forced exit, the kernel kills the worker alone,
+    /// exactly as this external SIGKILL does. The guard needs a real
+    /// `python -m inferio_worker`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_helper_in_the_worker_group_dies_with_the_worker() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        if std::process::id() == 1 {
+            eprintln!("skipping helper kill check under a PID 1 gateway with no guard");
+            return;
+        }
+        // Probe independently of the guard so a broken implementation still
+        // fails the test. Portable Python may have only the libc entry point.
+        const PIDFD_PROBE: &str = r#"
+import errno, os, sys
+try:
+    if hasattr(os, "pidfd_open"):
+        fd = os.pidfd_open(os.getpid())
+    else:
+        try:
+            import ctypes
+            pidfd_open = ctypes.CDLL(None, use_errno=True).pidfd_open
+        except (ImportError, AttributeError):
+            raise OSError(errno.ENOSYS, "neither os nor libc provides pidfd_open")
+        fd = pidfd_open(os.getpid(), 0)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "pidfd_open")
+except OSError as e:
+    if e.errno not in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+        raise
+    print("pidfd unavailable:", e)
+    sys.exit(77)
+os.close(fd)
+"#;
+        let probe = std::process::Command::new(test_spawn_config().python)
+            .args(["-I", "-B", "-c", PIDFD_PROBE])
+            .output()
+            .expect("run the worker interpreter's pidfd probe");
+        if probe.status.code() == Some(77) && probe.stdout.starts_with(b"pidfd unavailable:") {
+            let reason = String::from_utf8_lossy(&probe.stdout);
+            eprintln!("skipping helper kill check because {reason}");
+            return;
+        }
+        assert!(probe.status.success(), "pidfd probe failed: {probe:?}");
+
+        let mut worker = loaded("test/echo", "echo_test").await;
+        let pid = worker.pid.expect("a live worker has a pid");
+        let mut helper = std::process::Command::new("sleep")
+            .arg("300")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(pid as i32)
+            .spawn()
+            .expect("a helper joins the worker's group");
+
+        worker.kill_child_externally_for_test().await;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = helper.try_wait().expect("the helper is ours") {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        if status.is_none() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(libc::SIGKILL),
+            "the helper outlived its worker"
+        );
     }
 
     /// A worker killed externally while idle fails the next predict before a
@@ -2759,13 +3170,9 @@ mod tests {
         let death = worker.last_death().expect("the fatal path recorded it");
         assert_eq!(death.attribution, DeathAttribution::Dying, "{death}");
         assert!(!death.attribution.killed_by_gateway());
-        // `/proc` alone showed it gone before the request was sent, so it
-        // did not die running it.
-        #[cfg(target_os = "linux")]
-        {
-            assert!(death.why.contains("had exited before"), "{}", death.why);
-            assert!(!worker.take_death());
-        }
+        // Even with the pre-send OS probe hidden there was no receipt.
+        assert!(death.why.contains("before acknowledging"), "{}", death.why);
+        assert!(!worker.take_death());
     }
 
     /// The `/proc` probe on this process and on a pid that cannot exist.
@@ -2805,9 +3212,17 @@ mod tests {
             (Value::from("id"), Value::from(9_999u64)),
         ]))
         .expect("a ping frame encodes");
-        send_bytes(&mut worker.stdin, &bytes)
-            .await
-            .expect("the live worker takes the request");
+        let mut received = false;
+        send_request(
+            &mut worker.stdin,
+            &mut worker.stdout,
+            &bytes,
+            Some(worker.deadlines.handshake),
+            &mut received,
+        )
+        .await
+        .expect("the live worker takes the request");
+        assert!(received);
         // Long enough for the answer to be in the pipe rather than in
         // flight; the assertions below do not race it either way.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2862,25 +3277,6 @@ mod tests {
             let expected = format!("garbage on {step} stdout");
             assert!(text.contains(&expected), "{expected:?} missing from {text}");
         }
-    }
-
-    #[test]
-    fn a_run_of_identical_stderr_lines_is_forwarded_once_with_a_count() {
-        let mut lines = RepeatedLines::default();
-        let mut out = Vec::new();
-        for line in ["a", "w", "w", "w", "b", "b", "w"] {
-            out.extend(lines.push(line.to_owned()));
-        }
-        out.extend(lines.finish());
-        let count = |repeats| {
-            RepeatedLines {
-                last: None,
-                repeats,
-            }
-            .finish()
-            .unwrap()
-        };
-        assert_eq!(out, ["a", "w", &count(2), "b", &count(1), "w"]);
     }
 
     /// The stderr forwarder survives arbitrary bytes: the fixture writes raw
@@ -2984,7 +3380,8 @@ mod tests {
             one(json!("bad"))[0].clone(),
             WorkerInput {
                 data: None,
-                file: Some(b"payload".to_vec()),
+                file: Some(b"payload".to_vec().into()),
+                ..WorkerInput::default()
             },
             one(json!("flaky"))[0].clone(),
         ];
@@ -3308,6 +3705,115 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn temporary_files_follow_the_worker_through_exit_kill_and_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("unrelated");
+        std::fs::write(&marker, b"preserve").unwrap();
+        let mut cfg = test_spawn_config();
+        // An invalid TMPDIR must not break startup. The next valid Python
+        // root is used, including the model's worker environment.
+        cfg.env.extend([
+            ("TMPDIR".into(), marker.to_str().unwrap().into()),
+            ("TEMP".into(), root.path().to_str().unwrap().into()),
+        ]);
+        for stop in ["graceful", "kill", "crash", "drop"] {
+            let mut worker =
+                Worker::spawn_configured(&cfg, "test/cleanup", &spec("dying_test"), None)
+                    .await
+                    .expect("spawned");
+            worker.load().await.expect("loaded");
+            let path = worker.scratch.clone().expect("private worker scratch");
+            assert_eq!(path.parent(), Some(root.path()));
+            worker
+                .predict(&one(json!({"leave_temporary_file":true})), None, None)
+                .await
+                .expect("the worker creates scratch");
+            assert!(
+                std::fs::read_dir(&path).unwrap().any(|entry| {
+                    std::fs::read(entry.unwrap().path())
+                        .is_ok_and(|bytes| bytes == b"worker scratch")
+                }),
+                "{stop}: scratch file outside the private directory"
+            );
+            match stop {
+                "graceful" => {
+                    worker.shutdown().await.unwrap();
+                }
+                "kill" => worker.kill().await,
+                "crash" => {
+                    worker
+                        .predict(&one(json!("die")), None, None)
+                        .await
+                        .unwrap_err();
+                    assert!(worker.child_mut().id().is_none());
+                }
+                _ => {
+                    drop(worker);
+                    timeout(Duration::from_secs(10), async {
+                        while path.exists() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("the dropped worker is reaped");
+                }
+            }
+            assert!(
+                !path.exists(),
+                "{stop}: the worker's temporary files remain"
+            );
+            assert_eq!(std::fs::read(&marker).unwrap(), b"preserve");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_or_lost_receipts_and_unmatched_replies_are_fatal_without_a_charge() {
+        for (mode, reason) in [
+            ("receipt-stall", "waiting for worker request receipt"),
+            ("receipt-long", "over the 64-byte limit"),
+            ("receipt-wrong-size", "does not match the frame header"),
+            ("receipt-absent", "does not match the frame header"),
+            ("receipt-no-id", "does not match request id"),
+            ("receipt-wrong-id", "does not match request id"),
+        ] {
+            let mut worker = frame_harness(mode, Vec::new()).await.expect("test worker");
+            assert!(worker.request_receipts);
+            if mode == "receipt-stall" {
+                worker.deadlines.handshake = Duration::from_millis(100);
+            }
+            let err = timeout(
+                Duration::from_secs(10),
+                worker.predict(&one(json!("x")), Some(&item_grant(4)), None),
+            )
+            .await
+            .expect("receipt deadline must also apply to unbounded predicts")
+            .expect_err(mode);
+            assert!(format!("{err:#}").contains(reason), "{mode}: {err:#}");
+            assert!(!worker.take_death(), "{mode}: no evidence of a memory kill");
+            let err = worker.ping().await.expect_err("the worker is unusable");
+            assert!(
+                format!("{err:#}").contains("previous fatal error"),
+                "{mode}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_valid_handshake_process_id_enables_live_sampling() {
+        let parse = |value| handshake_pid(&[(Value::from("process_id"), value)]);
+        assert_eq!(parse(Value::from(123u32)), Some(123));
+        assert_eq!(handshake_pid(&[]), None);
+        for bad in [
+            Value::from(0),
+            Value::from(-1),
+            Value::from(u64::MAX),
+            Value::from(1.5),
+        ] {
+            assert_eq!(parse(bad), None);
+        }
+    }
+
     /// The host announces the capability in its handshake. Asserted against a
     /// harness that refuses to come up without it, so the assertion is on the
     /// bytes the orchestrator actually wrote.
@@ -3389,6 +3895,8 @@ mod tests {
             max_tokens,
             squeezed: false,
             fixed_mb: 0,
+            fixed_allocated_mb: 0,
+            device_reserve_mb: 0,
             ram_mb: 0,
             ram_fixed_mb: 0,
             ram_reserve_mb: 0,
@@ -3401,6 +3909,23 @@ mod tests {
             };
             map_get(map, key).cloned()
         };
+        assert_eq!(on_the_wire("tile_grid", None, None), None);
+        let tiled = encode_grant(&Grant {
+            aggregation: super::super::cost::CostAggregation::TiledSum(
+                super::super::cost::TileGrid {
+                    size: 512,
+                    max_tiles: 6,
+                    thumbnail: true,
+                },
+            ),
+            ..grant(Some(1_835_008), None)
+        });
+        let fields = tiled.as_map().unwrap();
+        assert_eq!(map_get(fields, "aggregation"), Some(&Value::from("sum")));
+        let grid = map_get(fields, "tile_grid").unwrap().as_map().unwrap();
+        assert_eq!(field_u64(grid, "size"), Some(512));
+        assert_eq!(field_u64(grid, "max_tiles"), Some(6));
+        assert!(field_bool(grid, "thumbnail"));
         assert_eq!(
             on_the_wire("canvas_pixels", Some(1_835_008), None),
             Some(Value::from(1_835_008u64))
@@ -3425,6 +3950,8 @@ mod tests {
         let encoded = encode_grant(&Grant {
             max_input_units: Some(0),
             fixed_mb: 35,
+            fixed_allocated_mb: 28,
+            device_reserve_mb: 512,
             ram_mb: 4_100,
             ram_fixed_mb: 800,
             ram_reserve_mb: 6_553,
@@ -3436,6 +3963,14 @@ mod tests {
         };
         assert_eq!(map_get(map, "max_input_units"), Some(&Value::from(0u64)));
         assert_eq!(map_get(map, "fixed_mb"), Some(&Value::from(35u64)));
+        assert_eq!(
+            map_get(map, "fixed_allocated_mb"),
+            Some(&Value::from(28u64))
+        );
+        assert_eq!(
+            map_get(map, "device_reserve_mb"),
+            Some(&Value::from(512u64))
+        );
         assert_eq!(map_get(map, "ram_fixed_mb"), Some(&Value::from(800u64)));
         assert_eq!(map_get(map, "ram_mb"), Some(&Value::from(4_100u64)));
         assert_eq!(map_get(map, "ram_reserve_mb"), Some(&Value::from(6_553u64)));
@@ -3696,7 +4231,10 @@ mod tests {
         assert_eq!(frame.reserved_after_mb, None);
         assert_eq!(frame.ram_total_mb, None);
         assert_eq!(frame.ram_available_mb, None);
-        assert_eq!((frame.peak_rss_mb, frame.rss_after_mb), (None, None));
+        assert_eq!(
+            (frame.rss_before_mb, frame.peak_rss_mb, frame.rss_after_mb),
+            (None, None, None)
+        );
         assert_eq!(frame.peak_reserved_mb, Some(1400));
         assert_eq!(frame.free_source.as_deref(), Some("nvml"));
 
@@ -3710,6 +4248,7 @@ mod tests {
             (Value::from("peak_reserved_mb"), Value::from(1400u64)),
             (Value::from("free_mb"), Value::from(18000u64)),
             (Value::from("free_source"), Value::from("nvml")),
+            (Value::from("rss_before_mb"), Value::from(3000u64)),
             (Value::from("peak_rss_mb"), Value::from(3400u64)),
             (Value::from("rss_after_mb"), Value::from(3100u64)),
         ])]);
@@ -3718,8 +4257,8 @@ mod tests {
         assert_eq!(frame.ram_total_mb, None);
         assert_eq!(frame.ram_available_mb, None);
         assert_eq!(
-            (frame.peak_rss_mb, frame.rss_after_mb),
-            (Some(3400), Some(3100))
+            (frame.rss_before_mb, frame.peak_rss_mb, frame.rss_after_mb),
+            (Some(3000), Some(3400), Some(3100))
         );
 
         // And the Metal frame, the only one that carries all three.

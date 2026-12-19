@@ -1200,8 +1200,8 @@ fn a_death_mid_window_deflates_only_a_unified_device() {
         assert_eq!(worker.max_units_measured, anchor, "{label}");
         assert_eq!(
             worker.death_cap_units.is_some(),
-            deflation == 1,
-            "{label}: capped exactly where the death is a negative"
+            outcome == WindowOutcome::WorkerDied,
+            "{label}: a possible OS kill caps batches, VRAM charges stay separate"
         );
         assert_eq!(
             ledger
@@ -2264,6 +2264,25 @@ fn ramp_windows(handle: &TelemetryHandle, admission: &Admission, windows: usize)
         .collect()
 }
 
+/// A trial's very first paging window already meets the smaller bound.
+/// Recovery starts at what actually fit, even with ample room again.
+#[test]
+fn a_trial_cut_by_paging_establishes_the_recovery_cap_at_its_granted_size() {
+    let (ledger, handle, model) = ramped_mac_replica();
+    assert_eq!(ledger.trial_for_test("g/a", MPS_GPU).0, Some(128));
+    assert_eq!(pressure_cap(&ledger), None);
+    // Paging limits the ask to W = 64. Eight fit in the held pool after
+    // protecting the reserve, which paging_windows asserts on the wire.
+    paging_windows(&ledger, &handle, &model, mps::MemoryPressure::Paging, 1);
+    let cap = pressure_cap(&ledger).expect("the trial's paging cap");
+    assert_eq!((cap.units, cap.regrow_to), (8, 64));
+    let (next, wait, _) = ledger.trial_for_test("g/a", MPS_GPU);
+    assert_eq!((next, wait), (None, RETEST_WINDOWS));
+    ledger.set_memory_pressure_for_test(mps::MemoryPressure::Normal);
+    assert_eq!(ramp_windows(&handle, &model, 1), [8]);
+    assert_eq!(pressure_cap(&ledger).unwrap().units, 16);
+}
+
 /// While the Mac pages, a grant re-reads the host, which leaves nothing
 /// available, so it is cut to the pool the replica holds whatever the
 /// worker last reported. Those windows earn no ramp step, feed no knee and
@@ -3004,6 +3023,52 @@ fn a_reloaded_replica_inherits_the_size_paging_left() {
     );
 }
 
+/// A graceful unload retires the paging cap only when it removes the
+/// last replica on the device. It leaves the working size intact.
+/// A crash follows the ordinary drop path, covered separately below.
+#[test]
+fn the_last_voluntary_unload_clears_the_paging_cap() {
+    let (ledger, handle, first) = ramped_mac_replica();
+    paging_windows(&ledger, &handle, &first, mps::MemoryPressure::Paging, 1);
+    let sibling = loaded_mps(Some(MAC_TOTAL_MB));
+    let second = register_item_worker(&ledger, "g/a", 4, &sibling).unwrap();
+    first.finish_unload();
+    assert_eq!(pressure_cap(&ledger).unwrap().units, 8);
+    assert_eq!(ramp_figures(&ledger).3, 8);
+    second.finish_unload();
+    assert_eq!(pressure_cap(&ledger), None);
+    ledger.set_memory_pressure_for_test(mps::MemoryPressure::Normal);
+    let reloaded = loaded_mps(Some(MAC_TOTAL_MB));
+    let _next = register_item_worker(&ledger, "g/a", 4, &reloaded).unwrap();
+    assert_eq!(ramp_figures(&ledger).0, Some(64));
+    assert_eq!(ramp_figures(&ledger).3, 64);
+}
+
+/// Filling a grant squeezed below the pressure cap does not demonstrate
+/// that the size at the cap is safe. Once the other process releases
+/// the memory, full batches must still restore the working size.
+#[test]
+fn a_squeezed_window_cannot_double_the_paging_cap() {
+    let (ledger, handle, admission) = ramped_mac_replica();
+    paging_windows(&ledger, &handle, &admission, mps::MemoryPressure::Paging, 1);
+    use mps::MemoryPressure::{Normal, Warning};
+    for pressure in [Normal, Warning, Warning, Normal] {
+        ledger.set_memory_pressure_for_test(pressure);
+        push_ram(&handle, MAC_TOTAL_MB, mac_reserve(), 90, 0);
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        let grant = *token.grant();
+        assert!(grant.squeezed && grant.unit_budget < 8);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![inside_its_pool(grant.unit_budget)]);
+        token.finish(WindowOutcome::Responded { oom: None });
+        assert_eq!(pressure_cap(&ledger).unwrap().units, 8);
+    }
+    assert_eq!(ramp_windows(&handle, &admission, 4), [8, 16, 32, 64]);
+    assert_eq!(pressure_cap(&ledger), None);
+}
+
 /// Only a paging window that memory or the ramp sized sets the size kept: not
 /// one the queue sized, unless memory cut that too. The size kept is a
 /// ceiling: a knee below it still decides.
@@ -3406,6 +3471,12 @@ fn a_death_cap_and_a_paging_cap_hold_the_smaller_batch() {
     );
     drop(admission);
 
+    assert_eq!(
+        pressure_cap(&ledger),
+        Some(paged),
+        "a death preserves the cap"
+    );
+
     // The model is reloaded while the Mac still pages.
     let handle = loaded_mps(Some(MAC_TOTAL_MB));
     let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
@@ -3421,4 +3492,32 @@ fn a_death_cap_and_a_paging_cap_hold_the_smaller_batch() {
         Some(4),
         "four windows are too early to retry"
     );
+}
+
+/// A death cap below the working size also bounds the paging cap a later
+/// paging window leaves: that window asked for no more than the death cap
+/// admits, so the paging cap regrows no further.
+#[test]
+fn a_paging_cap_after_a_death_regrows_no_further_than_the_death_cap() {
+    use crate::inferio::worker::BatchAttempt;
+
+    let (ledger, handle, admission) = ramped_mac_replica();
+    let token = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    assert_eq!(token.grant().unit_budget, 128);
+    handle.lock().unwrap().failed_batch = Some(BatchAttempt {
+        units: 64,
+        items: 64,
+    });
+    token.finish(WindowOutcome::WorkerDied);
+    drop(admission);
+
+    let handle = loaded_mps(Some(MAC_TOTAL_MB));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
+    let worker = ledger.health().swap_remove(0).workers.swap_remove(0);
+    assert_eq!(worker.death_cap_units, Some(32));
+    paging_windows(&ledger, &handle, &admission, mps::MemoryPressure::Paging, 1);
+    let cap = pressure_cap(&ledger).expect("capped by the paging window");
+    assert_eq!((cap.units, cap.regrow_to), (8, 32));
 }

@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::calibration::{
-    CalibrationProfiles, ProfileQuery, ProfileSeed, ProfileUpdate, TrialCadence,
+    CalibrationProfiles, DeviceMargin, ProfileQuery, ProfileSeed, ProfileUpdate, TrialCadence,
 };
 use super::cost::{CostAggregation, CostDimension, CostUnit, SEED_BUDGET_MB};
 use super::gpu::{GpuInventory, GpuMemory, GttBasis, MemoryQuery as GpuMemoryQuery};
@@ -321,9 +321,10 @@ pub const POOL_MARGIN_MAX_MPS: f64 = 4.0;
 /// in the same room is a tenth smaller.
 pub const OOM_MARGIN_STEP: f64 = 1.1;
 
-/// The most such raises a (model, device) takes. The pool ratio of one batch
-/// size varies by a few percent with the pool's history; a failure past
-/// three raises has another cause, and deflation alone answers it.
+/// Maximum raises per (model, device) in one process. In one WD-ViT run
+/// on an RX 6900 XT the pool ratio at 128 units ranged from 1.07 to 1.37.
+/// Three 10% raises compound to 33.1%, subject to the allocator ceiling.
+/// A later failure can still reflect an underestimated pool ratio.
 pub const OOM_MARGIN_MAX_STEPS: u32 = 3;
 
 /// Allocated delta below which a batch's pool ratio is allocator granularity,
@@ -460,6 +461,15 @@ pub struct FitSample {
     pub delta_mb: u64,
 }
 
+/// A live measurement's grant and the last ID issued before it settled.
+/// A later grant with an ID above both cannot have overlapped this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateWindow {
+    grant: u64,
+    through: u64,
+    budget: u64,
+}
+
 /// One throughput observation: a batch's units per second of its window's
 /// time from grant to settle, the time outside the batches shared out by
 /// batch time (units, not items). Runtime-only.
@@ -467,6 +477,8 @@ pub struct FitSample {
 struct ThroughputSample {
     units: u64,
     units_per_sec: f64,
+    /// Only a live window that ran at its budget can confirm a gain.
+    window: Option<RateWindow>,
     /// Other replicas with an overlapping window.
     occupants: u32,
     /// The batch grew the allocator pool; `None` without pool figures.
@@ -514,9 +526,11 @@ struct Trial {
     /// The fastest size measured and the size below it, once the trial has
     /// turned to the smaller size.
     best: (u64, u64),
-    /// It started from a size no trial here had placed, or one memory had
-    /// held the replica at: a clear difference moves it, on any count.
+    /// No trial here had placed the size, or room returned before the
+    /// replica measured it. A clear difference moves it on any count.
     opening: bool,
+    /// The next window rechecks an apparent gain at the requested size.
+    confirming: bool,
 }
 
 impl Trial {
@@ -532,6 +546,7 @@ impl Trial {
             looks_ahead: false,
             best: (working, working / 2),
             opening,
+            confirming: false,
         }
     }
 }
@@ -557,6 +572,9 @@ pub enum WindowOutcome {
     /// A response frame landed; `oom` is the tier that read an out-of-memory in
     /// the error frame, if any.
     Responded { oom: Option<ErrorFrameOom> },
+    /// A window with a per-input limit returned only transient failures.
+    /// Measurements distinguish an attempted batch from a complete refusal.
+    AllTransient,
     /// Aborted before a response: nothing is learned.
     Aborted,
     /// Process exit without evidence of memory exhaustion.
@@ -594,9 +612,9 @@ struct GrantCharge {
     /// Memory or host RAM cut the unit budget below the batch size and the
     /// window's content: the size is memory's, not the queue's.
     memory_cut: bool,
-    /// The fitted price cut this window's batch to the device's room: not
-    /// pre-fit, not a share beside another replica that is asking, and not
-    /// cut further by host RAM or an item cap.
+    /// The fitted price cut the batch to the device's room, or a full
+    /// step landed close enough for one margin raise to have cut it.
+    /// Excludes a smaller sharing or host RAM limit.
     room_bound: bool,
     /// The contention tag: the most other replicas holding a window on this GPU
     /// at once while this one was out; 0 is sole occupancy. See
@@ -642,51 +660,97 @@ struct Share {
 }
 
 /// A GPU replica's host RAM ceiling ([`VramLedger::ram_ceiling_locked`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct RamCeiling {
+    /// Room for an indivisible input. Zero means even one unit would
+    /// spend the reserve.
     units: u64,
-    /// `None` until measured: nothing is booked.
+    /// The batch target after demand sharing and startup uncertainty.
+    target: u64,
+    /// `None` until measured.
     cost: Option<RamCost>,
 }
 
-/// What a GPU replica's batch books in host RAM: `fixed_mb + units ×
-/// mb_per_unit` ([`measurements::ram_cost`]), up to
-/// [`Self::fitted_reach`]; a larger batch books `whole_mb_per_unit` per unit.
-#[derive(Debug, Clone, Copy, PartialEq)]
+impl RamCeiling {
+    /// One observed size can price an item-capped batch up to twice that
+    /// size. Keep the full room for an indivisible input.
+    fn packing_limit(&self) -> u64 {
+        match &self.cost {
+            Some(cost) if !cost.fitted => self.target.min(cost.fitted_reach()),
+            _ => self.target,
+        }
+    }
+}
+
+/// Host RAM for one batch. The fixed cost and upper per-unit price are
+/// fitted from growth over the post-startup baseline. A fresh worker also
+/// has to fund that startup once.
+#[derive(Debug, Clone, PartialEq)]
 struct RamCost {
     fixed_mb: f64,
     mb_per_unit: f64,
-    /// The costliest measured growth per unit with no fixed part taken out;
-    /// never below `mb_per_unit`.
-    whole_mb_per_unit: f64,
+    startup_mb: u64,
+    /// Rising high-water marks by batch size. A larger batch must at least
+    /// cover the most expensive smaller batch we observed.
+    lower_bound: Arc<[FitSample]>,
+    /// Slope before the upper per-unit adjustment. Used to extrapolate
+    /// downwards when the ring contains only larger batches.
+    slope_mb_per_unit: f64,
+    /// Per-unit growth beyond the largest sample, including the part the
+    /// first batch may have supplied from its retained memory.
+    growth_mb_per_unit: f64,
+    /// Growth over the baseline of the largest batch itself.
+    largest_mb: u64,
     /// From two sizes or more. From one size it prices item-capped windows,
     /// and after those at most [`Self::fitted_reach`].
     fitted: bool,
-    /// The largest batch it was measured at.
     measured_units: u64,
 }
 
 impl RamCost {
-    /// The largest batch the fitted figures price: [`RATCHET_FACTOR`] × the
-    /// largest measured.
     fn fitted_reach(&self) -> u64 {
         self.measured_units.saturating_mul(RATCHET_FACTOR)
     }
 
-    fn booking_mb(&self, units: u64) -> u64 {
-        let per_unit = if units > self.fitted_reach() {
-            self.whole_mb_per_unit
-        } else {
-            self.mb_per_unit
-        };
-        (self.fixed_mb + units as f64 * per_unit).ceil() as u64
+    fn fixed_cost_mb(&self) -> f64 {
+        self.startup_mb as f64 + self.fixed_mb
     }
 
-    /// The largest batch whose booking fits `room_mb`, at least one unit.
+    fn booking_mb(&self, units: u64) -> u64 {
+        let n = self
+            .lower_bound
+            .partition_point(|sample| sample.units <= units);
+        let point = self.lower_bound[n.saturating_sub(1)];
+        let mut mb = point.delta_mb as f64;
+        if self.fitted {
+            mb -= point.units.saturating_sub(units) as f64 * self.slope_mb_per_unit;
+            mb = mb.max(self.fixed_mb + units as f64 * self.mb_per_unit);
+        }
+        // A fit can mistake per-unit cost for a fixed expense. Extend the
+        // latest measured size at its whole rate. Extending an earlier,
+        // smaller size instead can charge its fixed cost many times over.
+        if units > self.measured_units {
+            let more = (units - self.measured_units) as f64;
+            mb = mb.max(self.largest_mb as f64 + more * self.growth_mb_per_unit);
+        }
+        self.startup_mb.saturating_add(mb.ceil() as u64)
+    }
+
+    /// The booking is monotone, including the steps at measured sizes.
+    /// Search that same rounded amount to keep the last MiB and the
+    /// one-unit floor identical in admission and accounting.
     fn units_within(&self, room_mb: f64) -> u64 {
-        let over = room_mb - self.fixed_mb;
-        let fitted = ((over / self.mb_per_unit).floor().max(1.0) as u64).min(self.fitted_reach());
-        fitted.max((over / self.whole_mb_per_unit).floor().max(0.0) as u64)
+        let mut low = 1;
+        let mut high = u64::MAX;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if self.booking_mb(mid) as f64 <= room_mb {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
     }
 }
 
@@ -709,6 +773,9 @@ struct WorkerEntry {
     aggregation: CostAggregation,
     /// `metadata.cost.epoch`: part of the profile key, bumped to invalidate.
     epoch: u32,
+    /// A replacement loaded a different cost dimension while this replica
+    /// was draining. Its outstanding memory still counts until settlement.
+    calibration_retired: bool,
     /// Missing or invalid cost dimension, priced as `(item, count)`; never
     /// counts as confirmed.
     degraded: bool,
@@ -732,11 +799,16 @@ struct WorkerEntry {
     reserved_at_load_mb: Option<u64>,
     /// Allocated memory at load, the fit's baseline; `None` yields no samples.
     allocated_at_load_mb: Option<u64>,
+    /// Growth still allocated before the most recent GPU batch. A
+    /// profile with no intercept must not spend that pool twice.
+    live_device_growth_mb: u64,
     /// Freshest allocator pool size, from the last response's memory sample.
     reserved_mb: Option<u64>,
     /// When [`Self::reserved_mb`]'s sample was captured; the trim and
     /// per-batch paths skip samples no newer than it.
     reserved_seen_at: Option<Instant>,
+    /// Replica-local. Another process does not inherit these allocations.
+    cpu_burst: Option<CpuBurst>,
     /// Outstanding grants: id → its charge.
     grants: HashMap<u64, GrantCharge>,
     /// Demand: requests in hand at the last grant request or settle.
@@ -781,6 +853,9 @@ struct WorkerEntry {
     /// the dispatcher releases it when this replica's window returns
     /// ([`Admission::take_trial_trim`]).
     trial_trim_due: bool,
+    /// A squeeze needs a busy replica's pool. Its dispatcher can release
+    /// that pool at the window boundary even with work queued.
+    squeezed_trim_due: bool,
     /// Trim replies that freed memory (`released_mb > 0`); `None` until a reply
     /// carried the figure.
     pool_releases: Option<u64>,
@@ -798,17 +873,37 @@ struct WorkerEntry {
     /// The baseline its RAM samples are measured over: the resident set at
     /// load, lowered to any lower level a batch left it at.
     ram_base_mb: Option<u64>,
-    /// Its resident set after the last batch.
+    /// Its resident set after the last batch. This is the fallback
+    /// baseline for a worker that did not report pre-batch RSS.
     ram_mb: Option<u64>,
+    /// PID reported by the running harness, which may be a child of a
+    /// launcher on Windows. Older workers do not supply one.
+    ram_pid: Option<u32>,
+    /// A host probe's resident reading, if newer than the last batch.
+    ram_live_mb: Option<u64>,
+    /// Capture time of the last batch RSS or paired host probe.
+    ram_seen_at: Instant,
     /// Host RAM capped its last grant ([`GrantCharge::ram_bound`]).
     ram_bound: bool,
     /// Its first batch ran; what that batch kept is in its load level.
     ram_started: bool,
+    /// Largest clean batch run by this replica, including batches
+    /// covered entirely by previously retained host memory.
+    ram_ran_units: u64,
     /// Items per batch until its host RAM cost is measured at two sizes
-    /// ([`VramLedger::item_cap_locked`]): 1 at load with a RAM side, doubled
-    /// after an item-capped window whose batch filled it, `None` once that
-    /// would hold a seed batch.
+    /// ([`VramLedger::item_cap_locked`]). One at load with a RAM side,
+    /// doubled after an item-capped window whose batch filled it.
     item_cap: Option<u32>,
+}
+
+/// A CPU batch's resident set after the call and the transient growth
+/// above both endpoints. A model's first batch can leave libraries or
+/// weights resident before the next batch has measured their reuse.
+#[derive(Clone, Copy)]
+struct CpuBurst {
+    resident_mb: u64,
+    per_unit_mb: f64,
+    already_resident: bool,
 }
 
 impl WorkerEntry {
@@ -840,7 +935,7 @@ impl WorkerEntry {
     /// the CPU device: what a batch freed is already in the free reading, and
     /// what stays resident is in use.
     fn reusable_pool_mb(&self) -> u64 {
-        if self.gpu == cpu::DEVICE_KEY {
+        if self.gpu == cpu::DEVICE_KEY || self.unit == CostUnit::None {
             0
         } else {
             self.pool_growth_mb()
@@ -869,7 +964,10 @@ impl WorkerEntry {
 
     /// Host RAM held now (the resident set); 0 without a RAM side.
     fn ram_resident_mb(&self) -> u64 {
-        self.ram_mb.or(self.ram_at_load_mb).unwrap_or(0)
+        self.ram_live_mb
+            .or(self.ram_mb)
+            .or(self.ram_at_load_mb)
+            .unwrap_or(0)
     }
 
     /// Resident growth since load: the RAM twin of [`Self::pool_growth_mb`].
@@ -1172,6 +1270,7 @@ struct Persisted {
     /// `(failed_trials, retest_after)` as [`calibration_store`] rounds them.
     cadence: (u32, u32),
     ram_retry_units: Option<u64>,
+    device_margin: Option<DeviceMargin>,
 }
 
 /// Per-(model, GPU) calibration state: the fit, its samples, the anchor and
@@ -1197,6 +1296,8 @@ struct ModelCalibration {
     /// [`OOM_MARGIN_MAX_STEPS`]. Kept for the life of this process; a
     /// reloaded replica inherits it.
     oom_margin_steps: u32,
+    /// Recent room-edge failure or clearance on this exact device.
+    device_margin: Option<DeviceMargin>,
     fit: Option<FitSnapshot>,
     /// The fit is this machine's own (computed here, or a local profile on the
     /// exact torch version); only such a fit is written back.
@@ -1230,6 +1331,9 @@ struct ModelCalibration {
     retest_after: u32,
     /// Trials in a row that left the working size in place.
     failed_trials: u32,
+    /// Those of `failed_trials` the shape ceiling held to the smaller size;
+    /// not stored ([`calibration_store`]), as the ceiling is not.
+    shape_held_trials: u32,
     /// What a trial the queue ran dry in had measured, as `(units,
     /// units/sec)`: what the store holds for a restart to go on with.
     unfinished: Vec<(u64, f64)>,
@@ -1264,6 +1368,11 @@ struct ModelCalibration {
     /// peak above `ram_at_load`. A matching local profile can restore
     /// the peaks. The replica always supplies its own load baseline.
     ram_samples: VecDeque<FitSample>,
+    /// Evidence of a sustained drop in cost, keyed by the old batch size.
+    /// A restart begins a new observation period at the stored peak.
+    ram_cheaper: HashMap<u64, CheaperBatches>,
+    /// Exact old peaks to retire on the next local store update.
+    retired_ram_peaks: VecDeque<FitSample>,
     /// What its batches book ([`measurements::ram_cost`]); `None` until a
     /// batch reported one.
     ram_cost: Option<RamCost>,
@@ -1272,6 +1381,13 @@ struct ModelCalibration {
     ram_startup_mb: u64,
     /// The largest first batch, in units ([`measurements::ram_cost`]).
     ram_first_units: u64,
+}
+
+#[derive(Default)]
+struct CheaperBatches {
+    count: usize,
+    /// The costliest actual observation at this size during the period.
+    at_size_mb: u64,
 }
 
 /// A batch size the impl itself reported it cannot run at this corpus's
@@ -1308,6 +1424,9 @@ struct ShapeCeilingChange {
 
 /// This replica's (model, GPU) calibration; the one place that key is built.
 fn cal_locked<'a>(state: &'a LedgerState, entry: &WorkerEntry) -> Option<&'a ModelCalibration> {
+    if entry.calibration_retired {
+        return None;
+    }
     state
         .calibration
         .get(&(entry.inference_id.clone(), entry.gpu.clone()))
@@ -1482,6 +1601,9 @@ struct LedgerState {
     inventory: GpuInventory,
     workers: HashMap<WorkerId, WorkerEntry>,
     calibration: HashMap<(String, String), ModelCalibration>,
+    /// Current unit of the in-memory history. A registry edit can change
+    /// this between loads, even before the first measurement comes back.
+    calibration_costs: HashMap<(String, String), (u32, CostUnit, CostAggregation)>,
     /// Bases loads reported this run per (model, GPU); `None` = no memory of
     /// its own. The first tier of load-reservation sizing.
     remembered_bases: HashMap<(String, String), Option<u64>>,
@@ -1490,10 +1612,10 @@ struct LedgerState {
     /// The least an unrunnable replica showed a (model, GPU) needs for one
     /// item; later loads are refused against it until a clean window clears it.
     remembered_working_sets: HashMap<(String, String), u64>,
-    /// When repeated worker deaths or host allocation failures at the
-    /// floor triggered a temporary load refusal. It lasts for
-    /// the configured load cooldown ceiling from then, or until a clean window.
-    death_verdicts: HashMap<(String, String), Instant>,
+    /// Time and strike count of a temporary refusal after repeated deaths,
+    /// host allocation failures or device contention. It lasts for the
+    /// configured load cooldown ceiling or until a clean window.
+    death_verdicts: HashMap<(String, String), (Instant, u32)>,
     /// Trims waiting for the manager to route to dispatchers.
     pending_trims: Vec<TrimRequest>,
     /// Once-per-(model, GPU) guard on the free-sample total mismatch WARN.
@@ -1640,7 +1762,13 @@ impl VramLedger {
             }),
             memory_query: inventory.memory_query(),
             cpu_query: inventory.cpu_memory_query(),
-            probe_external: true,
+            // A synthetic CPU-only inventory in a unit test must never
+            // replace its simulated reading with this machine's real RAM.
+            // Explicit probe stubs and injected procfs roots still work.
+            probe_external: !cfg!(test)
+                || !matches!(inventory.gpus(), Some([gpu]) if gpu.uuid == cpu::DEVICE_KEY)
+                || !matches!(inventory.cpu_memory_query(), GpuMemoryQuery::Cpu { roots, .. }
+                    if roots == cpu::MemRoots::default()),
         })
     }
 

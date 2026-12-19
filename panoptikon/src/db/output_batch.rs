@@ -75,6 +75,33 @@ async fn submit_output(index_db: &str, unit: OutputWriteUnit) -> oneshot::Receiv
     rx
 }
 
+/// Wait for the flush that owns the pending writes, without holding the
+/// registry or queue lock. A failed flush releases these waiters too.
+async fn wait_for_idle(batcher: &Batcher) {
+    let wait = {
+        let mut queue = batcher.lock();
+        if !queue.flushing && queue.pending.is_empty() {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        queue.idle_waiters.push(tx);
+        rx
+    };
+    let _ = wait.await;
+}
+
+/// After joining an interrupted job's item tasks, let this index's queued
+/// writes finish before recounting or removing the job's outputs.
+pub(crate) async fn drain_batcher(index_db: &str) {
+    let Some(batchers) = BATCHERS.get() else {
+        return;
+    };
+    let batcher = batchers.lock().await.get(index_db).cloned();
+    if let Some(batcher) = batcher {
+        wait_for_idle(&batcher).await;
+    }
+}
+
 /// Waits until every queued write has been handed to the index writer.
 /// Shutdown calls this before the writer's own barrier.
 pub(crate) async fn drain_all_batchers() {
@@ -83,16 +110,7 @@ pub(crate) async fn drain_all_batchers() {
     };
     let all: Vec<Arc<Batcher>> = batchers.lock().await.values().cloned().collect();
     for batcher in all {
-        let wait = {
-            let mut queue = batcher.lock();
-            if !queue.flushing && queue.pending.is_empty() {
-                continue;
-            }
-            let (tx, rx) = oneshot::channel();
-            queue.idle_waiters.push(tx);
-            rx
-        };
-        let _ = wait.await;
+        wait_for_idle(&batcher).await;
     }
 }
 
@@ -282,6 +300,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_job_drain_waits_for_its_abandoned_outputs_only() {
+        let _test_env = test_data_dir();
+        let (index_db, job_id) = extraction_test_db(2).await;
+        let (unrelated, _) = extraction_test_db(1).await;
+        let mut blocker = crate::db::open_index_db_write_no_user_data(&index_db)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        for sha in ["sha0", "sha1"] {
+            drop(submit_output(&index_db, tag_unit(job_id, sha, &["cat"])).await);
+            tokio::task::yield_now().await;
+        }
+        let drain = drain_batcher(&index_db);
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(5), drain_batcher(&unrelated))
+            .await
+            .expect("one blocked index must not block other drains");
+        sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+            .await
+            .expect("the writes have been released");
+        assert_eq!(tag_links(&index_db).await, 2);
+    }
+
     // A panic in the flush task must not wedge the queue: `flushing` goes
     // back to false, the writes it left queued are told, and the next write
     // still goes through.
@@ -298,10 +345,16 @@ mod tests {
         let second = submit_output(&index_db, tag_unit(job_id, "sha1", &["hat"])).await;
         let third = submit_output(&index_db, tag_unit(job_id, "sha2", &["bat"])).await;
 
+        let drain = drain_batcher(&index_db);
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
         assert!(
             first.await.is_err(),
             "the panicking group's own submitter loses its reply channel"
         );
+        tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+            .await
+            .expect("a failed flush must release an interrupted job");
         for rx in [second, third] {
             let answered = rx.await.expect("the guard answers the writes it strands");
             assert!(answered.is_err(), "a stranded write is failed, not lost");

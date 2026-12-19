@@ -2,7 +2,7 @@
 use super::unified_memory::{APU_TOTAL_MB, apu_device, apu_ledger};
 use super::*;
 
-/// `none`-class models, workers with no GPU at all, and GPUs outside
+/// Unmeasured `none`-class models, workers with no GPU at all, and GPUs outside
 /// the inventory get no admission — they take the unpriced dispatch path.
 #[test]
 fn unadmissible_replicas_get_no_handle() {
@@ -47,6 +47,84 @@ fn unadmissible_replicas_get_no_handle() {
             .is_none(),
         "a GPU the inventory does not list"
     );
+}
+
+/// A sequential engine with a verified per-process figure never gets a
+/// grant. Its loaded weights count once and the free reading its last
+/// response carried affects the very next grant on the same card.
+#[test]
+fn a_verified_grantless_engine_is_a_resident_without_a_share() {
+    let ledger = ledger(10_000, no_margin());
+    let none = CostDimension {
+        unit: CostUnit::None,
+        aggregation: None,
+        seed_units: None,
+        ..item_cost(1)
+    };
+    let local_engine = |base, kind: &str| {
+        let handle = loaded(Some(base), None);
+        {
+            let mut telemetry = handle.lock().unwrap();
+            let report = &mut telemetry.load.as_mut().unwrap().value;
+            report.base_method = Some("nvml_process".to_owned());
+            report.device_kind = Some(kind.to_owned());
+            report.memory = Some(MemorySample {
+                free_mb: Some(7000),
+                free_source: Some("nvml".to_owned()),
+                ..MemorySample::default()
+            });
+        }
+        handle
+    };
+    for (base, kind) in [(0, "cuda"), (10_000, "cuda"), (1000, "cpu")] {
+        assert!(
+            ledger
+                .register_worker("g/bad", none, &local_engine(base, kind), None)
+                .is_none()
+        );
+    }
+    let handle = local_engine(3000, "cuda");
+    let resident = ledger
+        .register_worker("g/sequence", none, &handle, None)
+        .unwrap();
+    assert!(resident.resident_only);
+    assert!(resident.request_grant(4, None, 1, 0).is_none());
+    let device = &ledger.health()[0];
+    assert_eq!(device.external_mb, 0);
+    assert_eq!(device.headroom_mb, 7000);
+    assert_eq!(device.workers[0].footprint_mb, 3000);
+    assert_eq!(
+        (device.workers[0].seed_units, device.workers[0].unit_budget),
+        (0, 0)
+    );
+    let neighbour = loaded(Some(1000), Some(0));
+    let other = register_item_worker(&ledger, "g/other", 8, &neighbour).unwrap();
+    push_memory(&handle, 5000, 0);
+    let token = other.request_grant(8, None, 1, 0).unwrap();
+    assert_eq!(
+        token.grant().mb + token.grant().device_reserve_mb,
+        5000,
+        "no batch share for the engine"
+    );
+    assert_eq!(ledger.health()[0].external_mb, 1000);
+    drop(token);
+    drop(resident);
+    assert_eq!(ledger.headroom_mb(GPU), 8000);
+
+    // A grantless engine has no pending seed batch either. When a
+    // second scaling model arrives, it can spend all the remaining
+    // 2440 MiB alongside the first one's in-flight 2560 MiB.
+    let active = local_engine(3000, "cuda");
+    let _resident = ledger
+        .register_worker("g/sequence", none, &active, None)
+        .unwrap();
+    let newcomer = loaded(Some(1000), Some(0));
+    let third = register_item_worker(&ledger, "g/third", 8, &newcomer).unwrap();
+    push_memory(&active, 5000, 0);
+    let busy = other.request_grant(8, None, 1, 0).unwrap();
+    assert_eq!(busy.grant().mb, 2560);
+    let last = third.request_grant(8, None, 1, 0).unwrap();
+    assert_eq!((last.grant().unit_budget, last.grant().mb), (7, 2440));
 }
 
 /// A two-GPU ROCm-shaped ledger: keys in `GPU-BDF-…` form, a PCI

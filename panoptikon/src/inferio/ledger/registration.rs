@@ -583,10 +583,7 @@ impl VramLedger {
         })
     }
 
-    /// Register a freshly loaded replica, or `None` when it takes the unpriced
-    /// path (a `none`-class model, or no device the ledger knows). The device
-    /// is the one the worker reported ([`Self::resolve_gpu`]); `expected_gpu`
-    /// is diagnostic only.
+    #[cfg(test)]
     pub fn register_worker(
         self: &Arc<Self>,
         inference_id: &str,
@@ -594,20 +591,46 @@ impl VramLedger {
         telemetry: &TelemetryHandle,
         expected_gpu: Option<&str>,
     ) -> Option<Admission> {
-        let aggregation = cost.aggregation?;
-        if !cost.scales() {
-            return None;
-        }
+        self.register_loaded_worker(inference_id, cost, telemetry, expected_gpu, None)
+    }
+
+    /// Register a freshly loaded replica on the device the worker reports.
+    /// A non-scaling model normally needs no ledger entry. A verified
+    /// process footprint can be charged without enabling batch grants.
+    pub fn register_loaded_worker(
+        self: &Arc<Self>,
+        inference_id: &str,
+        cost: CostDimension,
+        telemetry: &TelemetryHandle,
+        expected_gpu: Option<&str>,
+        reservation: Option<&mut LoadReservation>,
+    ) -> Option<Admission> {
         let seed_units = u64::from(cost.seed_units.unwrap_or(1)).max(1);
-        let stamped = {
+        let (stamped, ram_pid) = {
             let telemetry = match telemetry.lock() {
                 Ok(telemetry) => telemetry,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            telemetry.load.clone()
-        }?;
+            (telemetry.load.clone()?, telemetry.pid)
+        };
         let loaded_at = stamped.captured_at;
         let report = stamped.value;
+        let resident_only = !cost.scales();
+        let aggregation = if resident_only {
+            // A grantless remote API may run in a CUDA-capable process.
+            // Only a local engine that positively measured its own
+            // footprint on an identified GPU may claim residency.
+            if report.base_method.as_deref() != Some("nvml_process")
+                || report.base_mb.unwrap_or(0) == 0
+                || report.gpu_uuid.is_none()
+                || report.device_kind.as_deref() != Some("cuda")
+            {
+                return None;
+            }
+            CostAggregation::Count
+        } else {
+            cost.aggregation?
+        };
         let (adoption, masked, resolution) = {
             let mut state = self.lock();
             let adoption = Self::adopt_unified_total_locked(&mut state, &report);
@@ -621,10 +644,17 @@ impl VramLedger {
             log.emit(inference_id);
         }
         let (gpu, gpu_name) = resolution.admit?;
+        if resident_only && report.gpu_uuid.as_deref() != Some(gpu.as_str()) {
+            return None;
+        }
         // The card's architecture (the profile key): first answer wins.
         let (gpu_arch, arch_disagreement, integrated_disagreement) = {
             let mut state = self.lock();
-            let unified = state.gpus.get(&gpu)?.unified_ram_mb.is_some();
+            let device = state.gpus.get(&gpu)?;
+            let unified = device.unified_ram_mb.is_some();
+            if resident_only && (unified || report.base_mb? >= device.total_mb) {
+                return None;
+            }
             let integrated_disagreement = report
                 .gpu_integrated
                 .filter(|integrated| *integrated != unified)
@@ -668,6 +698,7 @@ impl VramLedger {
         let seed = self
             .profiles
             .as_ref()
+            .filter(|_| !resident_only)
             .zip(gpu_arch.as_deref())
             .and_then(|(profiles, arch)| {
                 profiles.lookup(&ProfileQuery {
@@ -682,6 +713,29 @@ impl VramLedger {
             });
         let mut state = self.lock();
         let key = (inference_id.to_owned(), gpu.clone());
+        // A TTL reload normally resumes the same calibration. When the
+        // registry changed the unit, keep load-time RSS (measured in MiB)
+        // but retire the old fit, working size, trial and sample rings
+        // before seeding from the new profile. A draining replica can
+        // still settle its old grant without training the new history.
+        let identity = (cost.epoch, cost.unit, aggregation);
+        if state
+            .calibration_costs
+            .insert(key.clone(), identity)
+            .is_some_and(|prior| prior != identity)
+        {
+            if let Some(cal) = state.calibration.get_mut(&key) {
+                *cal = ModelCalibration {
+                    load_rss_mb: cal.load_rss_mb,
+                    ..Default::default()
+                };
+            }
+            for other in state.workers.values_mut() {
+                if other.inference_id == inference_id && other.gpu == gpu {
+                    other.calibration_retired = true;
+                }
+            }
+        }
         // A load reporting no base never erases a known one.
         let known_base = state.remembered_bases.get(&key).copied().flatten();
         if report.base_mb.is_some() || known_base.is_none() {
@@ -710,7 +764,7 @@ impl VramLedger {
         Self::seed_calibration_locked(
             &mut state,
             &key,
-            self.profiles.is_some(),
+            self.profiles.is_some() && !resident_only,
             seed,
             inference_id,
             &gpu,
@@ -750,6 +804,7 @@ impl VramLedger {
                 unit: cost.unit,
                 aggregation,
                 epoch: cost.epoch,
+                calibration_retired: false,
                 degraded: cost.degraded,
                 canvas_pixels: cost.canvas_pixels,
                 max_tokens: cost.max_tokens,
@@ -763,8 +818,10 @@ impl VramLedger {
                 base_recorded: report.base_mb.is_some(),
                 reserved_at_load_mb: pool_at_load,
                 allocated_at_load_mb: report.allocated_at_load_mb,
+                live_device_growth_mb: 0,
                 reserved_mb: pool_at_load,
                 reserved_seen_at: None,
+                cpu_burst: None,
                 grants: HashMap::new(),
                 pending_requests: 0,
                 remaining_items: None,
@@ -784,6 +841,7 @@ impl VramLedger {
                 alloc_retries_total: None,
                 idle_release_gave_nothing: false,
                 trial_trim_due: false,
+                squeezed_trim_due: false,
                 pool_releases: None,
                 last_release_mb: None,
                 last_release_ms: None,
@@ -792,11 +850,20 @@ impl VramLedger {
                 ram_at_load_mb,
                 ram_base_mb: ram_at_load_mb,
                 ram_mb: None,
+                ram_pid,
+                ram_live_mb: None,
+                ram_seen_at: loaded_at,
                 ram_bound: false,
                 ram_started: false,
-                item_cap: ram_at_load_mb.map(|_| 1),
+                ram_ran_units: 0,
+                item_cap: ram_at_load_mb.filter(|_| !resident_only).map(|_| 1),
             },
         );
+        // No peer may see both the incoming reservation and the new
+        // resident, or a gap between them, on either device.
+        if let Some(reservation) = reservation {
+            reservation.release_locked(self, &mut state);
+        }
         drop(state);
         tracing::debug!(
             model = %inference_id,
@@ -811,6 +878,8 @@ impl VramLedger {
         Some(Admission {
             ledger: Arc::clone(self),
             worker: id,
+            resident_only,
+            voluntary_unload: false,
         })
     }
 
@@ -821,11 +890,27 @@ impl VramLedger {
     /// departure is stamped so the next grant request refreshes the reading
     /// ([`super::external_memory::refresh_due`]) and older samples are
     /// refused.
-    fn forget_worker(&self, worker: WorkerId) {
+    fn forget_worker(&self, worker: WorkerId, voluntary_unload: bool) {
         let mut state = self.lock();
         let Some(entry) = state.workers.remove(&worker) else {
             return;
         };
+        // Paging limits describe this load's memory pressure. A sibling
+        // still running on this device needs the same limit. A death
+        // must also carry it through the resulting automatic reload.
+        if voluntary_unload
+            && !entry.calibration_retired
+            && !state.workers.values().any(|other| {
+                !other.calibration_retired
+                    && other.gpu == entry.gpu
+                    && other.inference_id == entry.inference_id
+            })
+            && let Some(cal) = state
+                .calibration
+                .get_mut(&(entry.inference_id.clone(), entry.gpu.clone()))
+        {
+            cal.pressure_cap = None;
+        }
         let departed = [
             (entry.gpu.clone(), entry.footprint_mb()),
             (cpu::DEVICE_KEY.to_owned(), entry.ram_resident_mb()),
@@ -885,9 +970,18 @@ impl VramLedger {
 pub struct Admission {
     ledger: Arc<VramLedger>,
     worker: WorkerId,
+    /// A non-scaling engine with a verified device footprint.
+    pub(in crate::inferio) resident_only: bool,
+    voluntary_unload: bool,
 }
 
 impl Admission {
+    /// Consume the handle after a successful, requested worker shutdown.
+    /// Other drops include crashes and automatic reloads.
+    pub(in crate::inferio) fn finish_unload(mut self) {
+        self.voluntary_unload = true;
+    }
+
     /// This replica's ledger id, as a [`TrimRequest`] names it.
     pub fn worker_id(&self) -> u64 {
         self.worker
@@ -952,6 +1046,27 @@ impl Admission {
             .await;
     }
 
+    /// One release at a window boundary can satisfy both a batch size
+    /// trial and a neighbour's request for memory. An idle trim message
+    /// alone cannot reach a worker with more requests already queued.
+    pub(in crate::inferio) fn take_boundary_trim(&self) -> Option<&'static str> {
+        let mut state = self.ledger.lock();
+        let entry = state.workers.get_mut(&self.worker)?;
+        if !entry.grants.is_empty() {
+            return None;
+        }
+        let squeezed = std::mem::take(&mut entry.squeezed_trim_due);
+        if std::mem::take(&mut entry.trial_trim_due) {
+            return Some(TRIM_TRIGGER_TRIAL);
+        }
+        (squeezed
+            && entry.reusable_pool_mb() >= TRIM_SLACK_MB
+            && entry
+                .last_trim_at
+                .is_none_or(|at| at.elapsed() >= TRIM_DEBOUNCE))
+        .then_some(TRIM_TRIGGER_SQUEEZED)
+    }
+
     /// Whether a trial left this replica's pool to release at the window
     /// boundary. The answer is given once.
     pub fn take_trial_trim(&self) -> bool {
@@ -962,7 +1077,15 @@ impl Admission {
             .is_some_and(|entry| std::mem::take(&mut entry.trial_trim_due))
     }
 
-    /// Record a `trim` answer ([`VramLedger::note_trimmed`]).
+    /// A release can be visible in the allocator before it reaches the
+    /// driver's free-memory counter. Check before pricing the next window.
+    pub async fn finish_trim(&self, reply: TrimReply) {
+        if self.ledger.note_trimmed(self.worker, reply) {
+            self.ledger.refresh_after_trim(self.worker).await;
+        }
+    }
+
+    #[cfg(test)]
     pub fn note_trimmed(&self, reply: TrimReply) {
         self.ledger.note_trimmed(self.worker, reply);
     }
@@ -1041,6 +1164,9 @@ impl Admission {
         queued_behind: usize,
         byte_bound: bool,
     ) -> Option<GrantToken> {
+        if self.resident_only {
+            return None;
+        }
         self.ledger.request_grant(
             self.worker,
             window_units,
@@ -1064,6 +1190,9 @@ impl Admission {
             let mut state = self.ledger.lock();
             if let Some(entry) = state.workers.get_mut(&self.worker) {
                 entry.pending_requests = pending;
+                if entry.calibration_retired {
+                    return;
+                }
             }
             let dry = pending == 0 && VramLedger::note_queue_dry_locked(&mut state, self.worker);
             let stored = dry && self.ledger.profiles.is_some();
@@ -1079,6 +1208,7 @@ impl Admission {
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        self.ledger.forget_worker(self.worker);
+        self.ledger
+            .forget_worker(self.worker, self.voluntary_unload);
     }
 }

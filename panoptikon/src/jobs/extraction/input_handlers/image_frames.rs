@@ -108,7 +108,7 @@ pub(super) async fn build_image_frames_inputs(
     for frame in sliced.into_iter().take(max_frames) {
         outputs.push(InferenceInput::new(
             json!({}),
-            Some(InferenceFile::Bytes(frame)),
+            Some(InferenceFile::Bytes(frame.into())),
         ));
     }
     Ok(outputs)
@@ -176,7 +176,7 @@ pub(super) async fn load_base_frames(
             } else {
                 None
             };
-            let extracted = tokio::task::spawn_blocking({
+            let extracted = crate::heap::spawn_blocking({
                 let path = item.path.clone();
                 move || extract_video_frames(&path, 4, duration, content_end_ms)
             })
@@ -721,7 +721,7 @@ fn temp_dir_path() -> PathBuf {
 /// pdfium read the file itself.
 async fn render_pdf_frames(path: &str) -> ApiResult<Vec<BaseFrame>> {
     let owned = path.to_string();
-    let pages = tokio::task::spawn_blocking(move || {
+    let pages = crate::heap::spawn_blocking(move || {
         crate::jobs::files::render_pdf_pages(std::path::Path::new(&owned))
     })
     .await
@@ -756,7 +756,7 @@ async fn render_pdf_frames(path: &str) -> ApiResult<Vec<BaseFrame>> {
 /// gateway's own I/O around the render stays transient.
 async fn render_html_frames(path: &str) -> ApiResult<Vec<BaseFrame>> {
     let owned = path.to_string();
-    let shot = tokio::task::spawn_blocking(move || {
+    let shot = crate::heap::spawn_blocking(move || {
         crate::jobs::files::render_html_screenshot_classified(std::path::Path::new(&owned))
     })
     .await

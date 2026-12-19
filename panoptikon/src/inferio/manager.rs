@@ -43,7 +43,8 @@ use tokio::task::JoinHandle;
 use super::calibration::CalibrationProfiles;
 use super::cost::{CostDimension, CostUnit};
 use super::dispatch::{
-    DispatchMsg, DispatchRequest, DispatcherContext, ModelStats, Replica, Unsent, run_dispatcher,
+    Death, DispatchMsg, DispatchRequest, DispatcherContext, ModelStats, Replica, Unsent,
+    run_dispatcher,
 };
 use super::gpu::{GpuInfo, GpuInventory};
 use super::ledger::{Admission, GpuBudgetHealth, LoadReservation, VramBudgets, VramLedger};
@@ -136,8 +137,8 @@ impl std::fmt::Display for LoadCooldownError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "model {} is unavailable for another {} s: {} consecutive load \
-             failures put it in a cooldown until {}. Last failure: {}",
+            "model {} is unavailable for another {} s: {} consecutive failures \
+             put it in a cooldown until {}. Last failure: {}",
             self.model,
             self.retry_after_secs,
             self.failures,
@@ -251,9 +252,14 @@ pub struct HealthReport {
     pub vram: Vec<GpuBudgetHealth>,
     /// Models whose loads are failing, sorted by inference_id.
     pub load_cooldowns: Vec<LoadCooldownHealth>,
-    /// Inference client transports held by this process, by base URL. A
-    /// gateway forwarding to a remote inference server reports its own here.
+    /// Inference client transports by base URL on the process answering this
+    /// request. A gateway reports its own clients here.
     pub inference_clients: Vec<crate::inferio_client::InferenceTransportHealth>,
+    /// On forwarded reports, one client list per upstream process, nearest
+    /// gateway first and the inference server last. Absent on direct reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_inference_clients:
+        Option<Vec<Vec<crate::inferio_client::InferenceTransportHealth>>>,
     /// How much of the predict-body budget is spoken for, and refusals so far.
     pub predict_body_budget: crate::inferio::http::PredictBodyBudgetHealth,
 }
@@ -262,7 +268,7 @@ pub struct HealthReport {
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LoadCooldownHealth {
     pub inference_id: String,
-    /// Consecutive failed loads.
+    /// Consecutive failed loads or fatal worker exits during prediction.
     pub failures: u32,
     /// The failure that armed the current window (clamped to 2000 bytes).
     pub last_error: String,
@@ -288,7 +294,8 @@ pub struct ModelHealth {
     pub queue_depth: usize,
     /// Windows currently executing on replicas.
     pub in_flight_windows: usize,
-    /// Unit budget of the last window's grant; `null` on the unpriced path.
+    /// Last dispatched unit budget. An unpriced window sets this to
+    /// `null`, and a window refused before dispatch leaves it unchanged.
     pub last_grant_units: Option<u64>,
     /// Inputs in the most recently dispatched window; `null` until the first.
     pub last_window_items: Option<u32>,
@@ -401,6 +408,10 @@ pub struct BatchHealth {
     /// The pool release this batch re-grew from (`"trim"`, `"shrink"`,
     /// `"growth"` or `"spill"`), on the first batch after it only.
     pub regrow_after: Option<String>,
+    /// Worker resident set in MiB before, during and after the batch.
+    pub rss_before_mb: Option<u64>,
+    pub peak_rss_mb: Option<u64>,
+    pub rss_after_mb: Option<u64>,
     /// Free device memory read before the batch.
     pub free_mb: Option<u64>,
 }
@@ -445,6 +456,9 @@ impl ReplicaTelemetryHealth {
                 alloc_retries: sample.measurement.alloc_retries,
                 spilled: sample.measurement.spilled,
                 regrow_after: sample.measurement.regrow_after.clone(),
+                rss_before_mb: sample.measurement.rss_before_mb,
+                peak_rss_mb: sample.measurement.peak_rss_mb,
+                rss_after_mb: sample.measurement.rss_after_mb,
                 free_mb: sample.measurement.free_mb,
             })
             .collect();
@@ -741,6 +755,18 @@ struct ModelHandle {
     telemetry: Vec<TelemetryHandle>,
 }
 
+impl ModelHandle {
+    fn stop(self) -> JoinHandle<()> {
+        // A window may have left the queue but still be waiting on RAM.
+        // Close dispatch before posting the shutdown message.
+        self.stats
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.tx.send(DispatchMsg::Shutdown);
+        self.task
+    }
+}
+
 #[derive(Default)]
 struct ManagerState {
     cache: CacheState,
@@ -750,6 +776,10 @@ struct ManagerState {
     next_generation: u64,
     shutting_down: bool,
     cooldowns: LoadCooldowns,
+    /// Consecutive deaths during accepted predicts, for workers without
+    /// ledger grants. Only failing models need an entry. An unknown device
+    /// gets one streak, regardless of replica count.
+    unpriced_deaths: HashMap<String, HashMap<Option<String>, u32>>,
 }
 
 /// RAII handle for a pin refcount in [`CacheState`], so cancellation still
@@ -1156,6 +1186,7 @@ impl ModelManager {
             vram,
             load_cooldowns,
             inference_clients: crate::inferio_client::endpoint_health(),
+            upstream_inference_clients: None,
             predict_body_budget: crate::inferio::http::predict_body_budget_health(),
         }
     }
@@ -1169,32 +1200,45 @@ impl ModelManager {
         &self.registry
     }
 
-    /// Graceful shutdown: stop the sweeper, refuse new loads/predicts, fail
-    /// queued requests, and run every worker's graceful stop ladder.
-    /// Write-locking `load_barrier` waits for in-flight loads to park their
-    /// discarded workers in `draining`, so the second drain awaits them too.
-    pub async fn shutdown(&self) {
+    /// Refuse new work and wake queued callers as soon as shutdown starts.
+    /// Never wait for workers here. Job cancellation and the writer flush have
+    /// priority over waiting for the graceful worker drain.
+    pub(crate) fn begin_shutdown(&self) {
         if let Some(handle) = self.sweeper.lock().unwrap().take() {
             handle.abort();
         }
-        let mut handles = Vec::new();
-        {
-            let mut state = self.state.lock().unwrap();
-            state.shutting_down = true;
-            for (_, handle) in state.models.drain() {
-                let _ = handle.tx.send(DispatchMsg::Shutdown);
-                handles.push(handle.task);
+        let mut state = self.state.lock().unwrap();
+        state.shutting_down = true;
+        for (_, handle) in std::mem::take(&mut state.models) {
+            state.draining.push(handle.stop());
+        }
+        state.cache = CacheState::default();
+    }
+
+    /// Join the graceful drain, starting it here for standalone callers.
+    /// Write-locking `load_barrier` waits for in-flight loads to park their
+    /// discarded workers in `draining`, so the second drain awaits them too.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        // Dropping a Tokio JoinHandle detaches the task. If the gateway's
+        // shutdown deadline expires, cancel outstanding dispatchers so their
+        // workers and process-group guards are dropped while still supervised.
+        struct Drain(Vec<JoinHandle<()>>);
+        impl Drop for Drain {
+            fn drop(&mut self) {
+                for task in &self.0 {
+                    task.abort();
+                }
             }
-            handles.append(&mut state.draining);
-            state.cache = CacheState::default();
         }
-        {
-            let _drain_guard = self.load_barrier.write().await;
-            let mut state = self.state.lock().unwrap();
-            handles.append(&mut state.draining);
-        }
+        let mut handles = Drain(std::mem::take(&mut self.state.lock().unwrap().draining));
         let drain = async {
-            for handle in handles {
+            {
+                let _drain_guard = self.load_barrier.write().await;
+                let mut state = self.state.lock().unwrap();
+                handles.0.append(&mut state.draining);
+            }
+            for handle in &mut handles.0 {
                 if let Err(err) = handle.await
                     && err.is_panic()
                 {
@@ -1209,6 +1253,28 @@ impl ModelManager {
         }
     }
 
+    /// A successful load proves only that the weights fit. A completed
+    /// window clears the streak for that device, just as on the priced path.
+    pub(super) fn clear_unpriced_deaths(
+        &self,
+        inference_id: &str,
+        generation: u64,
+        gpu: Option<String>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .models
+            .get(inference_id)
+            .is_some_and(|handle| handle.generation == generation)
+            && let Some(devices) = state.unpriced_deaths.get_mut(inference_id)
+        {
+            devices.remove(&gpu);
+            if devices.is_empty() {
+                state.unpriced_deaths.remove(inference_id);
+            }
+        }
+    }
+
     /// After a fatal worker death: drop the model from all bookkeeping so the
     /// next predict reloads it. The generation guards against a respawn race.
     ///
@@ -1216,20 +1282,28 @@ impl ModelManager {
     /// the ledger condemned the model on (it did not fit the card) arms the
     /// load-failure cooldown with its message, so the reload waits instead of
     /// respawning on the next item; also when the model was unloaded meanwhile.
-    pub(crate) fn handle_worker_death(
+    pub(super) fn handle_worker_death(
         &self,
         inference_id: &str,
         generation: u64,
-        deaths: &[(&str, &str)],
+        deaths: &[Death],
     ) {
         let mut state = self.state.lock().unwrap();
-        let window = deaths
+        let mut window = deaths
             .iter()
-            .find(|(gpu, _)| self.ledger.was_condemned(inference_id, gpu))
-            .and_then(|(_, message)| {
-                state
-                    .cooldowns
-                    .note_failure(inference_id, message, &self.cfg.loads, Instant::now())
+            .find(|death| {
+                death
+                    .gpu
+                    .as_deref()
+                    .is_some_and(|gpu| self.ledger.was_condemned(inference_id, gpu))
+            })
+            .and_then(|death| {
+                state.cooldowns.note_failure(
+                    inference_id,
+                    &death.message,
+                    &self.cfg.loads,
+                    Instant::now(),
+                )
             });
         let matches = state
             .models
@@ -1237,6 +1311,48 @@ impl ModelManager {
             .is_some_and(|handle| handle.generation == generation);
         if !matches {
             return;
+        }
+        // A grantless engine, or a worker with no reliable device identity,
+        // never settles a grant. Bound repeated crashes here, without
+        // attributing a memory cost. A replica set lost together costs at
+        // most one strike per device. Aborts, idle exits and trims cost none.
+        let mut counted = HashSet::new();
+        let limit = self
+            .cfg
+            .loads
+            .cooldown_max
+            .min(Duration::from_secs(MAX_COOLDOWN_SECS));
+        for death in deaths
+            .iter()
+            .filter(|death| death.unpriced_predict && !limit.is_zero())
+        {
+            if !counted.insert(death.gpu.as_deref()) {
+                continue;
+            }
+            let strikes = state
+                .unpriced_deaths
+                .entry(inference_id.to_owned())
+                .or_default()
+                .entry(death.gpu.clone())
+                .or_default();
+            *strikes = strikes.saturating_add(1);
+            let failures = *strikes;
+            if failures >= super::ledger::OOM_WINDOWS_AT_FLOOR {
+                let last_error = format!(
+                    "Worker exited during {failures} consecutive predictions. Check the worker logs and available memory. Reloads are paused for {} s.",
+                    limit.as_secs()
+                );
+                state.cooldowns.entries.insert(
+                    inference_id.to_owned(),
+                    CooldownEntry {
+                        failures,
+                        last_error,
+                        window: limit,
+                        until: Instant::now() + limit,
+                    },
+                );
+                window = Some(limit);
+            }
         }
         tracing::warn!(
             model = %inference_id,
@@ -1300,8 +1416,7 @@ impl ModelManager {
     fn begin_unload(state: &mut ManagerState, inference_id: &str) {
         if let Some(handle) = state.models.remove(inference_id) {
             tracing::debug!(model = %inference_id, "unloading model");
-            let _ = handle.tx.send(DispatchMsg::Shutdown);
-            state.draining.push(handle.task);
+            state.draining.push(handle.stop());
         }
     }
 
@@ -1320,7 +1435,7 @@ impl ModelManager {
     ) -> Result<TouchOutcome> {
         let mut state = self.state.lock().unwrap();
         if state.shutting_down {
-            bail!("the model manager is shutting down");
+            return Err(Unattempted::unloaded("the model manager is shutting down"));
         }
         let unloads =
             state
@@ -1572,7 +1687,9 @@ impl ModelManager {
             });
             state.draining.push(discard);
             drop(state);
-            bail!("model {inference_id} was unloaded while it was loading");
+            return Err(Unattempted::unloaded(format!(
+                "model {inference_id} was unloaded while it was loading"
+            )));
         }
         let generation = state.next_generation;
         state.next_generation += 1;
@@ -1642,7 +1759,21 @@ impl ModelManager {
                 .get()
                 .context("failed to load the inference registry")
                 .and_then(|snapshot| {
-                    let spec = snapshot.spawn_spec(inference_id)?;
+                    let mut spec = snapshot.spawn_spec(inference_id)?;
+                    // A CPU-capable model may not support this accelerator.
+                    // Resolve its default here, before choosing a warm
+                    // worker or charging a device. Explicit pins still win.
+                    if spec.device_pins == [None]
+                        && self.cfg.gpus.resolve_device_key(None).as_deref()
+                            != Some(super::cpu::DEVICE_KEY)
+                        && super::capability::prefers_cpu(
+                            &snapshot,
+                            inference_id,
+                            self.cfg.gpus.accelerator_kind(),
+                        )
+                    {
+                        spec.device_pins[0] = Some(super::cpu::DEVICE_KEY.to_owned());
+                    }
                     Ok((
                         spec,
                         registry_default_batch(&snapshot, inference_id),
@@ -1679,7 +1810,15 @@ impl ModelManager {
         let device_keys: Vec<Option<String>> = spec
             .device_pins
             .iter()
-            .map(|pin| self.cfg.gpus.resolve_device_key(pin.as_deref()))
+            .map(|pin| {
+                // A failed host RAM probe leaves no CPU ledger row, but
+                // the worker still needs its CPU placement marker.
+                if super::gpu::is_cpu_request(pin.as_deref()) {
+                    Some(super::cpu::DEVICE_KEY.to_owned())
+                } else {
+                    self.cfg.gpus.resolve_device_key(pin.as_deref())
+                }
+            })
             .collect();
         // Lock 3, held through the `load`.
         let _admission = self
@@ -1706,9 +1845,10 @@ impl ModelManager {
             }
             None => None,
         };
-        // Charged before spawning so no window granted meanwhile collides with
-        // the incoming weights; released when the guards drop.
-        let mut _load_reservations: Vec<LoadReservation> = Vec::new();
+        // Keep one slot per replica, including unpriced loads. Each
+        // registration exchanges its estimate for the actual resident.
+        // Failed and cancelled loads release their guards on drop.
+        let mut load_reservations: Vec<Option<LoadReservation>> = Vec::with_capacity(replica_count);
         for key in &device_keys {
             let reserve = || async {
                 match key {
@@ -1732,8 +1872,7 @@ impl ModelManager {
                 reservation = reserve().await;
             }
             match reservation {
-                Ok(Some(reservation)) => _load_reservations.push(reservation),
-                Ok(None) => {}
+                Ok(reservation) => load_reservations.push(reservation),
                 // Arms the cooldown although no worker was spawned.
                 Err(oversized) => {
                     return Err(LoadFailure {
@@ -1825,11 +1964,12 @@ impl ModelManager {
                     );
                     // The GPU the worker reports is authoritative; `None` is
                     // the unpriced path.
-                    admissions.push(self.ledger.register_worker(
+                    admissions.push(self.ledger.register_loaded_worker(
                         inference_id,
                         cost,
                         &worker.telemetry(),
                         device_keys[replica].as_deref(),
+                        load_reservations[replica].as_mut(),
                     ));
                     workers.push(worker);
                 }
@@ -1938,7 +2078,15 @@ fn per_item_caps_in_force(
         (None, Some(measured)) => (Some(measured), "the loaded impl, via its load report"),
         (None, None) => (None, "nothing"),
     };
-    let canvas_pixels = if cost.unit == CostUnit::Pixel {
+    let canvas_pixels = if let Some(super::cost::CostAggregation::TiledSum(grid)) = cost.aggregation
+    {
+        tracing::debug!(
+            model = %inference_id,
+            ?grid,
+            "pricing each input by its processor's tile grid"
+        );
+        cost.canvas_pixels
+    } else if cost.unit == CostUnit::Pixel {
         let (canvas_pixels, source) = resolve(cost.canvas_pixels, reported_canvas);
         match canvas_pixels {
             Some(pixels) => tracing::debug!(
@@ -2242,6 +2390,16 @@ metadata.cost.seed_units = 1000000
 config.impl_class = "device_test"
 [group.devplain.inference_ids.test]
 
+[group.speech]
+config.impl_class = "prepare_test"
+metadata.accelerators = ["cuda", "cpu"]
+metadata.cost.unit = "none"
+[group.speech.inference_ids.default]
+[group.speech.inference_ids.custom]
+metadata.accelerators = ["rocm"]
+[group.speech.inference_ids.pinned]
+config.devices = ["3"]
+
 [group.slowpair]
 config.impl_class = "slow_test"
 config.replicas = 2
@@ -2331,6 +2489,11 @@ metadata.cost.seed_units = 1000000
         let cfg = ManagerConfig {
             spawn: WorkerSpawnConfig {
                 deadlines: opts.deadlines,
+                pin_env_var: if opts.gpus.accelerator_kind() == "rocm" {
+                    crate::inferio::gpu::HIP_PIN_ENV_VAR
+                } else {
+                    crate::inferio::gpu::CUDA_PIN_ENV_VAR
+                },
                 ..test_spawn_config()
             },
             default_max_batch: opts.default_max_batch,
@@ -2356,7 +2519,7 @@ metadata.cost.seed_units = 1000000
     fn data_input(value: serde_json::Value) -> WorkerInput {
         WorkerInput {
             data: Some(value),
-            file: None,
+            ..WorkerInput::default()
         }
     }
 
@@ -2716,6 +2879,10 @@ metadata.cost.seed_units = 1000000
             "the dead model is dropped from every cache, not just from /health"
         );
         assert_eq!(manager.loaded_generation("idledeath/test"), None);
+        assert!(
+            manager.state.lock().unwrap().unpriced_deaths.is_empty(),
+            "idle death cannot cost a prediction strike"
+        );
 
         manager.shutdown().await;
     }
@@ -2881,6 +3048,9 @@ metadata.cost.seed_units = 1000000
             knee_rates: Vec::new(),
             ram: Default::default(),
             recovered_ram_limit: None,
+            intercept_mb: 0.0,
+            device_margin: None,
+            retired_ram_peaks: Default::default(),
             max_units_measured: 16,
             local_samples: 3,
             ring: vec![FitSample {
@@ -2916,6 +3086,22 @@ metadata.cost.seed_units = 1000000
             Some(0.75),
             "the quit flushed what the debounce was holding"
         );
+    }
+
+    /// A direct report keeps its wire shape. A gateway can add a list for
+    /// each upstream hop, including hops that hold no clients.
+    #[tokio::test]
+    async fn only_forwarded_health_reports_include_upstream_clients() {
+        let setup = test_manager(Duration::from_secs(60), 32);
+        let mut report = serde_json::to_value(setup.manager.health()).unwrap();
+        assert!(report["inference_clients"].is_array());
+        assert!(report.get("upstream_inference_clients").is_none());
+        let direct: HealthReport = serde_json::from_value(report.clone()).unwrap();
+        assert!(direct.upstream_inference_clients.is_none());
+        report["upstream_inference_clients"] = json!([[], []]);
+        let forwarded: HealthReport = serde_json::from_value(report).unwrap();
+        assert_eq!(forwarded.upstream_inference_clients.unwrap().len(), 2);
+        setup.manager.shutdown().await;
     }
 
     /// A fresh manager reports "ok" and no models; shutdown unloads gracefully,
@@ -2982,6 +3168,53 @@ metadata.cost.seed_units = 1000000
         manager.shutdown().await;
     }
 
+    /// The worker can still be busy after HTTP disconnects. TTL protects
+    /// the waiting caller, not an abandoned window on that worker.
+    #[tokio::test]
+    async fn ttl_sweep_distinguishes_a_waiting_predict_from_a_disconnected_one() {
+        let setup = test_manager(Duration::from_secs(60), 32);
+        let manager = &setup.manager;
+        let id = "echo/test";
+        let mut dispatcher =
+            manager.install_dispatcher_for_test(id, CostDimension::fallback(), vec![]);
+        let mut predict = Box::pin(predict_one(manager, id, "k", 60, None, json!(1)));
+        assert!(futures_util::poll!(&mut predict).is_pending());
+        let DispatchMsg::Predict(request) = dispatcher.try_recv().unwrap() else {
+            panic!("the predict never reached the dispatcher")
+        };
+
+        // Hold the worker reply open and move only the cache clock.
+        let sweep_past_ttl = || {
+            let mut state = manager.state.lock().unwrap();
+            let entry = state
+                .cache
+                .lru_caches
+                .get_mut("k")
+                .unwrap()
+                .get_mut(id)
+                .unwrap();
+            *entry = Expiration::At(at(Local::now(), -1));
+            drop(state);
+            manager.sweep();
+        };
+        sweep_past_ttl();
+        assert!(!request.reply.is_closed());
+        assert_eq!(manager.loaded_generation(id), Some(1));
+        assert!(matches!(dispatcher.try_recv(), Ok(DispatchMsg::ReapIdle)));
+
+        drop(predict);
+        assert!(request.reply.is_closed());
+        // Dropping the caller renews the TTL once. Only a later sweep
+        // can expire the model while that abandoned window drains.
+        manager.sweep();
+        assert_eq!(manager.loaded_generation(id), Some(1));
+        assert!(matches!(dispatcher.try_recv(), Ok(DispatchMsg::ReapIdle)));
+        sweep_past_ttl();
+        assert_eq!(manager.loaded_generation(id), None);
+        assert!(matches!(dispatcher.try_recv(), Ok(DispatchMsg::Shutdown)));
+        manager.shutdown().await;
+    }
+
     /// A predict dropped mid-flight releases its pin through [`PinGuard`]'s
     /// Drop, so the model still expires; with a leaked pin it never would.
     #[tokio::test]
@@ -3018,6 +3251,27 @@ metadata.cost.seed_units = 1000000
         }
 
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_shutdown_cannot_detach_a_draining_worker() {
+        let setup = test_manager(Duration::from_secs(60), 32);
+        let manager = &setup.manager;
+        let worker = tokio::spawn(std::future::pending::<()>());
+        let observer = worker.abort_handle();
+        manager.state.lock().unwrap().draining.push(worker);
+        let _load = manager.load_barrier.read().await;
+        let mut stopping = Box::pin(manager.shutdown());
+        assert!(futures_util::poll!(&mut stopping).is_pending());
+        assert!(manager.state.lock().unwrap().shutting_down);
+        drop(stopping);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !observer.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a cancelled shutdown must not strand a worker");
     }
 
     /// A worker wedged in predict never needs a manual kill: predict has no
@@ -3098,6 +3352,58 @@ metadata.cost.seed_units = 1000000
                 vram_carveout_mb: None,
             },
         ])
+    }
+
+    /// The model's allowlist affects the actual worker spawn. The CPU
+    /// marker is present even when no host RAM ledger row could be probed.
+    #[tokio::test]
+    async fn cpu_fallback_places_the_worker_and_preserves_explicit_pins() {
+        let amd = rocm_test_gpus();
+        for (gpus, id, cpu) in [
+            (amd.clone(), "speech/default", true),
+            (
+                amd.clone().with_cpu(16 * 1024, Default::default()),
+                "speech/default",
+                true,
+            ),
+            (GpuInventory::known_mps(16 * 1024), "speech/default", true),
+            (GpuInventory::known_cpu(16 * 1024), "speech/default", true),
+            (test_gpus(), "speech/default", false),
+            (amd.clone(), "speech/custom", false),
+            (amd, "speech/pinned", false),
+        ] {
+            let setup = test_manager_with(ManagerOpts {
+                gpus,
+                ..Default::default()
+            });
+            let manager = &setup.manager;
+            let predict = || predict_one(manager, id, "k", -1, None, json!(1));
+            let (first, second) = tokio::join!(predict(), predict());
+            for result in [first, second] {
+                let outputs = result.unwrap();
+                let WorkerOutput::Json(output) = &outputs[0] else {
+                    panic!("expected JSON")
+                };
+                assert_eq!(output["device"].as_str(), cpu.then_some("cpu"), "{id}");
+            }
+            let health = manager.health();
+            assert_eq!(health.model_count, 1);
+            let model = &health.models[0];
+            assert_eq!(model.replicas.total, 1);
+            assert_eq!(model.total_predict_requests, 2);
+            assert_eq!(model.last_grant_units, None);
+            if cpu {
+                assert!(
+                    model.replicas_detail[0]
+                        .gpu
+                        .as_deref()
+                        .is_none_or(str::is_empty)
+                );
+            } else if id == "speech/pinned" {
+                assert_eq!(model.replicas_detail[0].gpu.as_deref(), Some("3"));
+            }
+            manager.shutdown().await;
+        }
     }
 
     /// The two replicas of `device/test` serve one shared FIFO queue and both
@@ -3328,9 +3634,10 @@ metadata.cost.seed_units = 1000000
         // 6 GiB available on a 16 GiB host, with 2 GiB reserved for the OS.
         fs::write(&roots.meminfo, "MemAvailable: 6291456 kB\n").unwrap();
         // A numeric CUDA mask leaves the cards unknown until the load
-        // reply. Both replicas still need RAM, without a GPU profile lookup.
+        // reply. Each reservation still checks the candidate architecture
+        // for its host charge. Neither lookup admits an unknown card.
         let masked = GpuInventory::masked(test_gpus().gpus().unwrap().to_vec());
-        for (gpus, lookups, devices) in [(rocm_test_gpus(), 2, 3), (masked, 0, 1)] {
+        for (gpus, devices) in [(rocm_test_gpus(), 3), (masked, 1)] {
             let profiles = Arc::new(RecordingProfiles::default());
             let setup = test_manager_with(ManagerOpts {
                 gpus: gpus.with_cpu(16 * 1024, roots.clone()),
@@ -3346,7 +3653,7 @@ metadata.cost.seed_units = 1000000
                 reason.contains("host RAM") && reason.contains("1024"),
                 "{reason}"
             );
-            assert_eq!(profiles.reservation_gpus.lock().unwrap().len(), lookups);
+            assert_eq!(profiles.reservation_gpus.lock().unwrap().len(), 2);
             let health = manager.health();
             assert_eq!(health.model_count, 0);
             assert_eq!(health.vram.len(), devices);
@@ -3551,10 +3858,17 @@ metadata.cost.seed_units = 1000000
             spilled: true,
             regrow_after: Some("growth".to_owned()),
             free_mb: Some(1_234),
+            rss_before_mb: Some(3000),
+            peak_rss_mb: Some(3400),
+            rss_after_mb: Some(3100),
             ..BatchMeasurement::default()
         }]);
         let health = ReplicaTelemetryHealth::snapshot(&Arc::new(StdMutex::new(telemetry)));
         let batch = &health.recent_batches[0];
+        assert_eq!(
+            (batch.rss_before_mb, batch.peak_rss_mb, batch.rss_after_mb),
+            (Some(3000), Some(3400), Some(3100))
+        );
         assert_eq!(
             (
                 batch.units,
@@ -3598,12 +3912,52 @@ metadata.cost.seed_units = 1000000
         manager.shutdown().await;
     }
 
+    /// The dispatcher runs on this thread. Worker and calibration cleanup
+    /// can also log from Tokio's blocking pool, which does not inherit the
+    /// tracing subscriber. Scope the same capture to this test's threads.
+    fn with_manager_logs<F: Future<Output = ()>>(
+        case: impl FnOnce(crate::test_utils::LogCounts) -> F,
+    ) {
+        thread_local! {
+            static CAPTURE: std::cell::RefCell<Option<tracing::subscriber::DefaultGuard>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let (logs, _capture) = crate::test_utils::LogCounts::capture();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(move || {
+                CAPTURE.with(|slot| {
+                    *slot.borrow_mut() = Some(tracing::dispatcher::set_default(&dispatch));
+                });
+            })
+            .on_thread_stop(|| CAPTURE.with(|slot| drop(slot.take())))
+            .build()
+            .unwrap()
+            .block_on(case(logs));
+    }
+
+    #[test]
+    fn manager_log_capture_includes_blocking_cleanup() {
+        with_manager_logs(|logs| async move {
+            tokio::task::spawn_blocking(|| {
+                tracing::error!(target: "manager_capture_control", "blocking test event");
+            })
+            .await
+            .unwrap();
+            assert_eq!(logs.at(tracing::Level::ERROR, "manager_capture_control"), 1);
+        });
+    }
+
     /// ANY replica dying fatally takes the whole model down, and only the
     /// request the dead worker held fails: the other replica's window keeps
     /// its outputs and the queued requests run on a reloaded set. No ERROR.
-    #[tokio::test]
-    async fn replica_death_fails_only_the_dead_workers_request() {
-        let (logs, _capture) = crate::test_utils::LogCounts::capture();
+    #[test]
+    fn replica_death_fails_only_the_dead_workers_request() {
+        with_manager_logs(check_replica_death);
+    }
+
+    async fn check_replica_death(logs: crate::test_utils::LogCounts) {
         let setup = test_manager(Duration::from_secs(60), 32);
         let manager = setup.manager.clone();
 
@@ -3653,69 +4007,126 @@ metadata.cost.seed_units = 1000000
             manager.loaded_generation("dieflag/test").expect("reloaded") > generation,
             "the queued requests ran on a new set"
         );
+        manager.shutdown().await;
+        assert_eq!(
+            logs.at(tracing::Level::WARN, "panoptikon::inferio::manager"),
+            1
+        );
         assert_eq!(logs.at(tracing::Level::ERROR, "panoptikon"), 0);
         assert!(
             logs.at(tracing::Level::WARN, "panoptikon") <= 2,
             "the death and one summary"
         );
+    }
+
+    #[tokio::test]
+    async fn two_simultaneous_replica_deaths_recover_the_queued_request_on_one_reload() {
+        let setup = test_manager(Duration::from_secs(60), 32);
+        let manager = &setup.manager;
+        let id = "dieflag/test";
+        load(manager, id, "k", -1).await.unwrap();
+        let generation = manager.loaded_generation(id).unwrap();
+
+        // Poll the three sends in order. With cap one the two poisoned
+        // requests get separate replicas, and the third has to wait.
+        let send = |value| predict_one(manager, id, "k", -1, Some(1), value);
+        let (first, second, queued) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                biased;
+                send(json!({"die": true})),
+                send(json!({"die": true})),
+                send(json!(42)),
+            )
+        })
+        .await
+        .expect("settling two deaths cannot strand any reply");
+        for poison in [first, second] {
+            let err = poison.expect_err("the poisoned worker exited");
+            assert!(err.downcast_ref::<Unattempted>().is_some(), "{err:#}");
+            assert!(format!("{err:#}").contains("failed fatally"), "{err:#}");
+        }
+        assert_eq!(
+            queued.expect("the unsent request is retried once"),
+            vec![WorkerOutput::Json(json!({"echo": 42}))]
+        );
+        assert_eq!(manager.loaded_generation(id), Some(generation + 1));
         manager.shutdown().await;
     }
 
     /// An unload or a shutdown lets the window in flight finish and fails the
     /// queued requests as never run, without a reload: no ERROR or WARN, at
     /// most one INFO.
-    #[tokio::test]
-    async fn an_unload_fails_the_queued_requests_as_never_run() {
+    #[test]
+    fn an_unload_fails_the_queued_requests_as_never_run() {
         for shutdown in [false, true] {
-            let setup = test_manager(Duration::from_secs(60), 32);
-            let manager = setup.manager.clone();
-            load(&manager, "slow/test", "k", -1).await.expect("load");
-            let generation = manager.loaded_generation("slow/test").expect("loaded");
-            let predict = |value| {
-                let manager = manager.clone();
-                tokio::spawn(async move {
-                    predict_one(&manager, "slow/test", "k", -1, None, value).await
-                })
-            };
-            let running = predict(json!(0));
-            wait_for_stats(&manager, "slow/test", generation, |stats| {
-                stats.in_flight_windows.load(Relaxed) == 1
-            })
-            .await;
-            let queued: Vec<_> = (1..4).map(|i| predict(json!(i))).collect();
-            wait_for_stats(&manager, "slow/test", generation, |stats| {
-                stats.queue_len.load(Relaxed) == 3
-            })
-            .await;
-            let (logs, _capture) = crate::test_utils::LogCounts::capture();
-            if shutdown {
-                manager.shutdown().await;
-            } else {
-                manager
-                    .unload_model("k", "slow/test")
-                    .await
-                    .expect("unloaded");
-            }
-            let outputs = running
-                .await
-                .unwrap()
-                .expect("the window in flight finishes");
-            assert_eq!(outputs, vec![WorkerOutput::Json(json!({"slow": true}))]);
-            for task in queued {
-                let err = task.await.unwrap().expect_err("never ran");
-                assert!(err.downcast_ref::<Unattempted>().is_some(), "{err:#}");
-            }
-            assert_eq!(manager.loaded_generation("slow/test"), None);
-            assert_eq!(logs.at(tracing::Level::ERROR, "panoptikon::inferio"), 0);
-            assert_eq!(logs.at(tracing::Level::WARN, "panoptikon::inferio"), 0);
-            // The worker's own stderr is relayed at INFO under `::worker`.
-            let info = logs.at(tracing::Level::INFO, "panoptikon::inferio")
-                - logs.at(tracing::Level::INFO, "panoptikon::inferio::worker");
-            assert!(info <= 1, "{info} INFO lines");
-            if !shutdown {
-                manager.shutdown().await;
-            }
+            with_manager_logs(|logs| check_queued_unload(logs, shutdown));
         }
+    }
+
+    async fn check_queued_unload(logs: crate::test_utils::LogCounts, shutdown: bool) {
+        let setup = test_manager(Duration::from_secs(60), 32);
+        let manager = setup.manager.clone();
+        load(&manager, "slow/test", "k", -1).await.expect("load");
+        let generation = manager.loaded_generation("slow/test").expect("loaded");
+        let predict = |value| {
+            let manager = manager.clone();
+            tokio::spawn(
+                async move { predict_one(&manager, "slow/test", "k", -1, None, value).await },
+            )
+        };
+        let running = predict(json!(0));
+        wait_for_stats(&manager, "slow/test", generation, |stats| {
+            stats.in_flight_windows.load(Relaxed) == 1
+        })
+        .await;
+        let queued: Vec<_> = (1..4).map(|i| predict(json!(i))).collect();
+        wait_for_stats(&manager, "slow/test", generation, |stats| {
+            stats.queue_len.load(Relaxed) == 3
+        })
+        .await;
+        let count = |level| logs.at(level, "panoptikon::inferio");
+        let warnings = count(tracing::Level::WARN);
+        let errors = count(tracing::Level::ERROR);
+        let infos = || {
+            count(tracing::Level::INFO)
+                - logs.at(tracing::Level::INFO, "panoptikon::inferio::worker")
+        };
+        let before = infos();
+        if shutdown {
+            manager.begin_shutdown();
+            assert!(manager.health().shutting_down);
+            let refused = predict_one(&manager, "slow/test", "k", -1, None, json!(4))
+                .await
+                .expect_err("new predicts stop before the drain is joined");
+            assert!(refused.downcast_ref::<Unattempted>().unwrap().unloaded);
+        } else {
+            manager
+                .unload_model("k", "slow/test")
+                .await
+                .expect("unloaded");
+        }
+        let outputs = running
+            .await
+            .unwrap()
+            .expect("the window in flight finishes");
+        assert_eq!(outputs, vec![WorkerOutput::Json(json!({"slow": true}))]);
+        for task in queued {
+            let err = task.await.unwrap().expect_err("never ran");
+            assert!(
+                err.downcast_ref::<Unattempted>().unwrap().unloaded,
+                "{err:#}"
+            );
+        }
+        assert_eq!(manager.loaded_generation("slow/test"), None);
+        manager.shutdown().await;
+        assert_eq!(count(tracing::Level::ERROR), errors);
+        assert_eq!(count(tracing::Level::WARN), warnings);
+        assert_eq!(
+            logs.at(tracing::Level::INFO, "panoptikon::inferio::dispatch"),
+            1
+        );
+        // The worker's own stderr is relayed at INFO under `::worker`.
+        assert_eq!(infos() - before, 1, "one summary for all queued requests");
     }
 
     /// A model whose dispatcher ended without removing it fails a predict as
@@ -3868,27 +4279,51 @@ metadata.cost.seed_units = 1000000
             ..Default::default()
         });
         let manager = &setup.manager;
-        let id = "diecpu/test";
-        for attempt in 1..=3 {
-            let err = predict_one(manager, id, "k", -1, Some(1), json!({"die": true}))
-                .await
-                .expect_err("the fixture exits with status 7");
-            assert!(
-                format!("{err:#}").contains("failed fatally"),
-                "attempt {attempt}: {err:#}"
-            );
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while manager.loaded_generation(id).is_some() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+        for id in ["diecpu/test", "dieledger/test"] {
+            // The first two deaths are the same item and its sole requeue.
+            // A successful neighbour must clear that streak. Only the next
+            // three consecutive deaths warrant refusing the model.
+            for attempt in 1..=5 {
+                if attempt == 3 {
+                    let outputs = predict_one(manager, id, "k", -1, Some(1), json!("neighbour"))
+                        .await
+                        .expect("one bad item has not condemned the model");
+                    assert_eq!(
+                        outputs,
+                        vec![WorkerOutput::Json(json!({"echo":"neighbour"}))]
+                    );
                 }
-            })
-            .await
-            .expect("death cleanup");
+                let err = predict_one(manager, id, "k", -1, Some(1), json!({"die": true}))
+                    .await
+                    .expect_err("the fixture exits with status 7");
+                assert!(
+                    format!("{err:#}").contains("failed fatally"),
+                    "{id}, attempt {attempt}: {err:#}"
+                );
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while manager.loaded_generation(id).is_some() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("death cleanup");
+            }
+            let err = load(manager, id, "k", -1)
+                .await
+                .expect_err("fourth consecutive load refused");
+            if id == "diecpu/test" {
+                assert!(format!("{err:#}").contains("until 60 s"), "{err:#}");
+            } else {
+                // A synthetic GPU pin alone cannot price this torch-free
+                // worker. The manager bounds reloads without a ledger grant.
+                let refused = err
+                    .downcast_ref::<LoadCooldownError>()
+                    .expect("typed refusal");
+                assert_eq!(refused.failures, 3);
+                assert!(refused.last_error.contains("3 consecutive predictions"));
+                assert_eq!(manager.health().load_cooldowns[0].window_secs, 60);
+            }
         }
-        let err = load(manager, id, "k", -1)
-            .await
-            .expect_err("fourth load refused");
-        assert!(format!("{err:#}").contains("until 60 s"), "{err:#}");
         manager.shutdown().await;
     }
 

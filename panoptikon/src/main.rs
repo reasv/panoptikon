@@ -304,6 +304,10 @@ async fn async_main() -> anyhow::Result<()> {
     set_job_inference_context(JobInferenceContext {
         primary: inference_client.clone(),
         pool: inference_pool,
+        local_base_url: settings
+            .inference_local
+            .enabled
+            .then(|| config::loopback_base_url(&settings.server.host, settings.server.port)),
         embedding_cache_size: settings.search.embedding_cache_size,
         loader_concurrency: settings.jobs.loader_concurrency,
         intermediate_budget_kib: u32::try_from(
@@ -352,6 +356,7 @@ async fn async_main() -> anyhow::Result<()> {
             db::migrations::migrate_all_databases_on_disk().await
         })
         .await?;
+        db::extraction_write::recover_interrupted_extraction().await;
         // Vector-quant discrepancy check (crash/power-loss recovery and
         // first-post-upgrade convergence): metadata-only diffs are applied
         // synchronously, real data work enqueues a reconcile job. Runs in
@@ -816,7 +821,7 @@ async fn async_main() -> anyhow::Result<()> {
 pub(crate) const MAX_CONCURRENT_STREAMS: u32 = 512;
 
 /// HTTP/2 flow-control windows advertised by both ends of the inference
-/// transport (this server and [`inferio_client::h2_client_builder`]). hyper's
+/// transport (this server and `inferio_client::h2_client_builder`). hyper's
 /// 1 MiB default caps a remote upload at about 1 MiB per round trip; fixed
 /// rather than `adaptive_window`, which starts at 64 KiB and was slower on
 /// loopback (`docs/inferio-transport.md`). The connection window bounds what a
@@ -1073,11 +1078,10 @@ mod route_tests {
         assert_eq!(root_dir(None, Some(std::ffi::OsString::new())), None);
     }
 
-    /// The refusal comes before any migration: the default database's folder
-    /// is a symlink to a folder another user owns, whose owner is the one to
-    /// change. A failed migration (here, after that folder appears) is
-    /// explained by it only when it failed on the default database. The data
-    /// folder is relative, as shipped.
+    /// Startup refuses a link to a default database directory owned by
+    /// another user before migrating. If the link appears later, the
+    /// diagnostic must apply only to failures on that database. The data
+    /// directory is relative, as shipped.
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_refuses_or_explains_a_database_folder_another_user_owns() {
@@ -1206,10 +1210,6 @@ mod route_tests {
             );
     }
 
-    /// `/api/video/jobs/{job_id}` and its `/events` child are the one place
-    /// in the video surface where a path parameter is followed by a literal
-    /// segment. Both shapes must reach their own handler, and the job id must
-    /// not swallow `events`.
     /// Every request through the served router counts as work while its
     /// handler runs, so the idle trim never runs under one.
     #[tokio::test]
@@ -1233,6 +1233,10 @@ mod route_tests {
         assert!(in_flight >= 1, "the request itself is in flight");
     }
 
+    /// `/api/video/jobs/{job_id}` and its `/events` child are the one place
+    /// in the video surface where a path parameter is followed by a literal
+    /// segment. Both shapes must reach their own handler, and the job id must
+    /// not swallow `events`.
     #[tokio::test]
     async fn video_job_routes_do_not_shadow_the_events_route() {
         use axum::body::Body;

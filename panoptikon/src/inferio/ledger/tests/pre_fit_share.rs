@@ -23,6 +23,57 @@ fn window(admission: &Admission) -> GrantToken {
         .expect("granted")
 }
 
+/// A trial asks above the only measured size while another replica owns
+/// most of the room. Its pre-fit price must fit what is left.
+#[test]
+fn a_pre_fit_trial_cannot_spend_a_neighbours_reservation() {
+    let ledger = ledger(5_560, no_margin());
+    let handle = loaded(Some(1_000), Some(0));
+    let model = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    let neighbour = pre_fit(&ledger, "g/b", 1_000, 4);
+    push_memory(&handle, 3_560, 0);
+    for _ in 0..2 {
+        assert_eq!(ramp_window(&handle, &model, &MINILM_M3_MAX), 4);
+    }
+    assert_eq!(ledger.trial_for_test("g/a", GPU).0, Some(8));
+    assert_eq!(fit_sample_count(&ledger), 1);
+    // The warm batches reported a pool. Release it before the neighbour
+    // books, leaving no private credit on top of the shared room.
+    push_memory(&handle, 3_560, 0);
+    ledger.ingest_all_for_test();
+    assert_eq!(ledger.headroom_mb(GPU), 3_560);
+    let held = window(&neighbour);
+    assert_eq!(held.grant().mb, SEED_BATCH_MB);
+    assert_eq!(ledger.headroom_mb(GPU), 1_000);
+    // Four units measured 140 MiB. One more at the design price of
+    // 512 MiB fits even with the initial margin. Two more do not.
+    let trial = window(&model);
+    assert!(trial.grant().squeezed);
+    assert_eq!(trial.grant().unit_budget, 5);
+    assert_eq!(trial.grant().mb, 1_000);
+    assert_eq!(ledger.headroom_mb(GPU), 0);
+    drop(trial);
+    assert_eq!(ledger.headroom_mb(GPU), 1_000);
+    drop(held);
+    assert_eq!(ledger.headroom_mb(GPU), 3_560);
+}
+
+/// When even the floors do not fit, a larger base can win more than
+/// its floor. That does not make the requested batch affordable.
+#[test]
+fn an_oversubscribed_pre_fit_split_reports_both_underfunded_windows() {
+    let ledger = ledger(10_000, no_margin());
+    let small = pre_fit(&ledger, "g/small", 100, 8);
+    let big = pre_fit(&ledger, "g/big", 9500, 8);
+    ledger.record_free_for_test(GPU, 400);
+    for (asking, other) in [(&big, &small), (&small, &big)] {
+        other.note_demand(1);
+        let token = window(asking);
+        assert!(token.grant().mb < SEED_BATCH_MB);
+        assert!(token.grant().squeezed);
+    }
+}
+
 /// Two pre-fit models on one GPU: the first reserves half the headroom, the
 /// second half of what is left, and both run their seed batch.
 #[test]
@@ -292,6 +343,75 @@ fn repeating_measured_sizes_leaves_room_for_a_new_worker() {
     }
 }
 
+/// One measured size gives no slope, but a smaller queue or user cap
+/// need not reserve more than the whole batch that already ran.
+#[test]
+fn a_smaller_cap_after_one_measurement_leaves_room_for_a_late_arrival() {
+    let (ledger, model, neighbour) = measured(16_000, &[(8, 820)]);
+    drop(neighbour);
+    let before = ledger.headroom_mb(GPU);
+    for (queued, cap) in [(2, None), (128, Some(2))] {
+        let held = model.request_grant(queued, cap, 1, 0).unwrap();
+        assert_eq!((held.grant().unit_budget, held.grant().mb), (2, 1025));
+        assert_eq!(ledger.headroom_mb(GPU), before - 1025);
+        let late = pre_fit(&ledger, "g/late", 1000, 8);
+        let next = window(&late);
+        assert_eq!(next.grant().unit_budget, 8);
+    }
+}
+
+/// A cap on items also bounds the reservation on a non-count model
+/// whose input has already been measured at that size.
+#[test]
+fn measured_non_count_windows_book_only_the_capped_batch() {
+    for (unit, aggregation) in [
+        (CostUnit::Token, CostAggregation::MaxTimesCount),
+        (CostUnit::Pixel, CostAggregation::Sum),
+    ] {
+        let ledger = ledger(16_000, no_margin());
+        let handle = loaded(Some(1000), Some(0));
+        let cost = CostDimension {
+            unit,
+            aggregation: Some(aggregation),
+            ..item_cost(1024)
+        };
+        let model = ledger
+            .register_worker("g/docs", cost, &handle, None)
+            .unwrap();
+        push_memory(&handle, 15_000, 0);
+        let capped = || {
+            model
+                .request_grant_byte_bound(
+                    WindowUnits {
+                        total: 2048,
+                        largest: 120,
+                    },
+                    Some(2),
+                    1,
+                    0,
+                    false,
+                )
+                .unwrap()
+        };
+        let first = capped();
+        assert_eq!(first.grant().unit_budget, 240);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                items: Some(2),
+                reserved_before_mb: None,
+                peak_reserved_mb: None,
+                ..measurement(240, 0, 400)
+            }]);
+        first.finish(WindowOutcome::Responded { oom: None });
+        let before = ledger.headroom_mb(GPU);
+        let second = capped();
+        assert_eq!((second.grant().unit_budget, second.grant().mb), (240, 500));
+        assert_eq!(ledger.headroom_mb(GPU), before - 500);
+    }
+}
+
 /// A replica that has run a batch here is priced from its largest measured
 /// batch: each unit more at the design cost while one size is measured, at
 /// the rise between the two largest sizes once two are.
@@ -321,12 +441,12 @@ fn a_measured_replica_is_priced_from_its_largest_batch() {
 
 /// No batch is priced under a smaller one that measured more, at the pool
 /// margin the replica measured: 4 units allocated 1200 MiB under a pool
-/// twice that, then 8 units 1000. A batch of 16, and one of exactly 4, are
-/// both 2 x 1200. The fall from 4 to 8 units is no negative cost per unit:
-/// 3 units are priced like the 8, 2 x 1000.
+/// twice that, then 8 units 1000. The 2780 MiB left only cover one more
+/// design unit over the largest observed size. A repeat at 4 still costs
+/// 2 × 1200 and 3 units are priced like the 8, 2 × 1000.
 #[test]
 fn no_batch_is_priced_under_a_measured_batch_of_at_most_its_size() {
-    for (window_units, mb) in [(u64::MAX, 2400), (4, 2400), (3, 2000)] {
+    for (window_units, mb, units) in [(u64::MAX, 2780, 9), (4, 2400, 4), (3, 2000, 3)] {
         let ledger = ledger(7560, no_margin());
         let handle = loaded(Some(1000), Some(0));
         let measured = register_item_worker(&ledger, "g/measured", 8, &handle).expect("registers");
@@ -354,7 +474,6 @@ fn no_batch_is_priced_under_a_measured_batch_of_at_most_its_size() {
         let token = measured
             .request_grant(window_units, None, 1, 0)
             .expect("granted");
-        let units = window_units.min(16);
         assert_eq!((token.grant().mb, token.grant().unit_budget), (mb, units));
     }
 }
@@ -525,10 +644,46 @@ fn a_grant_one_mib_short_of_a_batchs_price_does_not_cover_it() {
     assert_eq!((cut.grant().mb, cut.grant().unit_budget), (959, 2));
 }
 
+/// One unit of the idle replica's three-unit seed costs 2560 / 3 MiB.
+/// Leaving it 854 MiB makes the requester one MiB short of six units.
+#[test]
+fn the_split_leaves_an_idle_peer_enough_for_one_fractional_unit() {
+    let ledger = ledger(8_333, no_margin());
+    let busy = pre_fit(&ledger, "g/busy", 1000, 8);
+    let asking = pre_fit(&ledger, "g/asking", 1000, 8);
+    let idle = pre_fit(&ledger, "g/idle", 1000, 3);
+    ledger.record_free_for_test(GPU, 5_333);
+    let held = window(&busy);
+    assert_eq!(held.grant().mb, SEED_BATCH_MB);
+    assert_eq!(ledger.headroom_mb(GPU), 2_773);
+
+    let cut = window(&asking);
+    assert_eq!((cut.grant().mb, cut.grant().unit_budget), (1_919, 5));
+    let first = window(&idle);
+    assert_eq!((first.grant().mb, first.grant().unit_budget), (854, 1));
+    assert_eq!(ledger.headroom_mb(GPU), 0);
+}
+
+/// The last two sizes rise by 40 MiB per unit from a fixed 101 MiB,
+/// faster than the three-size fit. At the default 1.25 margin the fixed
+/// part needs 127 MiB and the ninth unit takes the total to 577 MiB.
+#[test]
+fn a_growing_batch_must_cover_the_whole_fixed_part_of_the_early_price() {
+    for (room, units) in [(576, 8), (577, 9)] {
+        let (ledger, model, neighbour) =
+            measured(SEED_BATCH_MB + room, &[(2, 221), (4, 261), (8, 421)]);
+        let _held = window(&neighbour);
+        assert_eq!(ledger.headroom_mb(GPU), room);
+        let grant = window(&model);
+        assert_eq!(grant.grant().unit_budget, units, "{room} MiB available");
+    }
+}
+
 /// On the CPU device memory a first batch kept stays resident and is
 /// charged as the replica's own, so the next batch's price is raised from
-/// the headroom only by what it needs beyond that: 1.25 x (8990 + 256) less
-/// the 8900 MiB held.
+/// the headroom only by what it needs beyond that. The price is
+/// 1.25 × (8990 − 8900 + 256), below the 2000 MiB share. The second
+/// unit is unmeasured, so the booking keeps that share.
 #[test]
 fn memory_a_cpu_replica_keeps_is_not_reserved_again() {
     const RAM_MB: u64 = 21_000;
@@ -556,7 +711,7 @@ fn memory_a_cpu_replica_keeps_is_not_reserved_again() {
     let held = window(&neighbour);
     assert_eq!(held.grant().mb, 4000);
     let token = window(&keeping);
-    assert_eq!((token.grant().mb, token.grant().unit_budget), (2658, 2));
+    assert_eq!((token.grant().mb, token.grant().unit_budget), (2000, 2));
     assert!(!token.grant().squeezed);
 }
 
@@ -638,6 +793,77 @@ fn a_replica_whose_pool_covers_its_batch_still_reserves_the_floor() {
     let other = window(&neighbour);
     assert_eq!((other.grant().mb, other.grant().unit_budget), (136, 1));
     assert!(other.grant().squeezed);
+}
+
+/// A CPU grant covers the rise above resident memory. Charging a
+/// pool margin on the resident part again would need another 2225 MiB.
+#[test]
+fn the_pre_fit_cpu_margin_applies_only_to_new_memory() {
+    let ledger = cpu_ledger(no_margin());
+    let handle = loaded_cpu(Some(CPU_RAM_MB));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    let token = window(&admission);
+    handle.lock().unwrap().record_measurements(
+        [(1, 8900), (2, 8990)]
+            .into_iter()
+            .map(|(units, peak)| BatchMeasurement {
+                rss_after_mb: Some(8900),
+                allocated_before_mb: Some(if units == 1 { 0 } else { 8900 }),
+                peak_reserved_mb: None,
+                reserved_before_mb: None,
+                ..measurement(units, 0, peak)
+            })
+            .collect(),
+    );
+    token.finish(WindowOutcome::Responded { oom: None });
+    let token = admission.request_grant(2, None, 1, 0).unwrap();
+    assert_eq!((token.grant().unit_budget, token.grant().mb), (2, 113));
+}
+
+/// A small singleton moves to the newest end of the ring and undercuts
+/// the earlier two-item peak. It cannot turn a repeat into a claim on all
+/// free RAM or give us a slope for a batch we have never run.
+#[test]
+fn a_cpu_repeat_books_its_peak_even_after_a_smaller_batch_undercut_it() {
+    let ledger = cpu_ledger(no_margin());
+    let handle = loaded_cpu(Some(CPU_RAM_MB));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    ledger.record_free_for_test(cpu::DEVICE_KEY, CPU_RAM_MB - 1000);
+    for (units, peak) in [(1, 58), (2, 138), (1, 58)] {
+        let token = admission.request_grant(units, None, 1, 0).unwrap();
+        assert_eq!(token.grant().unit_budget, units);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                peak_reserved_mb: None,
+                reserved_before_mb: None,
+                ..measurement(units, 0, peak)
+            }]);
+        token.finish(WindowOutcome::Responded { oom: None });
+    }
+    let before = ledger.headroom_mb(cpu::DEVICE_KEY);
+    let repeat = admission.request_grant(2, None, 1, 0).unwrap();
+    // No reliable resident reading. Book the full 138 MiB plus 25%.
+    assert_eq!((repeat.grant().unit_budget, repeat.grant().mb), (2, 173));
+    assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), before - 173);
+    drop(repeat);
+    // The full two-item window reached the ratchet and placed the
+    // working size at two. Ask for growth explicitly, keeping the same
+    // measurement ring, so this check reaches an unobserved price.
+    ledger.set_knee_for_test("g/a", cpu::DEVICE_KEY, 4);
+    let room = ledger.overdraft_with_margin_locked(
+        &ledger.lock(),
+        cpu::DEVICE_KEY,
+        UNCONFIRMED_MARGIN_BONUS,
+    );
+    let growth = admission.request_grant(3, None, 1, 0).unwrap();
+    assert_eq!(growth.grant().unit_budget, 3);
+    assert_eq!(
+        growth.grant().mb,
+        room as u64,
+        "the third size is still unpriced"
+    );
 }
 
 /// The CPU device: two pre-fit CPU replicas share the RAM headroom the same
@@ -757,4 +983,51 @@ fn a_new_replica_cannot_reclassify_an_older_peak_as_startup() {
         ledger.calibration_state("g/measured", GPU).unwrap().samples[0].delta_mb,
         1000
     );
+}
+
+/// A fitted model's current reservation may take the whole card. Its
+/// next grant must leave the pre-fit worker, still running an underpriced
+/// one-unit window, enough to pay for that unit.
+#[test]
+fn a_fitted_worker_leaves_a_busy_unfunded_neighbour_a_unit() {
+    let ledger = ledger(7000, no_margin());
+    let fitted = pre_fit(&ledger, "g/fitted", 1000, 4);
+    let arriving = pre_fit(&ledger, "g/arriving", 1000, 4);
+    ledger.install_fit_for_test(
+        "g/fitted",
+        GPU,
+        FitSnapshot {
+            slope_mb_per_unit: 1000.0,
+            intercept_mb: 0.0,
+            residual_mb: 0.0,
+            samples: 8,
+            version: 1,
+        },
+    );
+    ledger.record_free_for_test(GPU, 5000);
+    let held = window(&fitted);
+    assert_eq!(held.grant().mb, 5000, "an idle peer does not hold a share");
+    let late = window(&arriving);
+    assert_eq!((late.grant().mb, late.grant().unit_budget), (0, 1));
+    drop(held);
+    let second = window(&fitted);
+    assert_eq!(second.grant().mb, 3750);
+    drop(late);
+    let priced = window(&arriving);
+    assert!(priced.grant().mb >= SEED_BATCH_MB / 4);
+    drop(priced);
+    drop(second);
+    assert_eq!(window(&fitted).grant().mb, 5000, "idle again");
+}
+
+/// A flat measurement says nothing about growth outside the observed
+/// sizes. It must not predict free doublings.
+#[test]
+fn a_flat_pre_fit_price_charges_for_units_beyond_the_largest() {
+    let (_ledger, measured, neighbour) = measured(8000, &[(4, 2000), (8, 2000)]);
+    let _held = window(&neighbour);
+    let token = window(&measured);
+    // 4000 MiB cover 2500 for the measured eight and four 320 MiB units.
+    assert_eq!(token.grant().unit_budget, 12);
+    assert!(token.grant().squeezed);
 }

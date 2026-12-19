@@ -92,6 +92,19 @@ impl InferencePool {
             let Some((idx, client)) = selected else {
                 return Err(last_err.unwrap_or_else(|| anyhow!("no inference endpoints available")));
             };
+            if let Some(&previous) = tried.last() {
+                static TRYING_ANOTHER: LazyLock<LogThrottle> = LazyLock::new(|| {
+                    LogThrottle::new("inference endpoint failures", tracing::Level::WARN)
+                });
+                if TRYING_ANOTHER.admit_for(&format!("{inference_id} endpoint {previous}")) {
+                    tracing::warn!(
+                        inference_id,
+                        endpoint = previous,
+                        next_endpoint = idx,
+                        "inference endpoint failed, trying another"
+                    );
+                }
+            }
             match client
                 .predict(
                     inference_id,
@@ -120,18 +133,12 @@ impl InferencePool {
                     return Err(err);
                 }
                 Err(err) => {
-                    static TRYING_ANOTHER: LazyLock<LogThrottle> = LazyLock::new(|| {
-                        LogThrottle::new("inference endpoint failures", tracing::Level::WARN)
-                    });
-                    if TRYING_ANOTHER.admit_for(&format!("{inference_id} endpoint {idx}")) {
-                        tracing::warn!(
-                            error = %err,
-                            endpoint = idx,
-                            "inference endpoint failed, trying another"
-                        );
-                    }
                     tried.push(idx);
-                    last_err = Some(err);
+                    // A frozen verdict stops the job only if every endpoint
+                    // is frozen. A live peer's answer is more informative.
+                    if last_err.is_none() || !err.is::<crate::inferio_client::PeerFrozen>() {
+                        last_err = Some(err);
+                    }
                 }
             }
         }
@@ -194,7 +201,15 @@ impl InferencePool {
         Ok(())
     }
 
-    pub async fn unload_model_all(&self, inference_id: &str, cache_key: &str) -> Result<()> {
+    /// On process shutdown the local manager stops its workers directly.
+    /// Trying that listener over HTTP first would stall remote unloads and
+    /// the writer flush because the listener has stopped accepting.
+    pub async fn unload_model_all(
+        &self,
+        inference_id: &str,
+        cache_key: &str,
+        skip_local: Option<&str>,
+    ) -> Result<()> {
         let clients = {
             let guard = self.state.lock().await;
             guard
@@ -205,6 +220,10 @@ impl InferencePool {
                 .collect::<Vec<_>>()
         };
         for client in clients {
+            let url = client.base_url().trim_end_matches('/');
+            if skip_local == Some(url.strip_suffix("/api/inference").unwrap_or(url)) {
+                continue;
+            }
             let _ = client.unload_model(inference_id, cache_key).await;
         }
         Ok(())
@@ -242,6 +261,8 @@ impl PoolState {
 pub(crate) struct JobInferenceContext {
     pub primary: InferenceApiClient,
     pub pool: InferencePool,
+    /// This process's own inference listener, when enabled.
+    pub local_base_url: Option<String>,
     pub embedding_cache_size: usize,
     /// Concurrent extraction input loaders (from the gateway's `[jobs]`
     /// config).
@@ -279,7 +300,7 @@ mod tests {
     use axum::{Json, Router};
 
     async fn spawn(handler: Router) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::inferio_client::tests::loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, handler).await.unwrap();
@@ -287,7 +308,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn pool(urls: [String; 2]) -> InferencePool {
+    fn pool<const N: usize>(urls: [String; N]) -> InferencePool {
         InferencePool::new(
             urls.map(|base_url| InferenceEndpointConfig {
                 base_url,
@@ -301,6 +322,79 @@ mod tests {
 
     async fn constant(status: StatusCode) -> String {
         spawn(Router::new().fallback(move || async move { status })).await
+    }
+
+    #[tokio::test]
+    async fn shutdown_skips_only_the_local_inference_listener() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        async fn endpoint(count: Arc<AtomicUsize>) -> String {
+            spawn(Router::new().fallback(move |method: axum::http::Method| {
+                let count = count.clone();
+                async move {
+                    if method == axum::http::Method::DELETE {
+                        count.fetch_add(1, SeqCst);
+                    }
+                    Json(serde_json::json!({"status": "unloaded"}))
+                }
+            }))
+            .await
+        }
+        let local = Arc::new(AtomicUsize::new(0));
+        let remote = Arc::new(AtomicUsize::new(0));
+        let base = endpoint(local.clone()).await;
+        let endpoints = pool([
+            format!("{base}/api/inference/"),
+            endpoint(remote.clone()).await,
+        ]);
+        endpoints
+            .unload_model_all("g/m", "batch", Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(local.load(SeqCst), 0);
+        assert_eq!(remote.load(SeqCst), 1);
+        endpoints
+            .unload_model_all("g/m", "batch", None)
+            .await
+            .unwrap();
+        assert_eq!(local.load(SeqCst), 1);
+        assert_eq!(remote.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_page_stays_out_of_logs_and_only_real_failover_is_announced() {
+        use crate::inferio_client::tests::logs_during;
+
+        let input = [InferenceInput::new(
+            serde_json::json!({"text":"test"}),
+            None,
+        )];
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::PAYLOAD_TOO_LARGE] {
+            let refusing = spawn(Router::new().fallback(move || async move {
+                (status, axum::response::Html("<html>PRIVATE</html>"))
+            }))
+            .await;
+            let single = pool([refusing.clone()]);
+            let (err, log) =
+                logs_during(single.predict("g/single", "k", 1, 60, None, None, None, &input)).await;
+            let err = err.unwrap_err();
+            assert_eq!(inference_failure(&err).unwrap().status, status.as_u16());
+            assert!(!format!("{err:#}").contains("PRIVATE"), "{err:#}");
+            assert!(log.contains("inference predict failed"), "{log}");
+            assert!(
+                !log.contains("PRIVATE") && !log.contains("trying another"),
+                "{log}"
+            );
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                let two = pool([refusing, constant(StatusCode::FORBIDDEN).await]);
+                let (err, log) =
+                    logs_during(two.predict("g/failover", "k", 1, 60, None, None, None, &input))
+                        .await;
+                assert_eq!(inference_failure(&err.unwrap_err()).unwrap().status, 403);
+                assert_eq!(log.matches("trying another").count(), 1, "{log}");
+                assert!(!log.contains("PRIVATE"), "{log}");
+            }
+        }
     }
 
     /// The second endpoint would replace the timeout with a 403 if contacted.

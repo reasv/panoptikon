@@ -664,7 +664,7 @@ config.devices = ["cpu"]
     fn data_input(value: serde_json::Value) -> WorkerInput {
         WorkerInput {
             data: Some(value),
-            file: None,
+            ..WorkerInput::default()
         }
     }
 

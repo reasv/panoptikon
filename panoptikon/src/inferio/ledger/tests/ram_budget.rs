@@ -93,11 +93,10 @@ fn the_ram_reserve_scales_with_the_machine() {
     assert_eq!(row.reserve_rule, RESERVE_RULE_USER_MARGIN);
 }
 
-/// On a small host the reserve leaves less to grant and refuses no load
-/// below RAM less the reserve, and it stalls no model: with no headroom a
-/// window still runs one unit at a time.
-#[test]
-fn a_small_host_still_runs_under_the_reserve() {
+/// A small host permits any load below RAM less the reserve. A window
+/// with too little room for even one unit waits before dispatch.
+#[tokio::test(start_paused = true)]
+async fn a_small_host_waits_if_even_one_unit_would_spend_the_reserve() {
     // (RAM, used by others, model base, reserve, units granted at 20 MiB each)
     for (ram_mb, others_mb, base_mb, reserve_mb, units) in [
         // 3 900 − 1 200 − 975 = 1 725 limit; 725 above the base.
@@ -108,6 +107,8 @@ fn a_small_host_still_runs_under_the_reserve() {
         (15_900, 5_000, 3_000, 2_048, 292),
         // 7 800 − 1 000 − 1 950 = 4 850 limit, below the base.
         (7_800, 1_000, 5_000, 1_950, 1),
+        // Positive headroom, one MiB short of a full unit.
+        (7_800, 1_000, 4_831, 1_950, 1),
     ] {
         let ledger = cpu_host(ram_mb, VramBudget::default());
         {
@@ -138,6 +139,13 @@ fn a_small_host_still_runs_under_the_reserve() {
         let row = &ledger.health()[0];
         assert_eq!(row.external_mb, others_mb);
         assert_eq!(row.limit_mb, ram_mb - others_mb - reserve_mb);
+        let result = token.wait_for_room(|| false).await;
+        if row.limit_mb < base_mb + 20 {
+            assert!(result.err().unwrap().contains("host RAM"));
+            assert_eq!(ledger.health()[0].grants_outstanding, 0);
+        } else {
+            assert_eq!(result.unwrap().grant().unit_budget, units);
+        }
     }
 }
 
@@ -303,6 +311,23 @@ fn a_cpu_replicas_pool_is_never_its_peak() {
         (trimmed.reserved_mb, trimmed.footprint_mb),
         (Some(700), 700)
     );
+
+    // A batch missing its final RSS cannot replace the last known
+    // resident set with the (possibly transient) peak or a pool figure.
+    // The trim's sample is dropped, so only the batch reports memory.
+    handle.lock().unwrap().memory = None;
+    let token = admission.request_grant(8, None, 1, 0).unwrap();
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![BatchMeasurement {
+            peak_rss_mb: Some(8_000),
+            reserved_after_mb: Some(7_500),
+            rss_after_mb: None,
+            ..measurement(8, 0, 7_000)
+        }]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    assert_eq!(worker(&ledger, "g/a").reserved_mb, Some(700));
 
     // A load report with no memory figures, replaced by one that has them.
     let late = cpu_worker(RAM_MB, 500, 500);

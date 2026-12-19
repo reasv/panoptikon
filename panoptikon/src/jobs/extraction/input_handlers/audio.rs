@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::api_error::ApiError;
+use crate::api_error::{ApiError, ApiErrorKind};
 use crate::inferio_client::{InferenceFile, InferenceInput};
 use crate::jobs::extraction::{ApiResult, JobInputData, ModelMetadata};
 use crate::media_tools::stderr_tail;
@@ -33,19 +33,19 @@ pub(super) async fn build_audio_tracks_inputs(
         .unwrap_or(16000) as u32;
     let max_duration = opts.get("max_duration").and_then(Value::as_f64);
 
-    let audio = load_audio_tracks(
-        &item.path,
+    let audio = decode_off_runtime(
+        item,
         sample_rate,
         max_tracks(opts),
-        item.audio_tracks,
         max_duration,
-    )?;
+        |track, _| serialize_npy_f32(track),
+    )
+    .await?;
     let mut outputs = Vec::new();
-    for track in audio {
-        let bytes = serialize_npy_f32(&track);
+    for bytes in audio {
         outputs.push(InferenceInput::new(
             json!({}),
-            Some(InferenceFile::Bytes(bytes)),
+            Some(InferenceFile::Bytes(bytes.into())),
         ));
     }
     Ok(outputs)
@@ -65,19 +65,19 @@ pub(super) async fn build_audio_files_inputs(
         .unwrap_or(48000) as u32;
     let max_duration = opts.get("max_duration").and_then(Value::as_f64);
 
-    let audio = load_audio_tracks(
-        &item.path,
+    let audio = decode_off_runtime(
+        item,
         sample_rate,
         max_tracks(opts),
-        item.audio_tracks,
         max_duration,
-    )?;
+        audio_to_wav_bytes,
+    )
+    .await?;
     let mut outputs = Vec::new();
-    for track in audio {
-        let wav_bytes = audio_to_wav_bytes(&track, sample_rate);
+    for wav_bytes in audio {
         outputs.push(InferenceInput::new(
             json!({"type": "audio"}),
-            Some(InferenceFile::Bytes(wav_bytes)),
+            Some(InferenceFile::Bytes(wav_bytes.into())),
         ));
     }
     Ok(outputs)
@@ -102,17 +102,35 @@ fn serialize_npy_f32(values: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Decode up to `max_tracks` audio tracks to mono PCM at `sample_rate`, in
-/// the order of `audio_streams`, optionally capped to the first
-/// `max_duration` seconds (`-t` as an ffmpeg output option, so decoding
-/// stops at the cap instead of decoding everything and trimming).
-/// The cap is a per-model registry opt: embedding models whose receptive
-/// field is seconds long gain nothing past it, while transcription models
-/// must keep the whole track and simply do not set it.
-///
-/// `scanned_tracks` is the item's audio stream count stored by the scan. With
-/// 0 or 1 there is nothing to order, so the probe is skipped: 0 decodes
-/// nothing, and 1 decodes the only stream without `-map`.
+/// [`load_audio_tracks_as`], each track converted to its wire form as it is
+/// decoded. One ffprobe and an ffmpeg run per track block for as long as the
+/// decode takes (seconds for an hour of audio), so they run off the async
+/// runtime.
+async fn decode_off_runtime<T: Send + 'static>(
+    item: &JobInputData,
+    sample_rate: u32,
+    max_tracks: usize,
+    max_duration: Option<f64>,
+    encode: fn(&[f32], u32) -> T,
+) -> ApiResult<Vec<T>> {
+    let path = item.path.clone();
+    let scanned_tracks = item.audio_tracks;
+    crate::heap::spawn_blocking(move || {
+        load_audio_tracks_as(
+            &path,
+            sample_rate,
+            max_tracks,
+            scanned_tracks,
+            max_duration,
+            |track| encode(&track, sample_rate),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("audio decode task failed: {err}")))?
+}
+
+/// [`load_audio_tracks_as`] keeping the decoded samples.
+#[cfg(test)]
 fn load_audio_tracks(
     path: &str,
     sample_rate: u32,
@@ -120,16 +138,62 @@ fn load_audio_tracks(
     scanned_tracks: Option<i64>,
     max_duration: Option<f64>,
 ) -> ApiResult<Vec<Vec<f32>>> {
+    load_audio_tracks_as(
+        path,
+        sample_rate,
+        max_tracks,
+        scanned_tracks,
+        max_duration,
+        |track| track,
+    )
+}
+
+/// Decode up to `max_tracks` audio tracks to mono PCM at `sample_rate`, in
+/// the order of `audio_streams`, optionally capped to the first
+/// `max_duration` seconds of each track (`-t` as an ffmpeg output option, so
+/// decoding stops at the cap instead of decoding everything and trimming).
+/// The cap is a per-model registry opt: embedding models whose receptive
+/// field is seconds long gain nothing past it, while transcription models
+/// must keep the whole track and simply do not set it.
+///
+/// `scanned_tracks` is the item's audio stream count stored by the scan. With
+/// 0 or 1 there is nothing to order, so the probe is skipped: 0 decodes
+/// nothing, and 1 decodes the only stream without `-map`.
+///
+/// A track that decodes to no samples is no audio and is left out, so an item
+/// with nothing audible gets a placeholder rather than an empty input (CLAP's
+/// extractor divides by the sample count). Only the main track can fail the
+/// item: a later track that ffmpeg cannot decode is logged and skipped.
+///
+/// Each track goes through `encode` as soon as it is decoded, so only one
+/// decoded track is held at a time.
+fn load_audio_tracks_as<T>(
+    path: &str,
+    sample_rate: u32,
+    max_tracks: usize,
+    scanned_tracks: Option<i64>,
+    max_duration: Option<f64>,
+    encode: impl Fn(Vec<f32>) -> T,
+) -> ApiResult<Vec<T>> {
     let streams: Vec<Option<u64>> = match scanned_tracks {
         Some(0) => Vec::new(),
         Some(1) => vec![None],
         _ => audio_streams(path)?.into_iter().map(Some).collect(),
     };
-    streams
-        .into_iter()
-        .take(max_tracks)
-        .map(|stream| decode_audio_stream(path, stream, sample_rate, max_duration))
-        .collect()
+    let mut tracks = Vec::new();
+    for (position, stream) in streams.into_iter().take(max_tracks).enumerate() {
+        match decode_audio_stream(path, stream, sample_rate, max_duration) {
+            Ok(track) if track.is_empty() => {
+                tracing::debug!(path, ?stream, "audio track decoded to no samples; skipped");
+            }
+            Ok(track) => tracks.push(encode(track)),
+            Err(err) if position > 0 && err.kind() == ApiErrorKind::Input => {
+                tracing::warn!(path, ?stream, error = %err.detail(), "secondary audio track skipped");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(tracks)
 }
 
 /// `stream` is a container stream index; `None` lets ffmpeg pick the stream.
@@ -159,6 +223,10 @@ fn decode_audio_stream(
         .arg("-ar")
         .arg(sample_rate.to_string());
     if let Some(seconds) = max_duration.filter(|seconds| *seconds > 0.0) {
+        // `-t` counts output time from the file's start, so a track whose
+        // first sample lies past the cap would decode to nothing. Rebasing
+        // the track to zero makes the cap count from its own first sample.
+        command.arg("-af").arg("asetpts=PTS-STARTPTS");
         command.arg("-t").arg(seconds.to_string());
     }
     match command.arg("-").output() {
@@ -241,7 +309,7 @@ fn order_audio_streams(probe: &Value) -> Vec<u64> {
 
 fn s16le_to_f32(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let value = i16::from_le_bytes([chunk[0], chunk[1]]);
         out.push(value as f32 / 32768.0);
     }
@@ -446,5 +514,157 @@ mod tests {
         assert_eq!(inputs("audio_tracks", json!({"max_tracks": 2})).await, 2);
         assert_eq!(inputs("audio_files", json!({})).await, 1);
         assert_eq!(inputs("audio_files", json!({"max_tracks": 3})).await, 3);
+    }
+
+    /// Runs ffmpeg with the whitespace-separated `args` to write `name` in
+    /// `dir`: the file's path, or `None` where this machine cannot, so the
+    /// test skips rather than fails.
+    fn fixture(dir: &tempfile::TempDir, name: &str, args: &str) -> Option<String> {
+        if !crate::media_tools::ffmpeg_available() {
+            return None;
+        }
+        let file = dir.path().join(name);
+        let status = std::process::Command::new(crate::media_tools::ffmpeg())
+            .args(["-y", "-v", "error"])
+            .args(args.split_whitespace())
+            .arg(&file)
+            .stdin(std::process::Stdio::null())
+            .status();
+        matches!(status, Ok(status) if status.success()).then(|| file.to_str().unwrap().to_string())
+    }
+
+    /// A 1 s track at 0 s, and a default 5 s track starting at 3 s.
+    fn late_track_file(dir: &tempfile::TempDir) -> Option<String> {
+        fixture(
+            dir,
+            "late.mka",
+            "-f lavfi -i sine=frequency=440:duration=1 \
+             -itsoffset 3 -f lavfi -i sine=frequency=660:duration=5 \
+             -map 0 -map 1 -c:a pcm_s16le -disposition:a:0 0 -disposition:a:1 default",
+        )
+    }
+
+    #[test]
+    fn max_duration_counts_from_the_tracks_own_first_sample() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let Some(path) = late_track_file(&dir) else {
+            return;
+        };
+        // Measured from the file start, a 2 s cap ends before the default
+        // track's first sample at 3 s and decodes nothing.
+        let capped = load_audio_tracks(&path, 16000, 1, None, Some(2.0)).unwrap();
+        assert_eq!(capped.iter().map(Vec::len).collect::<Vec<_>>(), vec![32000]);
+        let whole = load_audio_tracks(&path, 16000, 1, None, None).unwrap();
+        assert_eq!(seconds(&whole), vec![5]);
+        // The cap also holds without `-map`, where ffmpeg picks the track.
+        let unmapped = load_audio_tracks(&path, 16000, 1, Some(1), Some(2.0)).unwrap();
+        assert!(unmapped.iter().all(|track| !track.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_track_with_no_samples_is_no_audio() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // The default track holds a single 48 kHz sample, nothing at 16 kHz.
+        let Some(path) = fixture(
+            &dir,
+            "tiny.mka",
+            "-f lavfi -i sine=frequency=440:duration=1 \
+             -f lavfi -i sine=sample_rate=48000:duration=1,atrim=end_sample=1 \
+             -map 0 -map 1 -c:a pcm_s16le -disposition:a:0 0 -disposition:a:1 default",
+        ) else {
+            return;
+        };
+        if !decode_audio_stream(&path, Some(1), 16000, None)
+            .unwrap()
+            .is_empty()
+        {
+            return; // this ffmpeg resamples the sample to one; nothing to test
+        }
+        assert!(
+            load_audio_tracks(&path, 16000, 1, None, None)
+                .unwrap()
+                .is_empty()
+        );
+        // No input, so the item gets a placeholder instead of an empty clip.
+        let mut item = audio_item(&path);
+        item.audio_tracks = Some(2);
+        let model = audio_model("audio_tracks", json!({"max_duration": 600}));
+        assert!(
+            build_audio_tracks_inputs(&item, &model)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A 2 s silent PCM track and a 3 s FLAC track whose frames are
+    /// overwritten: ffprobe lists both, ffmpeg fails to decode the FLAC one.
+    fn broken_flac_file(dir: &tempfile::TempDir, main_is_pcm: bool) -> Option<String> {
+        // The default flag picks which of the two is the main track.
+        let (pcm, flac) = if main_is_pcm {
+            ("default", "0")
+        } else {
+            ("0", "default")
+        };
+        let args = format!(
+            "-f lavfi -i anullsrc=r=16000:cl=mono,atrim=duration=2 \
+             -f lavfi -i sine=frequency=660:duration=3 -map 0 -map 1 \
+             -c:a:0 pcm_s16le -c:a:1 flac -disposition:a:0 {pcm} -disposition:a:1 {flac}"
+        );
+        let path = fixture(dir, "broken.mkv", &args)?;
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Every FLAC frame starts with the 0xFFF8 sync code; the silent PCM
+        // track is all zeros, so cannot contain one.
+        let header = bytes.windows(4).position(|w| w == b"fLaC")? + 42;
+        let mut at = header;
+        while let Some(found) = bytes[at..].windows(2).position(|w| w == [0xFF, 0xF8]) {
+            let start = at + found;
+            let end = (start + 40).min(bytes.len());
+            bytes[start..end].fill(0x55);
+            at = end;
+        }
+        std::fs::write(&path, bytes).unwrap();
+        // Only a file that ffprobe reads and ffmpeg cannot decode tests this.
+        (audio_streams(&path).ok()?.len() == 2
+            && decode_audio_stream(&path, Some(1), 16000, None).is_err())
+        .then_some(path)
+    }
+
+    #[test]
+    fn an_undecodable_secondary_track_is_skipped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let Some(path) = broken_flac_file(&dir, true) else {
+            return;
+        };
+        let tracks = load_audio_tracks(&path, 16000, 2, None, None).unwrap();
+        assert_eq!(seconds(&tracks), vec![2]);
+    }
+
+    #[test]
+    fn an_undecodable_main_track_fails_the_item() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let Some(path) = broken_flac_file(&dir, false) else {
+            return;
+        };
+        let err = load_audio_tracks(&path, 16000, 2, None, None).unwrap_err();
+        assert_eq!(err.kind(), ApiErrorKind::Input);
+        assert!(err.detail().contains("failed to decode audio"), "{err:?}");
+    }
+
+    /// The decode leaves the runtime free: on a single-threaded runtime, a
+    /// task spawned before the handler runs while the decode is in progress,
+    /// not after it returns.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_decode_runs_off_the_async_runtime() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let Some(path) = three_track_file(&dir) else {
+            return;
+        };
+        let ticked = tokio::spawn(async { std::time::Instant::now() });
+        let model = audio_model("audio_tracks", json!({"max_tracks": 3}));
+        let inputs = build_audio_tracks_inputs(&audio_item(&path), &model).await;
+        let decoded = std::time::Instant::now();
+        assert_eq!(inputs.unwrap().len(), 3);
+        assert!(ticked.await.unwrap() < decoded);
     }
 }

@@ -167,9 +167,12 @@ fn a_shape_ceiling_does_not_survive_a_canvas_or_epoch_change() {
             64,
             "{moved}: and nothing caps the budget"
         );
-        // The read filter is what makes that safe before any window
-        // settles; the record itself is retired by the first one that does.
-        assert!(ledger.shape_ceiling_for_test("g/a", GPU).is_some());
+        // A new epoch replaces the entire calibration immediately.
+        // A canvas-only edit uses the read filter until first settlement.
+        assert_eq!(
+            ledger.shape_ceiling_for_test("g/a", GPU).is_some(),
+            first.epoch == second.epoch
+        );
         clean_window(&admission);
         assert_eq!(
             ledger.shape_ceiling_for_test("g/a", GPU),
@@ -414,6 +417,8 @@ fn a_shape_ceiling_never_survives_a_restart() {
             knee_trials: last.knee_trials,
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             local: true,
             fit_is_local: true,
             exact_torch: true,

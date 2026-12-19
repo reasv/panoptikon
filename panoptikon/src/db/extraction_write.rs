@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use sqlx::Row;
 use time::{OffsetDateTime, format_description::FormatItem};
@@ -96,18 +97,105 @@ pub(crate) struct EmbeddingEntry {
     pub embedding: Vec<u8>,
 }
 
-/// Returns how many `data_jobs` rows were deleted — zero in the non-atomic
-/// mode, which only marks them. Deletes cascade into `tags_items`.
-pub(crate) async fn remove_incomplete_jobs(conn: &mut sqlx::SqliteConnection) -> ApiResult<u64> {
-    let atomic_enabled = crate::config::runtime().atomic_extraction_jobs;
+/// There is one extraction at a time under this server's exclusive root
+/// lock. The queue is in memory. An empty outcome alone cannot tell a
+/// crashed job from a live one owned by a different root using this index.
+static ACTIVE_JOB: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-    // Stamp every unfinished row `cancelled` (the `outcome = ''` guard). This
-    // is correct only because no other extraction job can be running: the queue
-    // runs one at a time, and this runs before the current job's row exists or
-    // after it ended. `end_time` is left alone ("now" is only when we noticed).
-    // File counts are recounted from what the job wrote, before the delete
-    // below removes it.
-    sqlx::query(
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ActiveExtraction {
+    pub index_db: String,
+    pub db_uuid: String,
+    pub job_id: i64,
+    pub start_time: String,
+}
+
+impl ActiveExtraction {
+    /// The guard travels with cancellation cleanup through the last queued
+    /// write. A process crash leaves the file for the next writable boot.
+    pub(crate) fn record(&self) -> Option<tempfile::TempPath> {
+        let path = ACTIVE_JOB.get()?;
+        if super::readonly_mode() {
+            return None;
+        }
+        match self.write_to(path) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not record the active extraction for crash recovery");
+                None
+            }
+        }
+    }
+
+    fn write_to(&self, path: &Path) -> anyhow::Result<tempfile::TempPath> {
+        // Publish the small record in one rename. A crash during the write
+        // cannot leave a partial record or overwrite the target of a link.
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        serde_json::to_writer(&mut tmp, self)?;
+        tmp.persist(path)?;
+        Ok(tempfile::TempPath::from_path(path))
+    }
+}
+
+/// Called after startup migrations, under the root lock and before any queue
+/// work. This changes only history. The normal pre-job sweep still owns the
+/// decision to retain or roll back data under atomic_extraction_jobs.
+pub(crate) async fn recover_interrupted_extraction() {
+    let path = ACTIVE_JOB.get_or_init(|| "runtime/active-extraction.json".into());
+    if let Err(err) = recover_at(path, super::readonly_mode()).await {
+        tracing::warn!(error = %err, "could not recover interrupted extraction history");
+    }
+}
+
+async fn recover_at(path: &Path, readonly: bool) -> anyhow::Result<u64> {
+    if readonly {
+        return Ok(0);
+    }
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= 4096,
+        "invalid extraction marker"
+    );
+    let job: ActiveExtraction = serde_json::from_slice(&std::fs::read(path)?)?;
+    // Only the discovered folder name can select a database. A renamed,
+    // removed or rebuilt index must never redirect this recovery.
+    let Some(index) = super::info::db_lists()?
+        .0
+        .into_iter()
+        .find(|name| name == &job.index_db)
+    else {
+        return Ok(0);
+    };
+    let file = super::connection::index_storage_paths_unchecked(&index).index_db_file;
+    use sqlx::Connection as _;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
+    let mut conn = sqlx::SqliteConnection::connect_with(&options).await?;
+    if super::identity::current_index_db_uuid(&mut conn)
+        .await
+        .as_ref()
+        != Some(&job.db_uuid)
+    {
+        return Ok(0);
+    }
+    let rows = stamp_incomplete_jobs(&mut conn, Some(&job)).await?;
+    std::fs::remove_file(path)?;
+    if rows > 0 {
+        tracing::info!(index_db = %index, job_id = job.job_id, "recovered interrupted extraction history");
+    }
+    Ok(rows)
+}
+
+/// Leave end_time at the last progress report. The restart time is not
+/// the time the job stopped. Recount only committed outputs.
+async fn stamp_incomplete_jobs(
+    conn: &mut sqlx::SqliteConnection,
+    job: Option<&ActiveExtraction>,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
         r#"
         UPDATE data_log
         SET outcome = ?,
@@ -134,18 +222,37 @@ pub(crate) async fn remove_incomplete_jobs(conn: &mut sqlx::SqliteConnection) ->
                   AND substr(items.type, 1, 5) NOT IN ('image', 'video')
             )
         WHERE completed = 0 AND outcome = ''
+          AND (? IS NULL OR (job_id = ? AND start_time = ? AND EXISTS (
+              SELECT 1 FROM data_jobs WHERE id = data_log.job_id AND completed = 0
+          )))
         "#,
     )
     .bind(crate::db::job_failures::OUTCOME_CANCELLED)
+    .bind(job.map(|m| m.job_id))
+    .bind(job.map(|m| m.job_id))
+    .bind(job.map(|m| &m.start_time))
     .execute(&mut *conn)
-    .await
-    .map_err(|err| {
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Returns how many `data_jobs` rows were deleted — zero in the non-atomic
+/// mode, which only marks them. Deletes cascade into `tags_items`.
+pub(crate) async fn remove_incomplete_jobs(conn: &mut sqlx::SqliteConnection) -> ApiResult<u64> {
+    remove_incomplete_jobs_in_mode(conn, crate::config::runtime().atomic_extraction_jobs).await
+}
+
+/// [`remove_incomplete_jobs`] with the mode explicit, so tests cover both.
+async fn remove_incomplete_jobs_in_mode(
+    conn: &mut sqlx::SqliteConnection,
+    atomic_enabled: bool,
+) -> ApiResult<u64> {
+    // The global queue allows this broad sweep only before a job's own
+    // row exists or after the job ends. Startup must match its marker.
+    stamp_incomplete_jobs(conn, None).await.map_err(|err| {
         tracing::error!(error = %err, "failed to stamp incomplete jobs");
         ApiError::internal("Failed to update incomplete jobs")
     })?;
-
-    // Drop the failure audit rows of jobs whose history is gone.
-    crate::db::job_failures::prune_orphan_job_failures(&mut *conn).await?;
 
     if !atomic_enabled {
         sqlx::query(
@@ -161,6 +268,7 @@ pub(crate) async fn remove_incomplete_jobs(conn: &mut sqlx::SqliteConnection) ->
             tracing::error!(error = %err, "failed to mark incomplete jobs");
             ApiError::internal("Failed to update incomplete jobs")
         })?;
+        crate::db::job_failures::prune_orphan_job_failures(&mut *conn).await?;
         return Ok(0);
     }
 
@@ -176,6 +284,9 @@ pub(crate) async fn remove_incomplete_jobs(conn: &mut sqlx::SqliteConnection) ->
         tracing::error!(error = %err, "failed to delete incomplete jobs");
         ApiError::internal("Failed to delete incomplete jobs")
     })?;
+    // After the delete, so the failure rows of the jobs it just removed go
+    // with them instead of waiting for the next cleanup.
+    crate::db::job_failures::prune_orphan_job_failures(&mut *conn).await?;
     Ok(result.rows_affected())
 }
 
@@ -1135,6 +1246,139 @@ mod terminal_path_tests {
         assert_eq!(reason.as_deref(), Some("inference is down"));
     }
 
+    #[tokio::test]
+    async fn restart_recovers_only_the_job_this_root_was_running() {
+        use crate::db::identity::current_index_db_uuid;
+        use crate::db::job_failures::count_failed_jobs;
+        use crate::db::migrations::migrate_databases_on_disk;
+        use crate::db::{
+            DbConnection, ReadOnly, open_index_db_read_no_user_data,
+            open_index_db_write_no_user_data,
+        };
+        let _env = crate::test_utils::test_data_dir();
+        let runtime = tempfile::tempdir().unwrap();
+        let path = runtime.path().join("active-extraction.json");
+        let (one, other) = ("restart_history_one", "restart_history_other");
+        for name in [one, other] {
+            migrate_databases_on_disk(Some(name), Some(name))
+                .await
+                .unwrap();
+        }
+        let mut conn = open_index_db_write_no_user_data(one).await.unwrap();
+        let mut foreign = open_index_db_write_no_user_data(other).await.unwrap();
+        let job_id = old_job(&mut conn).await;
+        assert_eq!(job_id, old_job(&mut foreign).await);
+        let another = old_job(&mut conn).await;
+        let mut active = ActiveExtraction {
+            index_db: one.to_owned(),
+            db_uuid: current_index_db_uuid(&mut conn).await.unwrap(),
+            job_id,
+            start_time: LONG_AGO.to_owned(),
+        };
+        // One committed file, two segments, no final progress report.
+        sqlx::query(
+            "INSERT INTO items (id, sha256, md5, type, time_added)
+             VALUES (1, 'sha1', 'md51', 'image/png', '2020-01-01')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO setters (id, name) VALUES (1, 'test/clip')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO item_data (item_id, setter_id, data_type, idx, is_origin, job_id, is_placeholder)
+             VALUES (1, 1, 'tags', 0, 1, ?, 0), (1, 1, 'tags', 1, 1, ?, 0)",
+        )
+        .bind(job_id)
+        .bind(job_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        // Dropping the guard is a normal end. Keeping its file simulates a
+        // process death without changing any database state.
+        drop(active.write_to(&path).unwrap());
+        assert!(!path.exists());
+        assert_eq!(recover_at(&path, false).await.unwrap(), 0);
+        active.write_to(&path).unwrap().keep().unwrap();
+        assert_eq!(recover_at(&path, true).await.unwrap(), 0);
+        assert!(
+            path.exists(),
+            "a read-only boot must leave the evidence alone"
+        );
+        assert_eq!(count_failed_jobs(&mut conn).await.unwrap(), 0);
+        assert_eq!(recover_at(&path, false).await.unwrap(), 1);
+        assert_eq!(recover_at(&path, false).await.unwrap(), 0);
+        assert_eq!(count_failed_jobs(&mut conn).await.unwrap(), 1);
+
+        // Query through the history API before the next extraction. The
+        // other row on the same index and its namesake on another are live.
+        let read = open_index_db_read_no_user_data(one).await.unwrap();
+        let history = crate::api::jobs::get_extraction_history(
+            axum_extra::extract::Query(serde_json::from_str("{}").unwrap()),
+            DbConnection::<ReadOnly>::for_tests(read, one, one),
+        )
+        .await
+        .unwrap()
+        .0;
+        let row = history
+            .iter()
+            .find(|r| r.outcome == OUTCOME_CANCELLED)
+            .unwrap();
+        assert_eq!((row.failed, row.completed), (1, 0));
+        assert_eq!(row.end_time, LONG_AGO);
+        assert_eq!((row.image_files, row.items_in_db), (1, 2));
+        assert!(
+            row.failure_reason
+                .as_deref()
+                .unwrap()
+                .contains("did not finish")
+        );
+        assert_eq!(ending(&mut conn, another).await.2, OUTCOME_RUNNING);
+        assert_eq!(ending(&mut foreign, job_id).await.2, OUTCOME_RUNNING);
+        assert_eq!(count_failed_jobs(&mut foreign).await.unwrap(), 0);
+
+        // Neither a stale marker nor an arbitrary path can redirect recovery.
+        active.index_db = other.to_owned();
+        active.write_to(&path).unwrap().keep().unwrap();
+        assert_eq!(recover_at(&path, false).await.unwrap(), 0);
+        active.index_db = format!("../index/{one}");
+        active.job_id = another;
+        active.write_to(&path).unwrap().keep().unwrap();
+        assert_eq!(recover_at(&path, false).await.unwrap(), 0);
+        active.index_db = one.to_owned();
+        active.start_time = "a different run".to_owned();
+        active.write_to(&path).unwrap().keep().unwrap();
+        assert_eq!(recover_at(&path, false).await.unwrap(), 0);
+        assert_eq!(ending(&mut conn, another).await.2, OUTCOME_RUNNING);
+        assert_eq!(ending(&mut foreign, job_id).await.2, OUTCOME_RUNNING);
+
+        // A crash between the terminal commit and marker removal must
+        // preserve the recorded outcome. Ordinary retry cleanup stays in
+        // charge of data_jobs and keeps all outputs in non-atomic mode.
+        active.start_time = LONG_AGO.to_owned();
+        active.write_to(&path).unwrap().keep().unwrap();
+        update_data_log(&mut conn, another, &unfinished_update("offline"))
+            .await
+            .unwrap();
+        let before = ending(&mut conn, another).await;
+        assert_eq!(recover_at(&path, false).await.unwrap(), 0);
+        remove_incomplete_jobs_in_mode(&mut conn, false)
+            .await
+            .unwrap();
+        assert_eq!(ending(&mut conn, another).await, before);
+        assert_eq!(ending(&mut conn, job_id).await.2, OUTCOME_CANCELLED);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM item_data")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
     /// The path a job's *process* death leaves behind: a later run finds the
     /// row, stamps it `cancelled` and deliberately leaves `end_time` alone,
     /// because for a row left by a dead process "now" is when we noticed.
@@ -1153,5 +1397,50 @@ mod terminal_path_tests {
             reason.is_some_and(|text| text.contains("did not finish")),
             "and it must say why the row is there"
         );
+    }
+
+    /// The incomplete-job cleanup, in both modes, against a failure row the
+    /// job recorded. Atomic mode deletes the job, so the row goes in the same
+    /// call; the default mode keeps the job (as cancelled), so the row stays.
+    #[tokio::test]
+    async fn the_cleanup_prunes_the_failure_rows_of_the_jobs_it_deletes() {
+        use crate::db::job_failures::{JobItemFailureRecord, record_job_failures};
+        for atomic in [true, false] {
+            let mut dbs = setup_test_databases().await;
+            let conn = &mut dbs.index_conn;
+            sqlx::query(
+                "INSERT INTO items (id, sha256, md5, type, time_added) \
+                 VALUES (1, 'sha_one', 'md5_one', 'image/png', '2026-01-01')",
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            upsert_setter(conn, "test/clip").await.unwrap();
+            let job_id = old_job(conn).await;
+            let record = JobItemFailureRecord {
+                item_sha256: "sha_one".to_string(),
+                setter_name: "test/clip".to_string(),
+                stage: "inference".to_string(),
+                error: "worker died".to_string(),
+                requeued: false,
+                occurred_at: LONG_AGO.to_string(),
+            };
+            assert_eq!(
+                record_job_failures(conn, job_id, &[record]).await.unwrap(),
+                1
+            );
+
+            let deleted = remove_incomplete_jobs_in_mode(conn, atomic).await.unwrap();
+            assert_eq!(deleted, u64::from(atomic));
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM data_job_failures")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows,
+                i64::from(!atomic),
+                "atomic = {atomic}: a failure row lives exactly as long as its job"
+            );
+        }
     }
 }

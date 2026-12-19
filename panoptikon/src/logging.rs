@@ -44,8 +44,7 @@ fn logs_file_path(settings: &Settings) -> Option<PathBuf> {
 }
 
 /// Opens the log file for appending. A failure names another user owning,
-/// or a read-only filesystem holding, the file or the folder it is made in;
-/// the folder to hand over is the data folder, when the file is in it.
+/// or a read-only filesystem holding, the file or its parent directory.
 fn open_logs_file(path: &Path, settings: &Settings) -> anyhow::Result<fs::File> {
     let folder = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -132,9 +131,8 @@ base_url = "http://127.0.0.1:6342"
         settings
     }
 
-    /// A log file that cannot be opened names another user owning its folder,
-    /// and names the data folder as the one to hand over when the file is in
-    /// it.
+    /// An error opening the log identifies the user who owns its directory,
+    /// even if the configured path goes through a symlink.
     #[cfg(unix)]
     #[test]
     fn a_log_folder_another_user_owns_is_named() {

@@ -169,7 +169,18 @@ fn single_item_window(
     growth_mb: u64,
 ) -> Grant {
     assert_eq!(admission.window_item_bound(), 1, "one item in the window");
-    let token = admission.request_grant(units, None, 1, 0).expect("granted");
+    let token = admission
+        .request_grant_byte_bound(
+            WindowUnits {
+                total: units,
+                largest: units,
+            },
+            None,
+            1,
+            0,
+            false,
+        )
+        .expect("granted");
     let grant = *token.grant();
     assert_eq!(grant.user_cap_items, Some(1), "one item per batch");
     handle.lock().unwrap().record_measurements(vec![ram_batch(
@@ -322,7 +333,10 @@ fn plentiful_host_ram_changes_no_grant() {
         assert_eq!(gpu_side, expected, "window {window}");
     }
     let booked = row(&ledger, "g/plenty");
-    assert_eq!(booked.unit_budget, 8 << 10, "still ramping");
+    // The next GPU target is 8 192. Snapshot the 4 500 units that
+    // would fit host RAM before any more work arrives.
+    assert_eq!(booked.unit_budget, 4_500);
+    assert_eq!(booked.knee_units, Some(8 << 10));
     assert_eq!(booked.ram_resident_mb, Some(RSS_AT_LOAD_MB));
     assert_eq!(booked.ram_mb_per_unit, Some(RAM_PER_UNIT_MB as f64));
     assert_eq!(booked.ram_booked_mb, 0, "no grant outstanding");
@@ -349,6 +363,7 @@ fn host_ram_caps_a_gpu_replica_without_moving_its_ramp() {
 
     // 3 000 MiB left to book: 300 units at 10 MiB each.
     cpu_free_to_book(&ledger, 3_000);
+    assert_eq!(row(&ledger, "g/capped").unit_budget, 300);
     let logs = captured_logs(|| {
         for _ in 0..3 {
             let grant = ram_window(&handle, &admission);
@@ -377,6 +392,28 @@ fn host_ram_caps_a_gpu_replica_without_moving_its_ramp() {
     ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
     assert_eq!(ram_window(&handle, &admission).unit_budget, 384);
     assert!(!row(&ledger, "g/capped").ram_ceiling_binding);
+}
+
+/// The GPU has room to double, but the host can book only six of the eight
+/// units an active trial wants. No growth is already resident on this worker.
+#[test]
+fn an_active_gpu_trial_stays_within_the_host_ram_booking() {
+    let ledger = host(&[GPU], None);
+    let (handle, model) = gpu_replica(&ledger, "g/trial", GPU, 4);
+    cpu_free_to_book(&ledger, 8_000);
+    for _ in 0..2 {
+        assert_eq!(ramp_window(&handle, &model, &MINILM_M3_MAX), 4);
+    }
+    assert_eq!(ledger.trial_for_test("g/trial", GPU).0, Some(8));
+    cpu_free_to_book(&ledger, 60);
+    let trial = model.request_grant(u64::MAX, None, 1, 0).unwrap();
+    let grant = trial.grant();
+    assert!(grant.squeezed && row(&ledger, "g/trial").ram_ceiling_binding);
+    assert_eq!((grant.unit_budget, grant.ram_mb), (6, 60));
+    assert_eq!(grant.ram_reserve_mb, RESERVE_MB);
+    assert_eq!(cpu_row(&ledger).headroom_mb, 0);
+    drop(trial);
+    assert_eq!(cpu_row(&ledger).headroom_mb, 60);
 }
 
 /// A window host RAM cut below the working size did not run at it: it starts
@@ -430,6 +467,266 @@ fn two_gpu_replicas_cannot_book_the_same_host_ram() {
     first.finish(WindowOutcome::Responded { oom: None });
     let second = b.request_grant(u64::MAX, None, 1, 0).expect("granted");
     assert_eq!(second.grant().unit_budget, 300, "released at settle");
+}
+
+/// A blocked worker owns no grant in either domain. A competing
+/// reservation can settle during its wait without advancing its ramp.
+#[tokio::test(start_paused = true)]
+async fn ram_wait_reprices_after_a_neighbour_finishes() {
+    let ledger = host(&[GPU, OTHER_CARD], None);
+    let (_, a) = gpu_replica(&ledger, "g/first", GPU, 64);
+    let (_, b) = gpu_replica(&ledger, "g/second", OTHER_CARD, 64);
+    cpu_free_to_book(&ledger, 640);
+    let first = a.request_grant(64, None, 1, 0).unwrap();
+    let waiting = b.request_grant(64, None, 1, 0).unwrap();
+    assert_eq!(row(&ledger, "g/second").grants_outstanding, 0);
+    assert_eq!(cpu_row(&ledger).grants_mb, 640);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(first);
+    };
+    let (result, ()) = tokio::join!(waiting.wait_for_room(|| false), release);
+    let grant = result.unwrap();
+    assert_eq!(grant.grant().unit_budget, 64);
+    assert_eq!(row(&ledger, "g/second").ram_booked_mb, 640);
+    assert_eq!(row(&ledger, "g/second").pending_requests, 1);
+    drop(grant);
+    assert_eq!(row(&ledger, "g/second").pending_requests, 0);
+    assert_eq!(cpu_row(&ledger).grants_mb, 0);
+}
+
+/// A reserve too tight even for the fixed cost causes a bounded refusal
+/// instead of spending memory the worker did not book. Cancelling during
+/// that wait drops demand immediately. Neither outcome trains the model.
+#[tokio::test(start_paused = true)]
+async fn a_ram_wait_times_out_or_cancels_without_learning_from_unrun_work() {
+    let ledger = host(&[GPU], None);
+    let (worker, admission) = cold_gpu_replica(&ledger, "g/fixed", GPU, item_cost(64));
+    measure_ram_cost(&worker, &admission, 100, RAM_PER_UNIT_MB);
+    cpu_free_to_book(&ledger, 109);
+    let before = window_counts(&ledger);
+    for cancel in [true, false] {
+        let start = tokio::time::Instant::now();
+        let pending = admission.request_grant(64, None, 2, 0).unwrap();
+        assert_eq!(row(&ledger, "g/fixed").grants_outstanding, 0);
+        assert_eq!(cpu_row(&ledger).grants_mb, 0);
+        let result = pending
+            .wait_for_room(|| cancel && start.elapsed() >= Duration::from_millis(10))
+            .await;
+        assert!(result.err().unwrap().contains("host RAM"));
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_millis(if cancel { 10 } else { 385 })
+        );
+        assert_eq!(row(&ledger, "g/fixed").pending_requests, 0);
+        assert_eq!(window_counts(&ledger), before);
+    }
+    cpu_free_to_book(&ledger, 110);
+    let funded = admission
+        .request_grant(64, None, 1, 0)
+        .unwrap()
+        .wait_for_room(|| false)
+        .await
+        .unwrap();
+    assert_eq!(funded.grant().unit_budget, 1);
+    assert_eq!(funded.grant().ram_mb, 110);
+}
+
+/// Multiple cold GPUs cannot each send an unpriced batch below the RAM
+/// reserve. Dropping a task while it waits leaks neither demand nor bytes.
+#[tokio::test(start_paused = true)]
+async fn cold_replicas_cannot_overdraw_the_ram_reserve_together() {
+    let ledger = host(&[GPU, OTHER_CARD], None);
+    let (_, a) = cold_gpu_replica(&ledger, "g/cold-a", GPU, item_cost(64));
+    let (_, b) = cold_gpu_replica(&ledger, "g/cold-b", OTHER_CARD, item_cost(64));
+    cpu_free_to_book(&ledger, 0);
+    let waiting = |admission: &Admission| {
+        let token = admission.request_grant(1, None, 1, 0).unwrap();
+        tokio::spawn(token.wait_for_room(|| false))
+    };
+    let first = waiting(&a);
+    let second = waiting(&b);
+    tokio::task::yield_now().await;
+    assert_eq!(row(&ledger, "g/cold-a").grants_outstanding, 0);
+    assert_eq!(row(&ledger, "g/cold-b").grants_outstanding, 0);
+    assert_eq!(cpu_row(&ledger).grants_mb, 0);
+    first.abort();
+    assert!(matches!(first.await, Err(error) if error.is_cancelled()));
+    assert_eq!(row(&ledger, "g/cold-a").pending_requests, 0);
+    cpu_free_to_book(&ledger, 2048);
+    let grant = second.await.unwrap().unwrap();
+    assert_eq!(grant.grant().user_cap_items, Some(1));
+    drop(grant);
+    assert_eq!(row(&ledger, "g/cold-b").pending_requests, 0);
+}
+
+/// Split new host RAM across active workers even when their GPU devices
+/// differ. Once the first holds a reservation the second can use the rest.
+#[test]
+fn hungry_gpu_workers_share_host_room_before_either_grant_is_held() {
+    let ledger = host(&[GPU, OTHER_CARD], None);
+    let (_, a) = gpu_replica(&ledger, "g/hungry-a", GPU, 256);
+    let (_, b) = gpu_replica(&ledger, "g/hungry-b", OTHER_CARD, 256);
+    cpu_free_to_book(&ledger, 3_000);
+    a.note_demand(1);
+    b.note_demand(1);
+    assert_eq!(row(&ledger, "g/hungry-a").unit_budget, 150);
+    let first = a.request_grant(256, None, 1, 0).unwrap();
+    let second = b.request_grant(256, None, 1, 0).unwrap();
+    assert_eq!(first.grant().ram_mb, 1_500);
+    assert_eq!(second.grant().ram_mb, 1_500);
+    assert_eq!(cpu_row(&ledger).grants_mb, 3_000);
+}
+
+/// A kept 256-unit batch can supply two 128-unit halves. The first
+/// window already holds one half. The next 256-unit window and a waiting
+/// peer's 128-unit batch each need 1280 MiB of fresh RAM.
+#[test]
+fn sharing_host_ram_credits_only_resident_memory_still_free_to_reuse() {
+    let ledger = host(&[GPU, OTHER_CARD], None);
+    let (handle, a) = gpu_replica(&ledger, "g/keeping", GPU, 256);
+    let (_, b) = gpu_replica(&ledger, "g/waiting", OTHER_CARD, 128);
+    cpu_free_to_book(&ledger, 30_000);
+    assert_eq!(kept_window(&handle, &a), 256);
+    cpu_free_to_book(&ledger, 2_560);
+    let first = a.request_grant(128, None, 1, 0).unwrap();
+    assert_eq!(first.grant().ram_mb, 0);
+    assert_eq!(row(&ledger, "g/keeping").ram_booked_mb, 1_280);
+
+    b.note_demand(1);
+    let second = a.request_grant(256, None, 1, 0).unwrap();
+    assert_eq!(second.grant().unit_budget, 256);
+    assert_eq!(second.grant().ram_mb, 1_280);
+    let other = b.request_grant(128, None, 1, 0).unwrap();
+    assert_eq!(other.grant().ram_mb, 1_280);
+}
+
+/// With equal measured appetites, a waiting CPU worker and a discrete
+/// GPU worker each get half the new host RAM whichever asks first.
+#[test]
+fn cpu_and_gpu_share_host_ram_in_either_order() {
+    for gpu_first in [true, false] {
+        let ledger = host(&[GPU], None);
+        let (_, gpu) = gpu_replica(&ledger, "g/gpu", GPU, 256);
+        let handle = loaded_on_cpu(Some(CPU_RAM_MB));
+        let cpu = ledger
+            .register_worker("g/cpu", item_cost(256), &handle, Some(cpu::DEVICE_KEY))
+            .unwrap();
+        ledger.install_fit_for_test(
+            "g/cpu",
+            cpu::DEVICE_KEY,
+            FitSnapshot {
+                slope_mb_per_unit: 10.0 / POOL_MARGIN_DEFAULT,
+                intercept_mb: 0.0,
+                residual_mb: 0.0,
+                samples: 4,
+                version: 1,
+            },
+        );
+        // The CPU's initial unconfirmed margin otherwise adds a
+        // separate 15% reserve against external use. Give both sides
+        // the same budget as well as the same measured price.
+        {
+            let mut state = ledger.lock();
+            let cal = state
+                .calibration
+                .get_mut(&("g/cpu".to_owned(), cpu::DEVICE_KEY.to_owned()))
+                .unwrap();
+            cal.local_samples = LOCAL_CONFIRMATION_SAMPLES;
+            cal.samples = [1, 2]
+                .map(|units| FitSample {
+                    units,
+                    delta_mb: units * 10,
+                })
+                .into();
+        }
+        cpu_free_to_book(&ledger, 3_000);
+        gpu.note_demand(1);
+        cpu.note_demand(1);
+        let (first, second) = if gpu_first {
+            (&gpu, &cpu)
+        } else {
+            (&cpu, &gpu)
+        };
+        let request = |worker: &Admission| worker.request_grant(256, None, 1, 0).unwrap();
+        let first = request(first);
+        let second = request(second);
+        assert_eq!(first.grant().unit_budget, 150);
+        assert_eq!(second.grant().unit_budget, 150);
+        assert_eq!(cpu_row(&ledger).grants_mb, 3_000);
+    }
+}
+
+/// A sibling can grow and release memory inside a window. A host probe
+/// observes that change before the final batch report. Neither the expense
+/// nor a release may be applied twice.
+#[test]
+fn live_resident_readings_pair_growth_and_release_with_host_free() {
+    let ledger = host(&[GPU, OTHER_CARD], None);
+    let (handle, a) = gpu_replica(&ledger, "g/live", GPU, 100);
+    let (_, b) = gpu_replica(&ledger, "g/peer", OTHER_CARD, 1_000);
+    cpu_free_to_book(&ledger, 2_000);
+    let probe = |at, growth| {
+        ledger.record_external_probe(
+            cpu::DEVICE_KEY,
+            Some(vec![GpuMemory {
+                uuid: cpu::DEVICE_KEY.to_owned(),
+                total_mb: CPU_RAM_MB,
+                free_mb: RESERVE_MB + 2_000 - growth,
+                gtt: None,
+            }]),
+            "ram",
+            at,
+            &[(a.worker_id(), RSS_AT_LOAD_MB + growth)],
+        );
+    };
+    for (mid, after) in [(600, 300), (100, 100)] {
+        let first = a.request_grant(100, None, 1, 0).unwrap();
+        assert_eq!(row(&ledger, "g/live").ram_booked_mb, 1_000);
+        probe(Instant::now(), mid);
+        assert_eq!(
+            row(&ledger, "g/live").ram_resident_mb,
+            Some(RSS_AT_LOAD_MB + mid)
+        );
+        let peer = b.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert_eq!(peer.grant().unit_budget, 100);
+        drop(peer);
+        let old_probe = Instant::now();
+        handle.lock().unwrap().record_measurements(vec![ram_batch(
+            100,
+            RSS_AT_LOAD_MB + 1_000,
+            RSS_AT_LOAD_MB + after,
+        )]);
+        first.finish(WindowOutcome::Responded { oom: None });
+        // A delayed probe captured before the batch report must lose.
+        probe(old_probe, 900);
+        assert_eq!(
+            row(&ledger, "g/live").ram_resident_mb,
+            Some(RSS_AT_LOAD_MB + after)
+        );
+        assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), 2_000 - after);
+    }
+}
+
+/// A CPU-only grant must take a synchronous host reading too. A recent
+/// worker reading can already include room an external process has taken.
+#[test]
+fn cpu_grants_refresh_recent_host_room_synchronously() {
+    let ledger = host(&[], None);
+    let handle = loaded_on_cpu(Some(CPU_RAM_MB));
+    let admission = ledger
+        .register_worker("g/cpu", item_cost(64), &handle, Some(cpu::DEVICE_KEY))
+        .unwrap();
+    cpu_free_to_book(&ledger, 20_000);
+    ledger.install_probe_stub(Some(vec![GpuMemory {
+        uuid: cpu::DEVICE_KEY.to_owned(),
+        total_mb: CPU_RAM_MB,
+        free_mb: RESERVE_MB + 400,
+        gtt: None,
+    }]));
+    let token = admission.request_grant(64, None, 1, 0).unwrap();
+    assert_eq!(ledger.probe_calls(), 1);
+    assert!(token.grant().mb <= 400);
 }
 
 /// A GPU replica that books host RAM counts as a replica on the CPU device:
@@ -500,9 +797,84 @@ fn a_gpu_replicas_ram_booking_cuts_a_cold_cpu_replicas_batch() {
         .expect("granted");
     assert_eq!(booked.grant().unit_budget, 256);
     assert_eq!(row(&ledger, "g/on-gpu").ram_booked_mb, 2560);
+    assert_eq!(cpu_row(&ledger).grants_mb, 2560);
+    assert!(VramLedger::neighbour_reserved_locked(
+        &ledger.lock(),
+        on_cpu.worker_id()
+    ));
     let cut = on_cpu.request_grant(u64::MAX, None, 1, 0).expect("granted");
     assert_eq!((cut.grant().mb, cut.grant().unit_budget), (500, 1));
     assert!(cut.grant().squeezed);
+}
+
+/// Two open windows of one replica share the growth it holds: the first
+/// books half of it, so the second is credited only the rest. Together they
+/// book at most that growth plus the free RAM, and the CPU device is charged
+/// every MiB past the growth. A replica is no neighbour of itself.
+#[test]
+fn a_second_open_window_is_credited_only_the_growth_the_first_left() {
+    let ledger = host(&[GPU], None);
+    let (handle, admission) = gpu_replica(&ledger, "g/twice", GPU, 256);
+    cpu_free_to_book(&ledger, 30_000);
+    let units = kept_window(&handle, &admission);
+    assert!(units >= 2, "{units}");
+    let growth = RAM_PER_UNIT_MB * units;
+    cpu_free_to_book(&ledger, growth);
+    let charged = cpu_row(&ledger).charges_mb;
+
+    let first = admission
+        .request_grant(units / 2, None, 1, 0)
+        .expect("granted");
+    let first_mb = row(&ledger, "g/twice").ram_booked_mb;
+    assert!(0 < first_mb && first_mb < growth, "{first_mb} of {growth}");
+    assert!(!VramLedger::neighbour_reserved_locked(
+        &ledger.lock(),
+        admission.worker_id()
+    ));
+    let second = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    let booked = row(&ledger, "g/twice").ram_booked_mb;
+    assert!(booked > first_mb, "the second window books RAM");
+    assert!(
+        booked <= 2 * growth,
+        "{booked} MiB booked: {growth} held, {growth} free"
+    );
+    assert_eq!(cpu_row(&ledger).charges_mb - charged, booked - growth);
+    // And the worker is told to take just that from free RAM.
+    assert_eq!(
+        first.grant().ram_mb + second.grant().ram_mb,
+        booked - growth
+    );
+    drop(second);
+    drop(first);
+}
+
+/// A free reading taken between two batches of a window predates what the
+/// last batch kept: the window's shift still applies to it, so the kept RAM
+/// is this replica's and not another program's.
+#[test]
+fn a_reading_between_batches_is_shifted_by_what_the_last_batch_kept() {
+    let ledger = host(&[GPU], None);
+    let (handle, admission) = gpu_replica(&ledger, "g/between", GPU, 256);
+    cpu_free_to_book(&ledger, 30_000);
+    let token = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    let units = token.grant().unit_budget;
+    let kept = RSS_AT_LOAD_MB + RAM_PER_UNIT_MB * units;
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![ram_batch(units, kept, RSS_AT_LOAD_MB)]);
+    cpu_free_to_book(&ledger, 20_000);
+    let external = cpu_row(&ledger).external_mb;
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![ram_batch(units, kept, kept)]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    assert_eq!(cpu_row(&ledger).external_mb, external);
 }
 
 /// A GPU replica's resident set is ours on the CPU device, counted once:
@@ -624,14 +996,16 @@ fn one_time_growth_does_not_hold_a_cheap_model_down() {
         admission.earn_next_size();
     }
     // 3 000 MiB free before start-up took 1 500: 1 500 units at 1 MiB each.
-    assert_eq!(last, 1_500);
+    // The possible reuse of the first batch leaves one unit of slack
+    // until the final size has itself been observed.
+    assert_eq!(last, 1_499);
     assert!(row(&ledger, "g/cheap").ram_ceiling_binding);
     let _token = admission
         .request_grant(u64::MAX, None, 1, 0)
         .expect("granted");
     assert_eq!(
         row(&ledger, "g/cheap").ram_booked_mb,
-        1_500,
+        last,
         "the start-up is resident, not booked"
     );
 }
@@ -823,42 +1197,223 @@ fn the_ram_cost_is_the_fixed_part_plus_an_upper_per_unit_cost() {
     );
 }
 
-/// A fit from small batches prices at most twice the largest at its fitted
-/// figures. A larger batch books the measured batches' whole growth per
-/// unit, so a per-unit cost the fit read as fixed is not left out.
+/// A noisy small measurement can shift some of the per-unit price into
+/// the fitted intercept. Extrapolating the last measured growth must still
+/// cover the true 500 + 50u through and beyond twice that size.
 #[test]
-fn a_fit_from_small_batches_does_not_price_a_far_larger_batch() {
-    let sample = |units, delta_mb| FitSample { units, delta_mb };
-    // Two and four items after a first batch of one: 223 MiB + 40 per unit.
-    let small = [sample(2, 303), sample(4, 383)];
-    let cost = ram_cost(&small, 1, 0).expect("a cost");
-    assert_eq!((cost.fixed_mb, cost.mb_per_unit), (223.0, 40.0));
-    assert_eq!((cost.fitted, cost.fitted_reach()), (true, 8));
-    assert_eq!(cost.whole_mb_per_unit, 151.5, "303 MiB over 2 units");
-    assert_eq!(cost.booking_mb(8), 223 + 8 * 40);
-    // 192 units that grow 9 700 MiB: 7 903 at the fitted figures.
-    assert_eq!(cost.booking_mb(192), 223 + 29_088);
-    // 10 000 MiB of room holds 64 units at the whole rate, not the 244 the
-    // fitted figures would admit; little room still holds the fitted reach.
-    assert_eq!(cost.units_within(10_000.0), 64);
-    assert_eq!(cost.units_within(700.0), 8);
-    assert_eq!(cost.units_within(100.0), 1);
-
-    // Measured at 192, the fitted figures reach 384.
-    let grown = [sample(2, 303), sample(4, 383), sample(192, 9_923)];
-    let cost = ram_cost(&grown, 1, 0).expect("a cost");
-    assert_eq!(cost.fitted_reach(), 384);
-    assert_eq!(
-        cost.booking_mb(384),
-        (cost.fixed_mb + 384.0 * cost.mb_per_unit).ceil() as u64
-    );
-    assert!(cost.booking_mb(385) > 385 * 51);
-
-    // One size: the fixed part is already priced per unit.
-    let one = ram_cost(&[sample(8, 280)], 0, 0).expect("a cost");
-    assert_eq!(one.whole_mb_per_unit, one.mb_per_unit);
+fn a_high_intercept_does_not_disguise_growth_after_the_largest_batch() {
+    let samples =
+        [(64, 4_340), (128, 6_900)].map(|(units, delta_mb)| FitSample { units, delta_mb });
+    let cost = ram_cost(&samples, 0, 0).unwrap();
+    assert_eq!((cost.fixed_mb, cost.mb_per_unit), (1_780.0, 40.0));
+    for units in 129..=512 {
+        assert!(cost.booking_mb(units) >= 500 + 50 * units, "{units}");
+    }
+    assert!(cost.units_within(12_500.0) <= 240);
 }
 
+/// A short batch must cover the upper rate and every observed peak at the
+/// same or a smaller size. Beyond that, ceiling and reservation must agree
+/// down to the last MiB, including the one-unit contention floor.
+#[test]
+fn ram_bookings_cover_smaller_peaks_and_round_up_at_the_boundary() {
+    for points in [
+        [(16, 360), (32, 520), (48, 1_400), (64, 840)],
+        [(8, 1_200), (64, 1_640), (128, 2_280), (256, 3_560)],
+        [(2, 800), (4, 1_200), (128, 2_080), (512, 6_080)],
+    ] {
+        let samples = points.map(|(units, delta_mb)| FitSample { units, delta_mb });
+        let cost = ram_cost(&samples, 0, 0).unwrap();
+        let mut previous = 0;
+        for units in 1..=1_100 {
+            let booking = cost.booking_mb(units);
+            let floor = points
+                .iter()
+                .filter(|(u, _)| *u <= units)
+                .map(|(_, d)| *d)
+                .max()
+                .unwrap_or(0);
+            assert!(
+                booking >= floor.max(previous),
+                "{points:?}, {units} units booked {booking}"
+            );
+            if points[0].0 == 16 && (49..=64).contains(&units) {
+                assert!(booking >= 200 + units * 25);
+            }
+            assert!(cost.units_within(booking as f64) >= units);
+            assert!(units == 1 || cost.units_within((booking - 1) as f64) < units);
+            previous = booking;
+        }
+    }
+    let fractional = ram_cost(
+        &[FitSample {
+            units: 3,
+            delta_mb: 10,
+        }],
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(fractional.booking_mb(4), 14);
+    assert_eq!(fractional.units_within(0.0), 1);
+    assert!(fractional.booking_mb(1) > 0);
+}
+
+/// With just one size and a retained first batch, the observed growth
+/// prices that size once. A shorter batch still needs its possible fixed
+/// cost, and a larger one can reuse only what the first batch kept.
+#[test]
+fn a_one_size_price_covers_short_batches_and_reuses_the_first_batch_once() {
+    let cost = ram_cost(
+        &[FitSample {
+            units: 2,
+            delta_mb: 50,
+        }],
+        1,
+        1_550,
+    )
+    .unwrap();
+    assert_eq!(cost.booking_mb(1), 50);
+    assert_eq!(cost.booking_mb(2), 50);
+    assert_eq!(cost.booking_mb(4), 150);
+    assert_eq!(cost.units_within(50.0), 2);
+    assert_eq!(cost.units_within(149.0), 3);
+    let variable = ram_cost(
+        &[FitSample {
+            units: 8,
+            delta_mb: 280,
+        }],
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(variable.booking_mb(1), 280);
+}
+
+/// Repeated sizes must not evict other measurements. Revisiting a costly
+/// size keeps its higher value and refreshes its age on overflow.
+#[test]
+fn revisiting_a_size_renews_a_single_high_water_mark_in_the_ram_ring() {
+    let mut ring = VecDeque::new();
+    let push = |ring: &mut VecDeque<_>, units, delta_mb| {
+        super::super::measurements::push_fit_sample(ring, FitSample { units, delta_mb });
+    };
+    push(&mut ring, 2, 500);
+    push(&mut ring, 4, 600);
+    for _ in 0..=FIT_RING {
+        push(&mut ring, 2, 100);
+    }
+    assert_eq!(ring.len(), 2);
+    assert_eq!(ring.front().unwrap().units, 4);
+    for units in 5..5 + FIT_RING as u64 - 1 {
+        push(&mut ring, units, 800);
+    }
+    assert_eq!(ring.len(), FIT_RING);
+    assert_eq!(
+        ring.front(),
+        Some(&FitSample {
+            units: 2,
+            delta_mb: 500
+        })
+    );
+}
+
+/// A just-released allocation changes the start of this batch. The RSS
+/// after it must only lower the baseline for the next measurement.
+#[test]
+fn the_batch_uses_its_live_start_and_the_prior_baseline() {
+    let ledger = host(&[GPU], None);
+    let (handle, admission) = gpu_replica(&ledger, "g/before", GPU, 64);
+    cpu_free_to_book(&ledger, 30_000);
+    let token = admission.request_grant(64, None, 1, 0).unwrap();
+    let measurements = [(32, 1_500, 1_900, 1_400), (64, 1_400, 2_100, 1_000)].map(
+        |(units, start, peak, after)| BatchMeasurement {
+            rss_before_mb: Some(start),
+            ..ram_batch(units, peak, after)
+        },
+    );
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(Vec::from(measurements));
+    token.finish(WindowOutcome::Responded { oom: None });
+    let state = ledger.lock();
+    let samples = &state.calibration[&("g/before".to_owned(), GPU.to_owned())].ram_samples;
+    for (units, delta_mb) in [(32, 400), (64, 700)] {
+        assert!(
+            samples.contains(&FitSample { units, delta_mb }),
+            "{samples:?}"
+        );
+    }
+}
+
+/// Extrapolation starts at the largest measured size. Its whole rate
+/// includes the fixed cost already, so that expense must not be added
+/// again or inferred from a smaller batch's larger fixed share.
+#[test]
+fn extrapolating_a_small_fit_includes_its_fixed_part_once() {
+    let sample = |units, delta_mb| FitSample { units, delta_mb };
+    let small = [sample(2, 303), sample(4, 383)];
+    let cost = ram_cost(&small, 1, 0).unwrap();
+    assert_eq!((cost.fixed_mb, cost.mb_per_unit), (223.0, 40.0));
+    assert_eq!(cost.growth_mb_per_unit, 95.75);
+    assert_eq!(cost.booking_mb(8), 2 * 383);
+    assert_eq!(cost.booking_mb(192), 48 * 383);
+    assert_eq!(cost.units_within(10_000.0), 104);
+    assert_eq!(cost.units_within(700.0), 7);
+    assert_eq!(cost.units_within(100.0), 1);
+
+    // Updating the largest observation replaces the costly extrapolation.
+    let grown = [sample(2, 303), sample(4, 383), sample(192, 9_923)];
+    let cost = ram_cost(&grown, 1, 0).unwrap();
+    assert_eq!(cost.booking_mb(384), 2 * 9_923);
+    assert!(cost.booking_mb(385) > 385 * 51);
+}
+
+/// Content is priced per batch even if a single request holds the
+/// whole window. A pixel or token cap can cover at most that many copies
+/// of the largest input. The first cold window has its own one-item cap.
+#[test]
+fn an_item_cap_prices_a_single_batch_of_non_count_content() {
+    for (unit, aggregation) in [
+        (CostUnit::Token, CostAggregation::MaxTimesCount),
+        (CostUnit::Pixel, CostAggregation::Sum),
+    ] {
+        let ledger = host(&[GPU], None);
+        let cost = CostDimension {
+            unit,
+            aggregation: Some(aggregation),
+            ..item_cost(1_024)
+        };
+        let (handle, admission) = cold_gpu_replica(&ledger, "g/non-count", GPU, cost);
+        cpu_free_to_book(&ledger, 45_000);
+        let request = |cap| {
+            admission
+                .request_grant_byte_bound(
+                    WindowUnits {
+                        total: 480,
+                        largest: 120,
+                    },
+                    cap,
+                    1,
+                    0,
+                    false,
+                )
+                .unwrap()
+        };
+        let first = request(None);
+        assert_eq!(first.grant().unit_budget, 120);
+        let mut batch = ram_batch(120, RSS_AT_LOAD_MB + 50, RSS_AT_LOAD_MB);
+        batch.items = Some(1);
+        handle.lock().unwrap().record_measurements(vec![batch]);
+        first.finish(WindowOutcome::Responded { oom: None });
+        assert_eq!(request(None).grant().unit_budget, 240);
+        assert_eq!(request(Some(1)).grant().unit_budget, 120);
+    }
+}
+
+/// The largest item can overflow the packing target. Reserve its price
+/// up to the room the host actually has.
 #[test]
 fn the_largest_input_books_its_host_cost_up_to_the_available_room() {
     let ledger = host(&[GPU], None);
@@ -886,7 +1441,76 @@ fn the_largest_input_books_its_host_cost_up_to_the_available_room() {
             .unwrap();
         assert_eq!(token.grant().unit_budget, 4);
         assert_eq!(token.grant().ram_mb, room.min(100 * RAM_PER_UNIT_MB));
+        assert_eq!(token.grant().max_input_units, Some(room / RAM_PER_UNIT_MB));
     }
+}
+
+/// A refusal releases the reservation and its own demand. It cannot
+/// consume warm-up, clear strikes or restore a deflated batch size. A
+/// model returning the same slots *after* predict reports a real batch.
+#[test]
+fn refusing_every_input_neither_counts_as_warmup_nor_repays_an_oom() {
+    let ledger = host(&[GPU], None);
+    let cost = CostDimension {
+        unit: CostUnit::Token,
+        aggregation: Some(CostAggregation::MaxTimesCount),
+        ..item_cost(4)
+    };
+    let (handle, admission) = cold_gpu_replica(&ledger, "g/text", GPU, cost);
+    measure_ram_cost(&handle, &admission, 0, RAM_PER_UNIT_MB);
+    forget_gpu_side(&ledger, "g/text", GPU);
+    cpu_free_to_book(&ledger, 300);
+    let id = admission.worker_id();
+    let before = {
+        let mut state = ledger.lock();
+        let entry = state.workers.get_mut(&id).unwrap();
+        entry.clean_windows = CLEAN_WINDOWS_TO_RESTORE - 1;
+        entry.deflation = 1;
+        entry.oom_at_floor = 2;
+        entry.requests_since_dry
+    };
+    let request = || {
+        admission
+            .request_grant_byte_bound(
+                WindowUnits {
+                    total: 200,
+                    largest: 100,
+                },
+                None,
+                2,
+                1,
+                false,
+            )
+            .unwrap()
+    };
+    let token = request();
+    assert_eq!(token.grant().max_input_units, Some(30));
+    token.finish(WindowOutcome::AllTransient);
+    {
+        let state = ledger.lock();
+        let entry = &state.workers[&id];
+        assert!(entry.grants.is_empty());
+        assert_eq!(entry.pending_requests, 1);
+        assert_eq!(entry.requests_since_dry, before);
+        assert_eq!(entry.settled_windows, 0);
+        assert_eq!(entry.clean_windows, CLEAN_WINDOWS_TO_RESTORE - 1);
+        assert_eq!((entry.deflation, entry.oom_at_floor), (1, 2));
+    }
+
+    let token = request();
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![BatchMeasurement {
+            items: Some(1),
+            ..Default::default()
+        }]);
+    token.finish(WindowOutcome::AllTransient);
+    let state = ledger.lock();
+    let entry = &state.workers[&id];
+    assert_eq!(entry.settled_windows, 1);
+    assert_eq!(entry.requests_since_dry, before + 2);
+    assert_eq!((entry.deflation, entry.oom_at_floor), (0, 0));
 }
 
 /// Under tight host RAM the batch still grows window by window to what the
@@ -913,9 +1537,9 @@ fn a_cost_measured_at_small_batches_does_not_stall_the_ramp() {
         drop(token);
         sizes.push(ram_window_costing(&handle, &admission, FIXED, RAM_PER_UNIT_MB).unit_budget);
     }
-    // 25 at the whole rate, then doubling (the ratchet over the largest
-    // batch run) up to what the RAM holds.
-    assert_eq!(sizes, [25, 50, 100, 200, 280, 280]);
+    // 50 at the latest whole rate, then the seed and two doublings.
+    // The extrapolation converges to within one unit of the true 280.
+    assert_eq!(sizes, [50, 64, 128, 256, 278, 279]);
 }
 
 /// Start-up growth and cost per unit of the retention tests' model.
@@ -977,7 +1601,10 @@ fn batches_run_in_kept_memory_say_nothing_about_the_cost() {
         .expect("granted");
     let need = RETAINED_INIT_MB + RETAINED_PER_UNIT_MB * token.grant().unit_budget;
     let booked = row(&ledger, "g/plateau").ram_booked_mb;
-    assert_eq!(booked, need, "booked exactly what it needs, no more");
+    assert!(
+        booked >= need && booked <= need + RETAINED_INIT_MB,
+        "extrapolating the last batch can add at most one fixed cost"
+    );
     assert!(
         need <= kept + 24_750,
         "{need} MiB is more than is kept and free"
@@ -1028,13 +1655,27 @@ fn a_retaining_worker_is_never_under_booked() {
                 .expect("granted");
             let units = token.grant().unit_budget;
             let booked = row(&ledger, &model).ram_booked_mb;
-            let need = (RETAINED_INIT_MB + RETAINED_PER_UNIT_MB * units).saturating_sub(kept);
-            if booked > 0 {
+            let peak = kept.max(RETAINED_INIT_MB + RETAINED_PER_UNIT_MB * units);
+            let charged = cpu_row(&ledger).charges_mb;
+            if booked == 0 {
+                // With no price yet, every unbooked window still has an
+                // item cap. The worker can add at most this capped batch.
+                let cap = u64::from(token.grant().user_cap_items.expect("cold cap"));
+                assert!(units <= cap);
+                let startup = if window == 0 { RETAINED_INIT_MB } else { 0 };
+                assert!(RSS_AT_LOAD_MB + peak <= charged + startup + cap * RETAINED_PER_UNIT_MB);
+            } else {
+                // Include the complete peak above the recorded load level,
+                // even when a previous window kept nearly all of it.
+                let state = ledger.lock();
+                let entry = &state.workers[&admission.worker_id()];
+                let level = entry.ram_at_load_mb.unwrap();
                 assert!(
-                    booked >= need,
-                    "seed {seed}, retain {retain}, window {window}: {units} units \
-                     booked at {booked} MiB, need {need}"
+                    booked.max(entry.ram_growth_mb())
+                        >= (RSS_AT_LOAD_MB + peak).saturating_sub(level),
+                    "seed {seed}, retain {retain}, window {window}: {units} units booked at {booked} MiB, peak {peak}, level {level}"
                 );
+                assert!(charged >= RSS_AT_LOAD_MB + peak);
             }
             drop(token);
             let run = if rng.random_bool(0.4) {
@@ -1043,6 +1684,81 @@ fn a_retaining_worker_is_never_under_booked() {
                 units
             };
             retained_window(&handle, &admission, run, &mut kept, retain);
+        }
+    }
+}
+
+/// Mix short queues and windows of three batches, including a stored
+/// working size far above the cold samples. The worker may keep every
+/// page buffer, trim them, or lose a MiB of baseline between batches.
+/// Changing inputs can outrun the estimate. That miss has to fit in the
+/// reserve of the actual host, even in a later batch of the same window.
+#[test]
+fn varying_page_costs_stay_within_the_actual_host_reserve() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    const STARTUP: u64 = 700;
+    const FIXED: u64 = 200;
+    for total in [8 * 1024, 16 * 1024, 64 * 1024] {
+        let reserve = cpu::ram_reserve_mb(total);
+        for anchored in [false, true] {
+            for mode in ["retain", "trim", "fall"] {
+                for seed in 0..40 {
+                    let profiles = anchored.then(|| {
+                        Arc::new(FakeProfiles {
+                            seed: Some(seeded_anchor(1_024, true)),
+                            ..Default::default()
+                        })
+                    });
+                    let ledger = host_with_ram(&[GPU], profiles, total);
+                    let (handle, a) = cold_gpu_replica(&ledger, "g/mixed", GPU, item_cost(32));
+                    let mut rng = StdRng::seed_from_u64(seed);
+                    let others = rng.random_range(1_000..3_000);
+                    let mut resident = RSS_AT_LOAD_MB;
+                    let mut base = RSS_AT_LOAD_MB + STARTUP;
+                    let mut largest = 0;
+                    for window in 0..24 {
+                        ledger.record_free_for_test(cpu::DEVICE_KEY, total - others - resident);
+                        let queued = if rng.random_bool(0.4) {
+                            rng.random_range(1..=4)
+                        } else {
+                            a.window_item_bound() as u64
+                        };
+                        let grant = a.request_grant(queued, None, 1, 0).unwrap();
+                        let room = grant.grant().unit_budget;
+                        let depth = queued.div_ceil(room).min(WINDOW_DEPTH_MULTIPLIER);
+                        let charged = cpu_row(&ledger).charges_mb;
+                        let mut batches = Vec::new();
+                        for index in 0..depth {
+                            let units = (queued - room * index).min(room);
+                            largest = largest.max(units);
+                            let pages = (0..units).map(|_| rng.random_range(45..=130)).sum::<u64>();
+                            let before = resident;
+                            let peak = before.max(base + FIXED + pages);
+                            let excess = peak.saturating_sub(charged);
+                            assert!(
+                                excess < reserve && others + peak <= total,
+                                "{total} MiB {mode} anchored={anchored} seed {seed} window {window}/{index} at {units}, peak {peak}, charged {charged}, excess {excess}, others {others}"
+                            );
+                            if mode == "fall" {
+                                base -= 1;
+                            }
+                            resident = if mode == "retain" { peak } else { base };
+                            batches.push(BatchMeasurement {
+                                rss_before_mb: Some(before),
+                                duration_ms: Some(
+                                    units as f64 * 1000.0 / ladder_rate(&RISING, units),
+                                ),
+                                ..ram_batch(units, peak, resident)
+                            });
+                        }
+                        handle.lock().unwrap().record_measurements(batches);
+                        grant.finish(WindowOutcome::Responded { oom: None });
+                        a.earn_next_size();
+                    }
+                    assert!(largest > 1, "the cap must allow growth");
+                }
+            }
         }
     }
 }
@@ -1077,6 +1793,36 @@ fn a_resident_set_below_its_load_level_lowers_the_baseline() {
         row(&ledger, "g/released").ram_mb_per_unit,
         Some(RAM_PER_UNIT_MB as f64)
     );
+}
+
+/// A release must survive a complete second batch before it lowers the
+/// charge. A mid-window rebound in the pre-batch reading interrupts the
+/// evidence even when both post-batch readings are low.
+#[test]
+fn a_confirmed_release_lowers_the_charge_but_a_rebound_does_not() {
+    let ledger = host(&[GPU], None);
+    let (handle, a) = gpu_replica(&ledger, "g/release", GPU, 64);
+    cpu_free_to_book(&ledger, 3_000);
+    let low = RSS_AT_LOAD_MB - 1_000;
+    for (before, charge) in [
+        (RSS_AT_LOAD_MB, RSS_AT_LOAD_MB),
+        (RSS_AT_LOAD_MB, RSS_AT_LOAD_MB),
+        (low, low),
+    ] {
+        let grant = a.request_grant(16, None, 1, 0).unwrap();
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                rss_before_mb: Some(before),
+                ..ram_batch(16, before + 160, low)
+            }]);
+        grant.finish(WindowOutcome::Responded { oom: None });
+        let cpu = cpu_row(&ledger);
+        assert_eq!(cpu.footprints_mb, low);
+        assert_eq!(cpu.charges_mb, charge);
+        assert_eq!(cpu.headroom_mb, 3_000 + RSS_AT_LOAD_MB - charge);
+    }
 }
 
 /// A resident set that dips below its load level and comes back with the
@@ -1140,6 +1886,152 @@ fn the_costliest_batch_at_a_size_is_kept() {
         token.finish(WindowOutcome::Responded { oom: None });
     }
     assert_eq!(row(&ledger, "g/costliest").ram_mb_per_unit, Some(55.0));
+}
+
+/// A rare expensive input survives occasional cheaper batches, but it
+/// must not pin the worker forever. The obsolete size may itself be
+/// unreachable under the old estimate. Verify both cases across a restart.
+#[test]
+fn stale_ram_peaks_retire_even_if_the_old_size_cannot_be_reached() {
+    const MODEL: &str = "g/stale";
+    for (next_size, repeat) in [(64, false), (32, false), (64, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = restart_host(&root);
+        let (handle, a) = cold_gpu_replica(&ledger, MODEL, GPU, item_cost(64));
+        measure_ram_cost(&handle, &a, 0, RAM_PER_UNIT_MB);
+        let run = |sizes: &[(u64, u64)]| {
+            let token = a.request_grant(u64::MAX, None, 1, 0).unwrap();
+            let batches = sizes
+                .iter()
+                .map(|&(u, d)| ram_batch(u, RSS_AT_LOAD_MB + d, RSS_AT_LOAD_MB))
+                .collect();
+            handle.lock().unwrap().record_measurements(batches);
+            token.finish(WindowOutcome::Responded { oom: None });
+        };
+        run(&[(64, 6_400)]);
+        let cheap = (next_size, next_size * RAM_PER_UNIT_MB);
+        run(&vec![cheap; FIT_RING - 1]);
+        assert!(row(&ledger, MODEL).ram_mb_per_unit.unwrap() >= 100.0);
+        if repeat {
+            run(&[(64, 6_400)]);
+        }
+        run(&[cheap]);
+        let expected = row(&ledger, MODEL).ram_mb_per_unit.unwrap();
+        if repeat {
+            assert!(expected >= 100.0);
+        } else {
+            assert_eq!(expected, RAM_PER_UNIT_MB as f64, "size {next_size}");
+        }
+        drop(a);
+        drop(ledger);
+        let restarted = restart_host(&root);
+        let (_, _a) = cold_gpu_replica(&restarted, MODEL, GPU, item_cost(64));
+        assert_eq!(row(&restarted, MODEL).ram_mb_per_unit, Some(expected));
+    }
+}
+
+/// A cheap batch that reuses the whole resident allocation leaves no
+/// larger RSS peak. It still proves that this many units can run. A
+/// stored GPU anchor must neither bypass the first steps nor freeze them.
+#[test]
+fn retained_memory_allows_growth_after_a_batch_with_no_new_peak() {
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(seeded_anchor(1_024, true)),
+        ..Default::default()
+    });
+    let ledger = host(&[GPU], Some(profiles));
+    let (handle, a) = cold_gpu_replica(&ledger, "g/retained", GPU, item_cost(4));
+    cpu_free_to_book(&ledger, 45_000);
+    for (units, peak, after) in [
+        (1, 10, 0),
+        (2, 20, 0),
+        (4, 40, 40),
+        (8, 40, 40),
+        (16, 40, 40),
+    ] {
+        let grant = a.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert_eq!(grant.grant().unit_budget, units);
+        handle.lock().unwrap().record_measurements(vec![ram_batch(
+            units,
+            RSS_AT_LOAD_MB + peak,
+            RSS_AT_LOAD_MB + after,
+        )]);
+        grant.finish(WindowOutcome::Responded { oom: None });
+    }
+    assert_eq!(row(&ledger, "g/retained").unit_budget, 32);
+}
+
+/// The taller RSS peak after a larger trial was real memory. Preserve
+/// it for the next window, then let sustained cheaper batches reverse
+/// the overestimate without waiting for a process restart.
+#[test]
+fn a_high_peak_after_a_larger_trial_expires_only_after_cheaper_work() {
+    let ledger = host(&[GPU], None);
+    let (handle, a) = gpu_replica(&ledger, "g/down", GPU, 128);
+    cpu_free_to_book(&ledger, 45_000);
+    let run = |units, peak, count| {
+        let token = a.request_grant(units, None, 1, 0).unwrap();
+        handle.lock().unwrap().record_measurements(
+            (0..count)
+                .map(|_| ram_batch(units, RSS_AT_LOAD_MB + peak, RSS_AT_LOAD_MB))
+                .collect(),
+        );
+        token.finish(WindowOutcome::Responded { oom: None });
+    };
+    let price = || {
+        let _grant = a.request_grant(64, None, 1, 0).unwrap();
+        row(&ledger, "g/down").ram_booked_mb
+    };
+    run(64, 640, 1);
+    let before = price();
+    run(128, 1_280, 1);
+    run(64, 1_216, 1);
+    assert!(price() >= 1_216);
+    run(64, 640, FIT_RING - 1);
+    assert!(price() >= 1_216);
+    run(64, 640, 1);
+    assert_eq!(price(), before);
+}
+
+/// Cheaper observations before an allocation failure cannot retire a
+/// higher peak as soon as the first successful retry arrives.
+#[test]
+fn a_host_allocation_failure_invalidates_pending_peak_retirement() {
+    let ledger = host(&[GPU], None);
+    let (handle, a) = gpu_replica(&ledger, "g/retry-age", GPU, 64);
+    cpu_free_to_book(&ledger, 45_000);
+    let run = |batches| {
+        let token = a.request_grant(64, None, 1, 0).unwrap();
+        handle.lock().unwrap().record_measurements(batches);
+        token.finish(WindowOutcome::Responded { oom: None });
+    };
+    let cheap = || ram_batch(64, RSS_AT_LOAD_MB + 640, RSS_AT_LOAD_MB);
+    run(vec![ram_batch(64, RSS_AT_LOAD_MB + 6_400, RSS_AT_LOAD_MB)]);
+    run((0..FIT_RING - 1).map(|_| cheap()).collect());
+    let key = ("g/retry-age".to_owned(), GPU.to_owned());
+    assert_eq!(
+        ledger.lock().calibration[&key].ram_cheaper[&64].count,
+        FIT_RING - 1
+    );
+    run(vec![host_failure(64)]);
+    assert!(ledger.lock().calibration[&key].ram_cheaper.is_empty());
+    assert!(row(&ledger, "g/retry-age").ram_mb_per_unit.unwrap() >= 100.0);
+}
+
+/// A concurrent read is already gathering a new value for this device.
+/// Starting another host query here would race its result.
+#[test]
+fn a_host_read_in_flight_prevents_a_second_probe() {
+    let ledger = host(&[GPU], None);
+    ledger.install_probe_stub(None);
+    ledger
+        .lock()
+        .gpus
+        .get_mut(cpu::DEVICE_KEY)
+        .unwrap()
+        .refreshing = true;
+    ledger.refresh_host_ram_now(cpu::DEVICE_KEY);
+    assert_eq!(ledger.probe_calls(), 0);
 }
 
 /// A failed host read is not retried at every grant: it backs off like the
@@ -1282,7 +2174,9 @@ fn the_first_window_after_load_is_a_single_item() {
         (token.grant().unit_budget, token.grant().user_cap_items),
         (4, Some(4))
     );
-    assert_eq!(row(&ledger, "g/first").ram_booked_mb, 4 * 20);
+    // The measured pair already included one item's retained memory.
+    // Extend its 20 MiB by another 20 for each additional item.
+    assert_eq!(row(&ledger, "g/first").ram_booked_mb, 20 + 2 * 20);
     drop(token);
     let third = ram_window_kept(&handle, &admission, INIT);
     assert_eq!(third.unit_budget, 4);
@@ -1316,7 +2210,7 @@ fn ram_window_kept(handle: &TelemetryHandle, admission: &Admission, kept_mb: u64
 /// A model whose first call loads far more than its batches use (8 900 MiB
 /// of libraries and kernels, 90 MiB per unit) on a host with a few GB to
 /// spare: the start-up joins the load level, so the ceiling is room / 90
-/// within five windows, not held at one unit by start-up priced per unit. A
+/// within six windows, not held at one unit by start-up priced per unit. A
 /// second one-item window (a short queue) measures nothing and does not
 /// double the item cap.
 #[test]
@@ -1361,7 +2255,8 @@ fn start_up_memory_does_not_hold_a_small_host_at_one_unit() {
         [1, 1, 2, 4],
         "item-capped: unbooked, then booked"
     );
-    assert_eq!(grants[4..], [ceiling; 4], "{grants:?}");
+    assert_eq!(grants[4], 39, "extrapolating the four-unit observation");
+    assert_eq!(grants[5..], [ceiling; 3], "{grants:?}");
     let startup = row(&ledger, "g/startup");
     assert_eq!(startup.ram_mb_per_unit, Some(PER_UNIT as f64));
     assert!(startup.ram_ceiling_binding);
@@ -1502,7 +2397,9 @@ fn a_reload_books_the_start_up_its_first_batch_adds() {
     let token = admission.request_grant(8, None, 1, 0).expect("granted");
     assert_eq!(
         row(&ledger, "g/restart").ram_booked_mb,
-        FIXED + STARTUP + 8 * RAM_PER_UNIT_MB
+        // The last measured four units used 140 MiB above startup.
+        // Another four may grow by as much as 140 / (4 - 1) apiece.
+        STARTUP + 140 + (4 * 140u64).div_ceil(3)
     );
     assert_eq!(token.grant().ram_fixed_mb, FIXED + STARTUP);
     // It keeps 80 MiB beyond the start-up: growth it may reuse, not load level.
@@ -1512,12 +2409,24 @@ fn a_reload_books_the_start_up_its_first_batch_adds() {
         .record_measurements(vec![ram_batch(8, level + 180, level + 80)]);
     token.finish(WindowOutcome::Responded { oom: None });
     let token = admission.request_grant(8, None, 1, 0).expect("granted");
-    let booked = FIXED + 8 * RAM_PER_UNIT_MB;
+    // The first batch paid startup. Its peak alone cannot show what
+    // eight ordinary items need, so keep extrapolating from four.
+    let booked = 140 + (4 * 140u64).div_ceil(3);
     assert_eq!(row(&ledger, "g/restart").ram_booked_mb, booked, "started");
     assert_eq!(token.grant().ram_fixed_mb, FIXED - 80);
     assert_eq!(token.grant().ram_mb, booked - 80);
     assert_eq!(cpu_row(&ledger).charges_mb, level + 80 + (booked - 80));
-    drop(token);
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![ram_batch(8, level + 180, level + 80)]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    let measured = admission.request_grant(8, None, 1, 0).expect("granted");
+    assert_eq!(
+        row(&ledger, "g/restart").ram_booked_mb,
+        FIXED + 8 * RAM_PER_UNIT_MB
+    );
+    assert_eq!(measured.grant().ram_mb, FIXED + 8 * RAM_PER_UNIT_MB - 80);
 }
 
 fn restart_host(root: &tempfile::TempDir) -> Arc<VramLedger> {
@@ -1634,12 +2543,12 @@ fn a_restart_reprices_host_ram_and_books_startup_on_the_first_grant() {
                 let partial = restart();
                 let (_handle, replica) = cold_gpu_replica(&partial, MODEL, GPU, item_cost(8));
                 assert_eq!(item_bound(&replica), 1);
-                let cost = partial.lock().calibration[&key].ram_cost.unwrap();
+                let cost = partial.lock().calibration[&key].ram_cost.clone().unwrap();
                 assert_eq!(cost.mb_per_unit, 120.0);
                 assert!(!cost.fitted);
             }
         }
-        let cost = ledger.lock().calibration[&key].ram_cost.unwrap();
+        let cost = ledger.lock().calibration[&key].ram_cost.clone().unwrap();
         assert_eq!((cost.fixed_mb, cost.mb_per_unit), (80.0, 20.0));
         cost
     };
@@ -1650,18 +2559,18 @@ fn a_restart_reprices_host_ram_and_books_startup_on_the_first_grant() {
     {
         let state = ledger.lock();
         let cal = &state.calibration[&key];
-        assert_eq!(cal.ram_cost, Some(before));
+        assert_eq!(cal.ram_cost.as_ref(), Some(&before));
         assert_eq!((cal.ram_startup_mb, cal.ram_first_units), (STARTUP, 1));
     }
     // Exactly enough for eight items at yesterday's price. Leave room
     // above the reserve for a costlier first window on the new inputs.
     cpu_free_to_book(&ledger, STARTUP + before.booking_mb(8));
     let token = admission.request_grant(8, None, 1, 0).unwrap();
-    assert_eq!(token.grant().unit_budget, 6);
+    assert_eq!(token.grant().unit_budget, 7);
     assert_eq!(token.grant().ram_fixed_mb, STARTUP + 80);
     assert_eq!(
         row(&ledger, MODEL).ram_booked_mb,
-        STARTUP + before.booking_mb(6)
+        STARTUP + before.booking_mb(7)
     );
 }
 
@@ -1724,8 +2633,8 @@ fn a_pixel_priced_single_item_window_is_one_image() {
     assert_eq!(grant.unit_budget, IMAGE);
     assert!(grant.mb > 0, "the GPU side reserves for the image");
 
-    // Two such images fill the seed: after one that grew no RAM the cap
-    // would hold a seed batch, and ends.
+    // Two such images fill the seed, but have no measured price yet.
+    // Keep an item cap even if the next images are smaller.
     let (handle, admission) = cold_gpu_replica(&ledger, "g/pixels-flat", GPU, cost);
     let token = admission.request_grant(IMAGE, None, 1, 0).expect("granted");
     handle
@@ -1736,7 +2645,7 @@ fn a_pixel_priced_single_item_window_is_one_image() {
             ..ram_batch(IMAGE, RSS_AT_LOAD_MB, RSS_AT_LOAD_MB)
         }]);
     token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(item_bound(&admission), usize::MAX);
+    assert_eq!(item_bound(&admission), 2);
 }
 
 /// A cold replica with a RAM side, alone on a card with `room_mb` for its
@@ -1971,9 +2880,9 @@ fn a_stored_anchor_without_a_working_size_opens_at_the_seed() {
 }
 
 /// A replica whose batches never grow host RAM still learns its GPU side:
-/// its item-capped windows are fit samples, three sizes of them a fit. The
-/// cap ends once filled doublings would hold a seed batch; from there its
-/// batches set the anchor as any replica's do. Nothing is booked.
+/// its item-capped windows still train a fit and set the anchor. The
+/// cap stays in place until the first batches that do grow host RAM
+/// supply an actual price. Nothing is booked for flat measurements.
 #[test]
 fn a_replica_that_never_grows_host_ram_still_learns_its_gpu_side() {
     let ledger = host(&[GPU], None);
@@ -1997,13 +2906,25 @@ fn a_replica_that_never_grows_host_ram_still_learns_its_gpu_side() {
         token.finish(WindowOutcome::Responded { oom: None });
         admission.earn_next_size();
     }
-    assert_eq!(bounds[..4], [1, 2, 4, usize::MAX]);
+    assert_eq!(bounds, [1, 2, 4, 8, 16, 16]);
     let state = ledger.calibration_state("g/flat", GPU).expect("calibrated");
     assert_eq!(state.max_units_measured, 8, "the seed batch it ran");
     assert_eq!(state.samples.len(), 4, "sizes 1, 2, 4 and 8");
     assert!(state.fit.is_some());
     let flat = row(&ledger, "g/flat");
     assert_eq!((flat.ram_mb_per_unit, flat.ram_booked_mb), (None, 0));
+    for items in [4, 8] {
+        let token = admission.request_grant(items, None, 1, 0).unwrap();
+        assert_eq!(token.grant().user_cap_items, Some(16));
+        handle.lock().unwrap().record_measurements(vec![ram_batch(
+            items,
+            RSS_AT_LOAD_MB + items * 10,
+            RSS_AT_LOAD_MB,
+        )]);
+        token.finish(WindowOutcome::Responded { oom: None });
+    }
+    assert_eq!(item_bound(&admission), usize::MAX);
+    assert_eq!(row(&ledger, "g/flat").ram_mb_per_unit, Some(10.0));
 
     // Sent one item at a time the cap never fills: each window is a
     // one-unit window to the GPU side.
@@ -2186,6 +3107,56 @@ fn repeated_single_item_host_failures_refuse_temporarily_even_with_gpu_room() {
     assert_eq!(row(&ledger, "g/large").deflation, 0);
 }
 
+/// A sequential engine such as CTranslate2 holds weights and host
+/// buffers independent of the torch allocator. A paired free reading
+/// counts its live RSS once even though it never asks for batch grants.
+#[test]
+fn a_verified_grantless_engine_keeps_its_live_host_footprint() {
+    let ledger = host(&[GPU], None);
+    let handle = with_rss(loaded_on(GPU, Some(3_000), None));
+    {
+        let mut telemetry = handle.lock().unwrap();
+        let report = &mut telemetry.load.as_mut().unwrap().value;
+        report.base_method = Some("nvml_process".to_owned());
+        report.device_kind = Some("cuda".to_owned());
+    }
+    let cost = CostDimension {
+        unit: CostUnit::None,
+        aggregation: None,
+        seed_units: None,
+        ..item_cost(1)
+    };
+    let engine = ledger
+        .register_worker("g/sequence", cost, &handle, Some(GPU))
+        .unwrap();
+    assert!(engine.request_grant(4, None, 1, 0).is_none());
+    assert_eq!(
+        row(&ledger, "g/sequence").ram_resident_mb,
+        Some(RSS_AT_LOAD_MB)
+    );
+    for growth in [1_000, 300] {
+        let resident = RSS_AT_LOAD_MB + growth;
+        ledger.record_external_probe(
+            cpu::DEVICE_KEY,
+            Some(vec![GpuMemory {
+                uuid: cpu::DEVICE_KEY.to_owned(),
+                total_mb: CPU_RAM_MB,
+                free_mb: RESERVE_MB + 5_000 - growth,
+                gtt: None,
+            }]),
+            "ram",
+            Instant::now(),
+            &[(engine.worker_id(), resident)],
+        );
+        let engine = row(&ledger, "g/sequence");
+        assert_eq!(engine.ram_resident_mb, Some(resident));
+        assert_eq!((engine.ram_booked_mb, engine.unit_budget), (0, 0));
+        let cpu = cpu_row(&ledger);
+        assert_eq!(cpu.charges_mb, resident);
+        assert_eq!(cpu.headroom_mb, 5_000 - growth);
+    }
+}
+
 /// Only a replica on a GPU with its own memory books host RAM: a CPU
 /// replica's resident set is its device memory, an MPS replica's memory is
 /// RAM already, and a host without a CPU device has nothing to book on.
@@ -2355,6 +3326,68 @@ async fn an_unseeded_load_books_the_flat_host_charge_beside_its_card() {
     drop(guard);
     assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0));
     assert_eq!(load_claims(&ledger, GPU), (0, 0));
+}
+
+/// A numeric CUDA mask hides the destination UUID until the worker replies.
+/// Its host load can still be priced by architecture, and then by a larger
+/// observed weight or resident set on *any* of the candidate cards.
+#[test]
+fn masked_loads_share_host_room_and_remember_the_largest_observation() {
+    const MODEL: &str = "g/masked";
+    let inventory = GpuInventory::masked(vec![
+        nvidia(0, GPU, "TEST 9000", 40_000),
+        nvidia(1, OTHER_CARD, "TEST 9001", 40_000),
+    ])
+    .with_cpu(CPU_RAM_MB, cpu::MemRoots::default());
+    let profiles = Arc::new(FakeProfiles {
+        base: Some(5_000),
+        ..FakeProfiles::default()
+    });
+    let mut ledger = VramLedger::new(&inventory, no_margin().into(), Some(profiles.clone()));
+    Arc::get_mut(&mut ledger).unwrap().probe_external = false;
+    cpu_free_to_book(&ledger, 10_000);
+    let reserve = || ledger.reserve_masked_load(MODEL, item_cost(8));
+    let guard = reserve().unwrap().unwrap();
+    let charge = LOAD_ALLOWANCE_MB + 5_000;
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (charge, 1));
+    assert_eq!(
+        profiles.queries.lock().unwrap().len(),
+        1,
+        "same architecture"
+    );
+    let refusal = reserve().err().expect("the second cannot also fit");
+    assert!(refusal.host_ram);
+    assert_eq!(
+        (refusal.needs_mb, refusal.room_mb),
+        (charge, 10_000 - charge)
+    );
+    drop(guard);
+
+    remember_load(&ledger, MODEL, GPU, Some(7_000), true);
+    let guard = reserve().unwrap().unwrap();
+    assert_eq!(
+        load_claims(&ledger, cpu::DEVICE_KEY),
+        (LOAD_ALLOWANCE_MB + 7_000, 1)
+    );
+    assert_eq!(load_claims(&ledger, GPU), (0, 0), "no UUID guess");
+    drop(guard);
+    let handle = loaded_on(OTHER_CARD, Some(100), Some(0));
+    handle
+        .lock()
+        .unwrap()
+        .load
+        .as_mut()
+        .unwrap()
+        .value
+        .rss_at_load_mb = Some(12_000);
+    drop(
+        ledger
+            .register_worker(MODEL, item_cost(8), &handle, None)
+            .unwrap(),
+    );
+    let refusal = reserve().err().expect("the larger host RSS wins");
+    assert_eq!((refusal.needs_mb, refusal.room_mb), (12_000, 10_000));
+    assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0));
 }
 
 /// A profile's positive base prices a first load at the allowance plus that

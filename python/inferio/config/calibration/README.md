@@ -15,7 +15,10 @@ overlays whatever is here.
 
 How maintainers produce what goes here — measure on Linux/CUDA, generate the
 Windows rows — is `docs/model-cost-measurement.md`, "Producing a shipped
-baseline"; the tool is `tools/calibration-protocol/baselines.py`.
+baseline"; the tool is `tools/calibration-protocol/baselines.py`. The two
+CUDA files are its output and regenerate byte for byte. The Apple M3 file is
+not: the tool accepts only Linux CUDA and ROCm measurements, so its rows are
+copied from the M3 Max local stores described below.
 
 ## What a profile is
 
@@ -34,8 +37,9 @@ that run and the software around them, not of a particular card or SKU, so a
 A profile is a **prior, never ground truth**: the driver version is
 deliberately not part of the key and `base` is driver-currency, so any profile
 this machine did not generate is used with a widened safety margin until a few
-local measurements confirm it, and it never grants growth beyond what this
-machine has measured itself.
+local measurements confirm it, and it never decides growth on its own word:
+its anchor and working size are where this machine starts, and trials here
+decide any larger size.
 
 ## File format
 
@@ -45,7 +49,9 @@ identical key, as does a later baseline *directory* (a user registry dir's
 whose stamp is not exactly that — newer, older, or absent — is ignored whole.
 Schema 3 keys the GPU by architecture rather than SKU name, and schema 2
 denominated `slope_mb_per_unit` in **allocated** memory rather than
-allocator-pool growth, so neither older schema is convertible. A single malformed `[[profile]]` costs only itself — it is
+allocator-pool growth, so the orchestrator converts neither older schema
+(`baselines.py --arch` converts a schema-2 store). A single malformed
+`[[profile]]` costs only itself — it is
 skipped with a warning naming its position in the file, and the rest of the
 file still loads. Every `*_mb` quantity is **MiB** (1024², what `nvidia-smi
 --format=nounits` and torch's memory statistics both speak).
@@ -95,18 +101,30 @@ base_platform     = "linux"            # optional: the platform base_mb was
                                        # reader of base_mb knows the figure was
                                        # measured elsewhere (see below)
 slope_mb_per_unit = 0.79               # marginal cost per unit, MiB of
-                                       # *allocated* memory (schema 2)
+                                       # *allocated* memory (since schema 2)
+intercept_mb      = 8                  # optional: the fit's fixed part, MiB
+                                       # allocated whatever the batch size
+                                       # (absent: 0; see below)
 knee_units        = 512                # optional: the working batch size, the
                                        # smallest whose rate measured within
-                                       # 10 % of the best. A run opens here
-                                       # and measures the sizes next to it
-                                       # from time to time; without it a run
-                                       # opens at the model's seed
+                                       # 5 % of the best. A run opens here
+                                       # and trials measure the sizes next to
+                                       # it; without it a run opens at the
+                                       # registry's opening_units on a
+                                       # discrete GPU, else its seed_units
 samples           = 38
 residual_mb       = 96                 # fit scatter → confidence
 measured_at       = "2026-07-30T00:00:00Z"
 generator         = "panoptikon 0.1.7"
+max_units_measured = 1024              # optional: the ratchet anchor, the
+                                       # largest clean batch measured (below)
 ```
+
+`intercept_mb` travels like the slope. A local store writes it with a fit
+whose intercept is positive, and `baselines.py` copies only such a value. A local sample
+ring, when there is one, outranks it at startup. None of the shipped files
+carries it yet, because their source stores predate the field, so those
+rows are priced by slope alone until the device has fitted three sizes.
 
 Lookup key: `(inference_id, epoch, arch, unit, aggregation, platform,
 backend)`, plus `torch` and `dtype`. The torch string falls back one tier: an
@@ -115,6 +133,13 @@ tag and the patch level are ignored; `backend` already encodes the CUDA/ROCm
 family). `epoch` is the deliberate invalidation lever — bumped in the model's
 registry metadata when an impl's memory behaviour changes without moving any
 other key component. Stale entries are ignored, never deleted.
+
+For `clip/nemotron-embed-vl-1b-v2`, epoch 3 counts the pixels in the
+processor's tiles, including the thumbnail. The epoch 2 profiles counted
+capped source pixels. The two measurements use different scales even
+though both use the label `pixel`. Until a matching profile is available,
+the worker starts from the registry seed and learns from local batches.
+Only a fresh measurement of the tiled workload can supply a new baseline.
 
 ## The architecture key
 
@@ -206,10 +231,13 @@ contribute one, copy entries out of your
 
 The local store carries fields of *local evidence* — `local_samples`,
 `sample_units`, `sample_delta_mb`: how much local evidence stands behind the
-fit, and the raw samples it was fitted from — and of local state,
-`knee_trials_failed` and `knee_retest_after`: when this machine next re-tests
-its `knee_units`, and `knee_rate_units` and `knee_rates`: what a trial of it
-had measured when its run ended. They are **stripped on import**,
+fit, and the raw samples it was fitted from; `ram_units`, `ram_delta_mb`,
+`ram_startup_mb`, `ram_first_units` and `ram_retry_units`: the host RAM a
+GPU replica grew by, and a ceiling left after a possible host kill;
+`device_margins`: a recent out-of-memory window's pool margin for the one
+physical GPU it hit, kept for 24 hours — and of local state, `knee_trials_failed` and `knee_retest_after`: when this machine
+next re-tests its `knee_units`, and `knee_rate_units` and `knee_rates`: what a
+trial of it had measured when its run ended. They are **stripped on import**,
 so you may leave them in the copied file; they will be ignored. Nothing else
 needs editing.
 
@@ -232,7 +260,9 @@ knowing about when a model's `/health` reports a `unit_budget` far below its
 `max_units_measured`: the **shape ceiling**. Some impls have a hard,
 size-dependent kernel limit that is not a memory condition at all — easyOCR's
 detector hits a 32-bit index limit in CRAFT's first pooling kernel at 28 items
-of a 1824×2560 padded tensor, whatever the GPU has free — and the worker
+of a 1824×2560 padded tensor, whatever the GPU has free (the shipped easyOCR
+ids run per image, `enable_batching = false` and cost unit `none`, so this
+needs a custom registry that enables batching) — and the worker
 reports the trim as `clamped.reason = "index_limit"`. The orchestrator caps the
 budget at the reported size and shows it as `shape_ceiling_units`.
 
@@ -247,12 +277,25 @@ against a corpus they will never see. Do not add the field, and do not
 hand-write one.
 
 A `knee_units` you contribute is where every machine that imports it opens,
-and each re-tests it: a trial there measures twice the size and half the
-size, and moves to the smallest size whose rate is within 10 % of the best it
-measured. So one that is too low for the importer's GPU is climbed out of a
-window per doubling, one that is too high is stepped down from, and one that
-is right costs a few trial windows now and then. The local store writes it
-only once a trial has left it in place.
+and each re-tests it as soon as the size has a steady rate there: a trial
+doubles while each doubling gains 1.5 %, at most two doublings past it, and
+steps to half the size while half is within 5 % of the best rate it
+measured. The working size is then the smallest size within that 5 %. So
+one that is too low for the importer's GPU is climbed out of a window per
+doubling, one that is too high is stepped down from, and one that is right
+costs a few trial windows now and then. The local store writes it once a
+trial here has moved it or left it in place.
+
+Every `knee_units` in the two CUDA files (96 rows, September 2026) was
+placed by the rule this one replaced: the top of a power-of-two size bucket,
+`2^k − 1` (7 to 8,191 units, and 2^23 − 1 and 2^25 − 1 on the
+Qwen3-VL pixel rows), for the smallest bucket whose median
+rate was within 10 % of the best. They open the run as working sizes all the
+same, and the first trial decides from there. The `sm_120` rows of
+`tclip/qwen3-vl-embedding-2b` and `-8b` open at 4,095 tokens against a
+registry seed of 43,000 and 21,000, while their `sm_86` rows carry none;
+they are due to be measured again under the current rule. The Apple M3 rows
+carry none.
 
 Two things make a baseline worth shipping: it was measured under real load
 (not a single window), and `residual_mb` is small relative to `base_mb` — a

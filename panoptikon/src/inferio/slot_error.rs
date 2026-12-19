@@ -15,8 +15,8 @@
 //! {"__error__": {"class": "input" | "transient", "message": "<text>"}}
 //! ```
 //!
-//! Compatibility: absence of error slots is exactly today's protocol, and
-//! nothing in the gateway emits them unless a worker does. A slot carrying
+//! Workers emit these slots. The gateway also emits a transient slot for
+//! each input if memory admission times out before dispatch. A slot carrying
 //! the reserved key but a malformed body is a *protocol violation*, never a
 //! payload: guessing there would silently turn a broken worker into an
 //! "undecodable file" verdict.
@@ -122,16 +122,26 @@ impl std::error::Error for ProtocolViolation {}
 /// this before falling back to message substrings.
 ///
 /// It carries the message rather than wrapping it, so the rendered text is
-/// unchanged. Over HTTP the same fact is the `{"kind": "worker_died"}` detail.
+/// unchanged. Only a deliberate refusal before dispatch can return a
+/// retryable `model_unloaded` 503. Deaths retain the `worker_died` detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unattempted {
     pub message: String,
+    pub unloaded: bool,
 }
 
 impl Unattempted {
     pub fn error(message: impl Into<String>) -> anyhow::Error {
         anyhow::Error::new(Self {
             message: message.into(),
+            unloaded: false,
+        })
+    }
+
+    pub fn unloaded(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            message: message.into(),
+            unloaded: true,
         })
     }
 }

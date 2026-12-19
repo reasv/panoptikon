@@ -2,11 +2,13 @@
 use super::*;
 
 /// Four requests carry 64 units here. Neither the unit budget nor the
-/// count of individual model inputs is the number of source requests.
+/// count of individual model inputs is the number of source requests. The
+/// trial's first windows ask for twice the size, as many requests deeper,
+/// and the work left must repay [`PROBE_PAYBACK_WINDOWS`] of those.
 #[test]
 fn payback_counts_requests_and_resets_the_fallback_at_a_dry_queue() {
     const REQUESTS: usize = 4;
-    let threshold = PROBE_PAYBACK_WINDOWS * REQUESTS as u64;
+    let threshold = PROBE_PAYBACK_WINDOWS * 2 * REQUESTS as u64;
     let probes = |hint, dry_every| {
         let (ledger, handle, admission) = ramping_from_seed(64);
         admission.note_remaining_items(hint);
@@ -33,8 +35,8 @@ fn payback_counts_requests_and_resets_the_fallback_at_a_dry_queue() {
     assert!(!probes(Some(0), 64));
     assert!(!probes(Some(threshold - 1), 64));
     assert!(probes(Some(threshold), 1));
-    assert!(!probes(None, PROBE_PAYBACK_WINDOWS - 1));
-    assert!(probes(None, PROBE_PAYBACK_WINDOWS));
+    assert!(!probes(None, 2 * PROBE_PAYBACK_WINDOWS - 1));
+    assert!(probes(None, 2 * PROBE_PAYBACK_WINDOWS));
 }
 
 /// With a rate that rises the batch size doubles per window, and the ratchet
@@ -949,10 +951,13 @@ impl OneBatch {
             .map(|_| batch(units, &mut self.held))
             .collect();
         batches.push(batch(units / 2, &mut self.held));
+        self.handle.lock().unwrap().record_measurements(batches);
         if matches!(pool, Pool::Released) {
             self.held = 0;
+            // Report the release after the last batch. Otherwise the ledger
+            // counts its pool as reusable on top of the next free reading.
+            push_memory(&self.handle, room_mb, 0);
         }
-        self.handle.lock().unwrap().record_measurements(batches);
         token.finish(WindowOutcome::Responded { oom });
         units
     }
@@ -1203,19 +1208,44 @@ fn a_look_ahead_that_does_not_fit_is_not_asked_for_again() {
 /// asking for twice the size, which costs nothing, and the first window
 /// granted a larger size starts a trial: a rising rate in a room for 100
 /// units that grows to 191 at window 24 runs 191 units in that window.
+/// The working size stays at 100 until the larger size is checked again.
 #[test]
 fn room_that_returns_is_tried_at_once() {
     let room = |window| if window < 24 { 8_200 } else { 15_700 };
     let rising = |units| (units as f64).sqrt();
-    let (budgets, kept) = one_batch_windows_in(room, 28, |capped| capped * 3, rising, Pool::Kept);
+    let (budgets, kept) = one_batch_windows_in(room, 32, |capped| capped * 3, rising, Pool::Kept);
     assert_eq!(budgets[..4], [64, 64, 100, 100]);
     assert_eq!(windows_off(&budgets[..24], 100), [0, 1, 16], "{budgets:?}");
     assert_eq!(
         budgets[16], 50,
         "the trial: nothing above, and half is slower"
     );
-    assert_eq!(budgets[24..], [191; 4]);
+    assert_eq!(budgets[24..28], [191; 4]);
+    assert_eq!(budgets[28..], [191, 100, 191, 100]);
     assert_eq!(kept, Some(191));
+}
+
+/// When the second visit no longer fits, the trial ends without treating
+/// the smaller grant as confirmation or repeatedly asking for the same size.
+#[test]
+fn a_gain_that_no_longer_fits_cannot_be_confirmed() {
+    let mut replica = OneBatch::on_a_card_of(15_700);
+    let rising = |units| (units as f64).sqrt();
+    let mut run = |room| replica.window(room, |capped| capped * 3, rising, Pool::Released, None);
+    for _ in 0..24 {
+        run(8_200);
+    }
+    // All three batches count in this pool. Four windows confirm the
+    // aggregate rate, then the trial returns to 100 and asks for 191.
+    let visits: Vec<_> = (0..5).map(|_| run(15_700)).collect();
+    assert_eq!(visits, [191, 191, 191, 191, 100]);
+    assert_eq!(replica.ledger.trial_for_test("g/a", GPU).0, Some(191));
+    assert_eq!(
+        replica.window(8_200, |n| n * 3, rising, Pool::Released, None),
+        100
+    );
+    assert_eq!(replica.ledger.trial_for_test("g/a", GPU).0, None);
+    assert_eq!(replica.ledger.health()[0].workers[0].knee_units, Some(100));
 }
 
 /// With room, a rate that rises takes one window per doubling after the
@@ -1363,6 +1393,150 @@ fn a_noisy_rate_does_not_walk() {
     }
 }
 
+/// Approximate the clustered slow batches seen in small WD-ViT and ViT-H
+/// runs. A slow stretch averages 30 batches at 60% speed, a fast stretch
+/// 70 batches. Draw independent 5% noise for each batch at either level.
+fn two_level_noise(seed: u64) -> impl FnMut() -> f64 {
+    let mut jitter = noise(seed, 0.05);
+    let mut bits = seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1;
+    let mut slow = false;
+    move || {
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        let draw = (bits >> 11) as f64 / (1u64 << 53) as f64;
+        let switch = if slow { 1.0 / 30.0 } else { 1.0 / 70.0 };
+        if draw < switch {
+            slow = !slow;
+        }
+        jitter() * if slow { 0.6 } else { 1.0 }
+    }
+}
+
+/// With no gain above 64 units, a temporary change of speed can favour
+/// a trial size. Across 2,000 windows the mean grant should stay below
+/// 128 and the final working size at most one doubling above 64.
+#[test]
+fn a_two_level_rate_does_not_walk() {
+    let mut misses = Vec::new();
+    for seed in 1..=12 {
+        let (ledger, handle, admission) = ramping_from_seed(64);
+        let factor = std::cell::RefCell::new(two_level_noise(seed));
+        let rate = |units: u64| flat_from_64(units) * (factor.borrow_mut())();
+        let mut total = 0;
+        let mut tried_larger = false;
+        for _ in 0..2_000 {
+            let granted = window_leaving_warm(&handle, &admission, |_| 2, rate);
+            tried_larger |= granted > 64;
+            total += granted;
+        }
+        assert!(tried_larger, "seed {seed} never tried a larger size");
+        let ended = ledger.health()[0].workers[0].knee_units.expect("set");
+        if ended > 128 || total >= 2_000 * 128 {
+            misses.push((seed, ended, total));
+        }
+    }
+    assert!(misses.is_empty(), "(seed, final size, total): {misses:?}");
+}
+
+/// At window 44 a flat curve speeds up for exactly the first visit above
+/// 64, or permanently. Neither should buy a larger working size. A gain
+/// that really starts at 256 should, even with no gain at 128. When 128
+/// is within 5% of the fastest, that size earns the move instead.
+#[test]
+fn a_gain_must_return_with_the_size_that_showed_it() {
+    for (pulse_end, middle, high, expected) in [
+        (51, 1.0, 1.0, 64),
+        (90, 1.0, 1.0, 64),
+        (0, 1.0, 1.5, 256),
+        (0, 1.02, 1.065, 128),
+    ] {
+        let (ledger, handle, admission) = ramping_from_seed(64);
+        let mut budgets = Vec::new();
+        for window in 0..90 {
+            let rate = |units| {
+                let speed = match units {
+                    _ if (44..pulse_end).contains(&window) => 1.67,
+                    _ if window < 20 => 1.0,
+                    256.. => high,
+                    128.. => middle,
+                    _ => 1.0,
+                };
+                flat_from_64(units) * speed
+            };
+            budgets.push(window_leaving_warm(&handle, &admission, |_| 2, rate));
+            if expected == 64 {
+                assert_eq!(ledger.health()[0].workers[0].knee_units, Some(64));
+            }
+        }
+        assert_eq!(budgets[44..47], [128, 256, 256]);
+        assert_eq!(budgets[50..53], [256, 64, 256]);
+        assert_eq!(ledger.health()[0].workers[0].knee_units, Some(expected));
+    }
+}
+
+/// The opening trial finds no gain on twelve observations a side. When
+/// it looks past that step, the speedup either follows 256 units or
+/// starts at the same instant for every size. Only the former can move it.
+#[test]
+fn a_full_comparison_ends_the_opening_shortcut() {
+    for (size_effect, expected) in [(false, 64), (true, 256)] {
+        let (ledger, handle, admission) = ramping_from_seed(64);
+        let mut budgets = Vec::new();
+        for window in 0..22 {
+            let batch = std::cell::Cell::new(0);
+            let rate = |units| {
+                let i = batch.replace(batch.get() + 1);
+                let fast = if size_effect {
+                    units >= 256
+                } else {
+                    window >= 13
+                };
+                let factor = if fast { 1.67 } else { [1.0, 0.95, 1.05][i] };
+                flat_from_64(units) * factor
+            };
+            budgets.push(window_leaving_warm(&handle, &admission, |_| 2, rate));
+        }
+        assert_eq!(budgets[12..14], [64, 256]);
+        assert_eq!(budgets[18..], [256, 64, 256, 64]);
+        assert_eq!(ledger.health()[0].workers[0].knee_units, Some(expected));
+    }
+}
+
+/// One challenged window can contain many batches, including a partial
+/// one. Neither that batch, an overlapping grant nor a stored rate can
+/// stand in for the return. The final control must follow both visits.
+#[test]
+fn a_recheck_takes_separate_live_windows() {
+    use super::super::ramp::repeated_gain;
+    let sample = |grant, through, budget| ThroughputSample {
+        window: Some(RateWindow {
+            grant,
+            through,
+            budget,
+        }),
+        ..rate(budget, if budget == 64 { 8.0 } else { 12.0 }, 1)[0]
+    };
+    let mut ring = VecDeque::new();
+    assert_eq!(repeated_gain(&ring, 64, 128), Err(64));
+    ring.push_back(sample(1, 1, 64));
+    ring.extend([sample(2, 3, 128); 12]);
+    ring.push_back(ThroughputSample {
+        units: 64,
+        ..sample(2, 3, 128)
+    });
+    ring.push_back(sample(3, 3, 64));
+    ring.extend(rate(64, 8.0, 12));
+    ring.push_back(sample(4, 4, 128));
+    assert_eq!(repeated_gain(&ring, 64, 128), Err(64));
+    ring.push_back(sample(5, 5, 64));
+    assert_eq!(repeated_gain(&ring, 64, 128), Err(128));
+    ring.push_back(sample(6, 6, 128));
+    assert_eq!(repeated_gain(&ring, 64, 128), Err(64));
+    ring.push_back(sample(7, 7, 64));
+    assert_eq!(repeated_gain(&ring, 64, 128), Ok(true));
+}
+
 /// A working size whose own rate moves, here to half at window 200, is not
 /// tried again for that: the next trial comes when its wait is over.
 #[test]
@@ -1385,21 +1559,29 @@ fn a_rate_that_moves_at_the_working_size_leaves_the_wait_alone() {
 /// rate stays put is found by the next trial on the cadence: rising from
 /// window 20, found by the trial at window 44. A size a trial left in place
 /// is left for a larger one on twelve observations a side: 256 units run
-/// until they have them, and the trial goes on from there.
+/// until they have them. A return, a second visit and a final return
+/// confirm the gain before the trial goes on.
 #[test]
 fn a_rate_that_starts_to_rise_later_is_found_by_the_next_trial() {
     let (ledger, handle, admission) = ramping_from_seed(64);
-    let budgets: Vec<u64> = (0..90)
+    let budgets: Vec<u64> = (0..93)
         .map(|window| {
             let rate = move |units: u64| match window >= 20 && units > 64 {
                 true => (units as f64).sqrt(),
                 false => flat_from_64(units),
             };
-            window_leaving_warm(&handle, &admission, |_| 2, rate)
+            let granted = window_leaving_warm(&handle, &admission, |_| 2, rate);
+            if window == 44 {
+                // The first gain permits exploring the next doubling
+                // while the working size still waits for confirmation.
+                assert_eq!(ledger.health()[0].workers[0].knee_units, Some(64));
+                assert_eq!(ledger.trial_for_test("g/a", GPU).0, Some(256));
+            }
+            granted
         })
         .collect();
     assert_eq!(budgets[44..47], [128, 256, 256]);
-    assert_eq!(budgets[50..53], [256, 512, 1024]);
+    assert_eq!(budgets[50..56], [256, 64, 256, 64, 512, 1024]);
     // A trial that moved the size resets the cadence: the next one that
     // leaves it in place waits 12 windows, not 48.
     assert_eq!(ledger.health()[0].workers[0].knee_units, Some(19090));
@@ -1610,11 +1792,40 @@ fn a_trial_says_how_it_ended() {
         .filter(|line| line.contains("a batch size trial is over"))
         .collect();
     assert_eq!(lines.len(), 2, "{log}");
+    let field = |line: &str, name: &str| {
+        let start = line.find(&format!(" {name}="))? + name.len() + 2;
+        line[start..].split(' ').next().map(str::to_owned)
+    };
     assert!(
-        lines[0].contains("units=64 moved=false largest_units=256 retest_after_windows=12"),
+        lines[0].contains("units=64 moved=false largest_units=256"),
         "{log}"
     );
-    assert!(lines[1].contains("retest_after_windows=24"), "{log}");
+    assert_eq!(
+        field(lines[0], "retest_after_windows").as_deref(),
+        Some("12")
+    );
+    assert_eq!(
+        field(lines[1], "retest_after_windows").as_deref(),
+        Some("24")
+    );
+    // What it compared: the rate at the working size and at the fastest
+    // size it measured, in units per second, and how many observations each.
+    for line in &lines {
+        let number = |name| field(line, name).and_then(|value| value.parse::<f64>().ok());
+        let rate = number("rate").expect("rate");
+        let best = number("best_rate").expect("best_rate");
+        assert!(rate > 7.0 && rate <= best && best < 9.0, "{line}");
+        assert!(
+            number("rate_samples").expect("rate_samples") >= 2.0,
+            "{line}"
+        );
+        assert!(
+            number("best_samples").expect("best_samples") >= 2.0,
+            "{line}"
+        );
+        let best_units = number("best_units").expect("best_units");
+        assert!([64.0, 128.0, 256.0].contains(&best_units), "{line}");
+    }
 }
 
 /// A stored row without a working size (an earlier build's, or a shipped
@@ -2298,4 +2509,368 @@ fn a_blocked_step_is_asked_for_again_until_it_fails_or_is_granted() {
         run(&mut replica, fits_130, 8),
         [64, 64, 128, 64, 32, 64, 64, 64]
     );
+}
+
+/// A job of `items` one-unit requests as extraction sends it: each window
+/// takes what the dispatcher's target asks for, its request count is its
+/// unit count, and the remaining count falls as windows finish. Returns
+/// each window's unit budget and the size the trial in progress, if any,
+/// asked for after it; the queue runs dry at the end.
+fn job_of(
+    ledger: &VramLedger,
+    handle: &TelemetryHandle,
+    admission: &Admission,
+    items: u64,
+    rate_at: impl Fn(u64) -> f64,
+) -> Vec<(u64, Option<u64>)> {
+    let mut left = items;
+    let mut windows = Vec::new();
+    while left > 0 {
+        let take = admission.window_target_units().min(left);
+        admission.note_remaining_items(Some(left));
+        let token = admission
+            .request_grant(take, None, take as usize, (left - take) as usize)
+            .expect("granted");
+        let granted = token.grant().unit_budget;
+        let pool = 10 * granted + 100;
+        let mut batches = Vec::new();
+        let mut rest = take;
+        while rest > 0 {
+            let units = rest.min(granted);
+            let before = if batches.is_empty() { 0 } else { pool };
+            batches.push(BatchMeasurement {
+                duration_ms: Some(units as f64 * 1000.0 / rate_at(units)),
+                ..measurement(units, before, pool)
+            });
+            rest -= units;
+        }
+        handle.lock().unwrap().record_measurements(batches);
+        token.finish(WindowOutcome::Responded { oom: None });
+        windows.push((granted, ledger.trial_for_test("g/a", GPU).0));
+        left -= take;
+    }
+    admission.note_demand(0);
+    windows
+}
+
+/// A trial starts only when the job can repay [`PROBE_PAYBACK_WINDOWS`]
+/// windows of the size it asks for first, twice the working size. A job of
+/// 4 000 one-unit items can repay sixteen windows of 64 units (192 requests
+/// each) but not of 128 (384 each), so a trial started there could never run
+/// a window: it would sit for the rest of the job, and every later job that
+/// short, asking for windows twice as deep. A long job still trials and
+/// grows.
+#[test]
+fn a_job_that_cannot_repay_the_trials_windows_starts_none() {
+    let rising: Rate = |units| (units.min(256) as f64).sqrt();
+    let (ledger, handle, admission) = ramping_from_seed(64);
+    for _ in 0..3 {
+        let windows = job_of(&ledger, &handle, &admission, 4_000, rising);
+        assert!(
+            windows.iter().all(|window| *window == (64, None)),
+            "{windows:?}"
+        );
+    }
+    let windows = job_of(&ledger, &handle, &admission, 20_000, rising);
+    assert!(
+        windows.iter().any(|(units, _)| *units == 256),
+        "{windows:?}"
+    );
+    assert_eq!(ledger.health()[0].workers[0].knee_units, Some(256));
+}
+
+/// A size no batch can be of (one item is larger than it) is not run for a
+/// trial's windows: after two windows asked for half the working size
+/// produced no batch of it, the trial is over. Items of 1 MiP against an
+/// opening size of one item, with a rate that does not rise.
+#[test]
+fn a_size_smaller_than_one_item_ends_the_trial() {
+    const ITEM: u64 = 1 << 20;
+    let cost = CostDimension {
+        unit: CostUnit::Pixel,
+        aggregation: Some(CostAggregation::Sum),
+        seed_units: Some(ITEM as u32),
+        ..item_cost(1)
+    };
+    let ledger = ledger(200_000, no_margin());
+    let handle = loaded(Some(1000), Some(0));
+    let admission = ledger
+        .register_worker("g/a", cost, &handle, None)
+        .expect("registers");
+    admission.note_remaining_items(Some(u64::MAX));
+    push_memory(&handle, 190_000, 1000);
+    let budgets: Vec<u64> = (0..40)
+        .map(|_| {
+            let token = admission
+                .request_grant(u64::MAX, None, 1, 0)
+                .expect("granted");
+            let budget = token.grant().unit_budget;
+            let items = (budget / ITEM).max(1);
+            let pool = 10 * items + 100;
+            let batches = (0..WINDOW_DEPTH_MULTIPLIER)
+                .map(|index| BatchMeasurement {
+                    items: Some(items),
+                    units: Some(items * ITEM),
+                    next_over_budget: true,
+                    duration_ms: Some(items as f64 * 100.0),
+                    ..measurement(items * ITEM, if index == 0 { 0 } else { pool }, pool)
+                })
+                .collect();
+            handle.lock().unwrap().record_measurements(batches);
+            token.finish(WindowOutcome::Responded { oom: None });
+            budget
+        })
+        .collect();
+    // Each down trial ends on its second sub-item window. After the
+    // normal retest wait the same workload may legitimately try again.
+    let mut trials = 0;
+    for run in budgets
+        .split(|&budget| budget >= ITEM)
+        .filter(|run| !run.is_empty())
+    {
+        assert_eq!(run, [ITEM / 2, ITEM / 2], "budgets: {budgets:?}");
+        trials += 1;
+    }
+    assert_eq!(
+        trials, 2,
+        "expected the initial trial and one retest: {budgets:?}"
+    );
+    assert_eq!(ledger.health()[0].workers[0].knee_units, Some(ITEM));
+}
+
+/// A trial that room returning started, then put off under memory
+/// pressure, waits [`RETEST_WINDOWS`] windows like any other: the asking
+/// for twice the working size ended when the trial started.
+#[test]
+fn a_trial_room_returned_and_pressure_put_off_waits_like_any_other() {
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(seeded_anchor(64, true)),
+        ..FakeProfiles::default()
+    });
+    let ledger = ledger_with(200_000, no_margin(), &profiles);
+    let handle = loaded(Some(1_000), Some(0));
+    let admission = ledger
+        .register_worker("g/a", item_cost(64), &handle, None)
+        .expect("registers");
+    push_memory(&handle, 190_000, 1_000);
+    let flat: Rate = |_| 22.0;
+    let opened: Vec<u64> = (0..2)
+        .map(|_| window_leaving_warm(&handle, &admission, |_| 2, flat))
+        .collect();
+    assert_eq!(
+        opened,
+        [64, 128],
+        "a stored size nothing was measured above"
+    );
+    assert!(ledger.trial_for_test("g/a", GPU).0.is_some());
+
+    ledger.set_memory_pressure_for_test(mps::MemoryPressure::Warning);
+    window_leaving_warm(&handle, &admission, |_| 2, flat);
+    assert_eq!(ledger.trial_for_test("g/a", GPU), (None, RETEST_WINDOWS, 0));
+    ledger.set_memory_pressure_for_test(mps::MemoryPressure::Normal);
+    let after: Vec<u64> = (0..4)
+        .map(|_| window_leaving_warm(&handle, &admission, |_| 2, flat))
+        .collect();
+    assert_eq!(after, [64; 4]);
+}
+
+/// A trial resumes the last run's observations only while the working
+/// size's rate has not moved since: one twice as fast drops them, and the
+/// trial measures its sizes afresh.
+#[test]
+fn stored_observations_from_another_rate_are_dropped() {
+    let stored: Vec<(u64, f64)> = (0..24).flat_map(|_| [(64, 8.0), (128, 8.0)]).collect();
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(ProfileSeed {
+            knee_units: Some(64),
+            knee_rates: stored,
+            ..seeded_anchor(128, true)
+        }),
+        ..FakeProfiles::default()
+    });
+    let ledger = ledger_with(200_000, no_margin(), &profiles);
+    let handle = loaded(Some(1_000), Some(0));
+    let admission = ledger
+        .register_worker("g/a", item_cost(64), &handle, None)
+        .expect("registers");
+    push_memory(&handle, 190_000, 1_000);
+    for _ in 0..2 {
+        window_leaving_warm(&handle, &admission, |_| 2, |_| 16.0);
+    }
+    assert!(
+        ledger.trial_for_test("g/a", GPU).0.is_some(),
+        "a trial started"
+    );
+    let ring = ledger.throughput_for_test("g/a", GPU);
+    assert!(ring.iter().all(|(_, rate)| *rate == 16.0), "{ring:?}");
+}
+
+/// Items over half the budget and under [`FULL_BATCH_RATIO`] of it: a batch
+/// with no room for the next item is, for the gain rule, a batch of its
+/// budget, so the working size has a rate and a trial can start. Its rate
+/// keeps the units that ran. 1 048 576-pixel images against 2 000 000.
+#[test]
+fn a_batch_with_no_room_for_the_next_item_is_a_batch_of_its_size() {
+    let image = 1_048_576;
+    let (ledger, handle, admission) = ramping_from_seed(2_000_000);
+    admission.note_remaining_items(Some(1_000_000));
+    let started = (0..30).any(|_| {
+        let token = admission
+            .request_grant(u64::MAX, None, 1, 0)
+            .expect("granted");
+        let per = (token.grant().unit_budget / image).max(1);
+        let batch = |before| BatchMeasurement {
+            next_over_budget: true,
+            duration_ms: Some(100.0 * (per as f64).sqrt()),
+            ..measurement(per * image, before, 110)
+        };
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![batch(0), batch(110), batch(110)]);
+        token.finish(WindowOutcome::Responded { oom: None });
+        ledger.trial_for_test("g/a", GPU).0.is_some()
+    });
+    assert!(started, "a trial started");
+    let ring = ledger.throughput_for_test("g/a", GPU);
+    let (units, rate) = ring[0];
+    assert_eq!(units, 1_600_000, "counted at the budget's floor");
+    assert!(
+        (rate - image as f64 * 10.0).abs() < 1e-6 * rate,
+        "{rate}: the units that ran"
+    );
+}
+
+/// A batch with no room for the next item but at most half the budget is no
+/// batch of the budget: the ring keeps the size it ran.
+#[test]
+fn a_small_batch_with_no_room_for_the_next_item_keeps_its_size() {
+    let (ledger, handle, admission) = ramping_from_seed(2_000_000);
+    let token = admission
+        .request_grant(u64::MAX, None, 1, 0)
+        .expect("granted");
+    assert_eq!(token.grant().unit_budget, 2_000_000);
+    let batch = |units, before| BatchMeasurement {
+        next_over_budget: true,
+        ..measurement(units, before, 110)
+    };
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![batch(1_000_000, 0), batch(1_000_001, 110)]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    let units: Vec<u64> = ledger
+        .throughput_for_test("g/a", GPU)
+        .iter()
+        .map(|(units, _)| *units)
+        .collect();
+    assert_eq!(units, [1_000_000, 1_600_000]);
+}
+
+/// A batch the impl cut from `from_units` to `to_units` for its shapes.
+fn cut_for_shapes(to_units: u64, from_units: u64) -> BatchMeasurement {
+    BatchMeasurement {
+        clamped: Some(ClampReport {
+            from_units,
+            to_units,
+            free_mb: None,
+            reason: Some(CLAMP_REASON_INDEX_LIMIT.to_owned()),
+        }),
+        ..warm_batch(to_units, 100.0)
+    }
+}
+
+/// A replica that opens above its seed and is held below that opening, by a
+/// shape ceiling or a death cap, places its working size where it is held,
+/// as one that opens at its seed does. Its trial stays inside the limit and,
+/// on a flat rate, steps the size down.
+#[test]
+fn a_replica_held_below_its_opening_size_places_its_working_size_there() {
+    let flat = |_| 100.0;
+    for died in [false, true] {
+        let ledger = ledger(16_384, no_margin());
+        let handle = loaded(Some(1000), Some(0));
+        let cost = CostDimension {
+            opening_units: Some(64),
+            ..item_cost(4)
+        };
+        let admission = ledger.register_worker("g/a", cost, &handle, None).unwrap();
+        push_memory(&handle, 15_000, 0);
+        for expected in [4, 8, 16] {
+            assert_eq!(window_at_the_rate(&handle, &admission, flat), expected);
+        }
+        // The window of 32 is cut to 16 for its shapes, or its worker dies.
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert_eq!(token.grant().unit_budget, 32);
+        if died {
+            token.finish(WindowOutcome::WorkerDied);
+            assert_eq!(ledger.health()[0].workers[0].death_cap_units, Some(16));
+        } else {
+            handle
+                .lock()
+                .unwrap()
+                .record_measurements(vec![cut_for_shapes(16, 32)]);
+            token.finish(WindowOutcome::Responded { oom: None });
+            let ceiling = ledger.shape_ceiling_for_test("g/a", GPU);
+            assert_eq!(ceiling.map(|(units, ..)| units), Some(16));
+        }
+        assert_eq!(window_at_the_rate(&handle, &admission, flat), 16);
+        assert_eq!(
+            ledger.health()[0].workers[0].knee_units,
+            Some(16),
+            "died: {died}"
+        );
+        // Fewer than the death cap's twelve windows before its retest.
+        let budgets: Vec<u64> = (0..10)
+            .map(|_| window_at_the_rate(&handle, &admission, flat))
+            .collect();
+        assert!(budgets.iter().all(|units| *units <= 16), "{budgets:?}");
+        let working = ledger.health()[0].workers[0].knee_units;
+        assert!(
+            working.is_some_and(|units| units < 16),
+            "died: {died}, {working:?}, {budgets:?}"
+        );
+    }
+}
+
+/// A shape ceiling at the working size leaves a trial only its smaller size.
+/// Each such trial that keeps the size lengthens this run's wait as any
+/// other does, but the store, which never holds the ceiling, is not told:
+/// a restart that meets no ceiling tries the larger size on the wait the
+/// other trials set.
+#[test]
+fn a_trial_the_shape_ceiling_held_to_its_smaller_size_is_not_stored() {
+    let profiles = Arc::new(FakeProfiles::default());
+    let ledger = ledger_with(200_000, no_margin(), &profiles);
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    push_memory(&handle, 190_000, 1000);
+    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    let granted = token.grant().unit_budget;
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![cut_for_shapes(16, granted)]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    let rising = |units: u64| units as f64;
+    for _ in 0..80 {
+        let granted = window_at_the_rate(&handle, &admission, rising);
+        assert!(granted <= 16, "granted {granted}");
+    }
+    let (_, retest_after, failed) = ledger.trial_for_test("g/a", GPU);
+    assert_eq!(ledger.health()[0].workers[0].knee_units, Some(16));
+    assert!(
+        failed >= 2,
+        "this run's wait doubles: {failed}, {retest_after}"
+    );
+    let updates = profiles.updates.lock().unwrap();
+    assert!(updates.iter().any(|update| update.knee_units == Some(16)));
+    for update in updates.iter() {
+        assert_eq!(update.knee_trials.failed, 0, "{:?}", update.knee_trials);
+        assert!(
+            update.knee_trials.retest_after <= RETEST_WINDOWS,
+            "{:?}",
+            update.knee_trials
+        );
+    }
 }

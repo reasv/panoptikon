@@ -25,16 +25,13 @@ const MPS_WATERMARK_ENV: [(&str, &str); 2] = [
 /// against. Only `cpu` is defined; the worker ignores unknown values.
 pub const DEVICE_ENV_VAR: &str = "INFERIO_DEVICE";
 
-/// glibc malloc thresholds for a replica on the CPU device, whose memory is
-/// measured as resident set, whatever the host's accelerator. Fixed at
-/// 128 KiB so large blocks stay on `mmap` and a free returns them to the OS;
-/// glibc's dynamic threshold would keep them, and a batch would read the
-/// previous larger batch's footprint. glibc only. Each is kept when the
-/// operator set it: a larger value keeps freed memory resident, which is
-/// charged to the replica and books later batches above their need.
+/// CPU replicas are priced by resident memory. Fixed glibc thresholds limit
+/// how much a previous large allocation can change later batch prices.
+/// At 16 MiB, docTR and OpenCLIP faulted in fewer pages than at 128 KiB
+/// at the cost of higher peak RSS. Each operator setting takes precedence.
 const GLIBC_MALLOC_ENV: [(&str, &str); 2] = [
-    ("MALLOC_MMAP_THRESHOLD_", "131072"),
-    ("MALLOC_TRIM_THRESHOLD_", "131072"),
+    ("MALLOC_MMAP_THRESHOLD_", "16777216"),
+    ("MALLOC_TRIM_THRESHOLD_", "16777216"),
 ];
 
 /// glibc arenas for a CUDA or ROCm worker: few enough that host memory a
@@ -543,13 +540,20 @@ mod tests {
         );
 
         let marker = (DEVICE_ENV_VAR.to_owned(), "cpu".to_owned());
+        let mmap = ("MALLOC_MMAP_THRESHOLD_".to_owned(), "16777216".to_owned());
+        let trim = ("MALLOC_TRIM_THRESHOLD_".to_owned(), "16777216".to_owned());
+        assert_eq!(
+            cpu_device_env_over(|_| false),
+            [marker.clone(), mmap.clone(), trim.clone()]
+        );
         assert_eq!(cpu_device_env_over(|_| true), std::slice::from_ref(&marker));
         assert_eq!(
             cpu_device_env_over(|key| key == "MALLOC_MMAP_THRESHOLD_"),
-            [
-                marker,
-                ("MALLOC_TRIM_THRESHOLD_".to_owned(), "131072".to_owned())
-            ]
+            [marker.clone(), trim]
+        );
+        assert_eq!(
+            cpu_device_env_over(|key| key == "MALLOC_TRIM_THRESHOLD_"),
+            [marker, mmap]
         );
     }
 

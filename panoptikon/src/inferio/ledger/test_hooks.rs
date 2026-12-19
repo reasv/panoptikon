@@ -145,7 +145,7 @@ impl VramLedger {
 
     /// Record a free reading for `device` as the host probe would.
     #[cfg(test)]
-    pub(super) fn record_free_for_test(&self, device: &str, free_mb: u64) {
+    pub(in crate::inferio) fn record_free_for_test(&self, device: &str, free_mb: u64) {
         let mut state = self.lock();
         Self::record_free_locked(
             &mut state,
@@ -214,7 +214,7 @@ impl VramLedger {
 
     /// Install a working size as measured here.
     #[cfg(test)]
-    pub(super) fn set_knee_for_test(&self, inference_id: &str, gpu: &str, knee: u64) {
+    pub(in crate::inferio) fn set_knee_for_test(&self, inference_id: &str, gpu: &str, knee: u64) {
         let mut state = self.lock();
         let cal = state
             .calibration
@@ -301,7 +301,7 @@ impl VramLedger {
     /// Age every death verdict by `by`.
     #[cfg(test)]
     pub(super) fn age_death_verdicts_for_test(&self, by: Duration) {
-        for died_at in self.lock().death_verdicts.values_mut() {
+        for (died_at, _) in self.lock().death_verdicts.values_mut() {
             *died_at = died_at.checked_sub(by).expect("a clock that old");
         }
     }

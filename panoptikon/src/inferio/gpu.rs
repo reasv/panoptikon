@@ -988,6 +988,11 @@ impl GpuInventory {
         if key == cpu::DEVICE_KEY {
             return "cpu";
         }
+        self.accelerator_kind()
+    }
+
+    /// Also available when the probe could not identify a default card.
+    pub(super) fn accelerator_kind(&self) -> &'static str {
         match self.backend {
             MemoryBackend::NvidiaSmi { .. } => "cuda",
             MemoryBackend::RocmSysfs { .. } => "rocm",

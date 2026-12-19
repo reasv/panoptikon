@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -17,7 +17,9 @@ use crate::api_error::{ApiError, Blocker};
 use crate::db::extraction_errors::{
     ExtractionErrorRecord, list_distinct_blockers, list_error_sha256s_for_setter,
 };
-use crate::db::extraction_write::{DataLogUpdate, OUTCOME_RUNNING, get_setter_data_types};
+use crate::db::extraction_write::{
+    ActiveExtraction, DataLogUpdate, OUTCOME_RUNNING, get_setter_data_types,
+};
 use crate::db::index_writer::{IndexDbWriterMessage, call_index_db_writer};
 use crate::db::items::get_existing_file_for_item_id;
 use crate::db::job_failures::{
@@ -28,8 +30,8 @@ use crate::db::system_config::{SystemConfig, SystemConfigStore};
 use crate::db::{open_index_db_read, open_index_db_read_no_user_data};
 use crate::inferio::slot_error::{ProtocolViolation, SlotErrorClass};
 use crate::inferio_client::{
-    INFERENCE_CONNECTION_LANES, InferenceFile, InferenceInput, PredictOutput, PredictResponse,
-    PredictSlotError, inference_failure,
+    FD_RESERVE, FDS_PER_IN_FLIGHT_ITEM, INFERENCE_CONNECTION_LANES, InferenceFile, InferenceInput,
+    PredictOutput, PredictResponse, PredictSlotError, inference_failure,
 };
 use crate::jobs::continuous_scan;
 use crate::jobs::files::{FileScanService, is_resync_needed};
@@ -60,20 +62,10 @@ const CACHE_TTL_SECS: i64 = 60;
 /// cap). See docs/batch-calibration-design.md "Core's in-flight unit budget".
 const REQUEST_UNIT_BUDGET: usize = 64;
 
-/// Payload bytes one inference request may carry. Units alone bound no bytes:
-/// 64 large frame inputs would be a multi-GiB request the server refuses.
-const REQUEST_BYTE_BUDGET: usize = 1024 * 1024 * 1024;
-
+// A byte-closed chunk and a dispatcher window share the same limit on
+// this host. Leave at least half the request for the multipart envelope.
 const _: () = assert!(
-    2 * REQUEST_BYTE_BUDGET <= crate::inferio::http::PREDICT_BODY_LIMIT,
-    "a chunk built to the byte budget is at most half a maximal body, so the in-flight \
-     budget — asserted in inferio::http to admit two maximal bodies — admits four chunks"
-);
-
-const _: () = assert!(
-    REQUEST_BYTE_BUDGET == crate::inferio::dispatch::MAX_WINDOW_BYTES,
-    "a byte-closed chunk must be exactly one dispatcher window: smaller and the sender \
-     hands the dispatcher windows it would have merged, which reads as queue-bound"
+    2 * crate::inferio::dispatch::MAX_WINDOW_BYTES <= crate::inferio::http::PREDICT_BODY_LIMIT
 );
 
 /// Units per chunked request: the user's cap (when set) bounded by
@@ -92,10 +84,6 @@ const MIN_IN_FLIGHT_UNITS: usize = REQUEST_UNIT_BUDGET;
 /// Nominal KiB one in-flight unit occupies, for [`in_flight_unit_ceiling`].
 /// Deliberately small; the byte budget is what bounds memory.
 const NOMINAL_UNIT_KIB: u32 = 256;
-
-/// Descriptors per in-flight unit over HTTP/1.1: with local inference both
-/// ends of the loopback socket are in this process.
-const FDS_PER_IN_FLIGHT_ITEM: usize = 2;
 
 /// Descriptors per pooled connection over HTTP/2 cleartext.
 const FDS_PER_POOLED_CONNECTION: usize = 2;
@@ -119,16 +107,10 @@ impl InFlightTransport {
     }
 }
 
-/// Descriptors kept back for everything else the process has open
-/// (databases, listeners, worker pipes, logs).
-const FD_RESERVE: usize = 256;
-
 /// Per-item lines an inference outage repeats for every item in flight, keyed
 /// by their error so a distinct one is still logged.
 static TRANSIENT_ITEM_FAILURES: LazyLock<LogThrottle> =
     LazyLock::new(|| LogThrottle::new("transient extraction item failures", tracing::Level::ERROR));
-static ITEM_ERRORS: LazyLock<LogThrottle> =
-    LazyLock::new(|| LogThrottle::new("extraction item errors", tracing::Level::ERROR));
 static REQUEUES: LazyLock<LogThrottle> =
     LazyLock::new(|| LogThrottle::new("re-queued predicts", tracing::Level::WARN));
 
@@ -168,7 +150,7 @@ fn in_flight_unit_ceiling(
             wanted
         }
         InFlightTransport::PerRequest => {
-            let by_fds = budget.saturating_sub(FD_RESERVE) / FDS_PER_IN_FLIGHT_ITEM;
+            let by_fds = crate::inferio_client::http1_request_capacity(soft_nofile);
             if by_fds < MIN_IN_FLIGHT_UNITS {
                 tracing::warn!(
                     soft_nofile,
@@ -537,8 +519,13 @@ enum JobFailure {
 // The recorded item errors explain what happened without guessing a cause.
 const JOB_ERROR_HINT: &str = "See Failed Files → Job Errors for details.";
 
-fn systemic_failure_reason(errors: i64) -> String {
-    format!("All {errors} attempted items failed. {JOB_ERROR_HINT}")
+fn systemic_failure_reason(counters: &JobCounters) -> String {
+    let mut reason = format!("All {} attempted items failed.", counters.errors);
+    if let Some(first) = counters.failures.first() {
+        let detail: String = first.error.chars().take(320).collect();
+        reason.push_str(&format!(" First failure at {}: {detail}", first.stage));
+    }
+    format!("{reason} {JOB_ERROR_HINT}")
 }
 
 /// Attempted items with no result and no media verdict; any make it partial.
@@ -569,30 +556,79 @@ pub(crate) struct ExtractionOutcome {
     pub partial_reason: Option<String>,
 }
 
-/// Cooperative abort for one job's item tasks, set only by a load-cooldown
-/// refusal ([`crate::inferio_client::LOAD_COOLDOWN_KIND`]); first reason wins.
+/// Stop preparing items when every endpoint is frozen or the model is
+/// unavailable. Preserve completed outputs on a partial transport outage.
 #[derive(Default)]
-struct JobAbort {
-    reason: std::sync::OnceLock<String>,
+struct JobAbort(OnceLock<StopReason>);
+
+enum StopReason {
+    Cooldown(String),
+    Frozen,
 }
 
 impl JobAbort {
-    /// Record the first abort reason. Later calls are no-ops.
     fn set(&self, reason: String) {
-        let _ = self.reason.set(reason);
+        let _ = self.0.set(StopReason::Cooldown(reason));
+    }
+
+    fn freeze(&self) {
+        let _ = self.0.set(StopReason::Frozen);
     }
 
     fn reason(&self) -> Option<&str> {
-        self.reason.get().map(String::as_str)
+        self.0.get().map(|reason| match reason {
+            StopReason::Cooldown(message) => message.as_str(),
+            StopReason::Frozen => "No inference endpoint answered its health checks. Check the inference server and ensure any proxy reserves capacity for health checks, then rerun the job.",
+        })
     }
 
     fn is_set(&self) -> bool {
-        self.reason.get().is_some()
+        self.0.get().is_some()
     }
 }
 
-pub(crate) async fn run_extraction_job(
+fn job_ending(
+    counters: &JobCounters,
+    failure: JobFailure,
+    abort: &JobAbort,
+    remaining: i64,
+) -> DataLogUpdate {
+    let unsettled = unsettled_failures(counters.errors, counters.input_errors);
+    let (outcome, reason) = if let Some(reason) = abort.reason() {
+        if matches!(abort.0.get(), Some(StopReason::Frozen)) && counters.processed > counters.errors
+        {
+            (
+                OUTCOME_PARTIAL,
+                Some(format!(
+                    "{reason} {remaining} items remain eligible for retry."
+                )),
+            )
+        } else {
+            (OUTCOME_FAILED, Some(reason.to_owned()))
+        }
+    } else if failure == JobFailure::Systemic {
+        (OUTCOME_FAILED, Some(systemic_failure_reason(counters)))
+    } else if unsettled > 0 {
+        let mut reason = format!(
+            "{unsettled} of {} attempted items could not be processed and remain eligible for retry",
+            counters.processed
+        );
+        if counters.requeued_items > 0 {
+            reason.push_str(&format!(
+                " ({} items were re-queued across the job)",
+                counters.requeued_items
+            ));
+        }
+        (OUTCOME_PARTIAL, Some(format!("{reason}. {JOB_ERROR_HINT}")))
+    } else {
+        (OUTCOME_COMPLETED, None)
+    };
+    counters.data_log_update(remaining, outcome != OUTCOME_FAILED, outcome, reason)
+}
+
+pub(super) async fn run_extraction_job(
     job: crate::jobs::queue::Job,
+    cleanup: ExtractionCleanup,
 ) -> Result<ExtractionOutcome, String> {
     let inference_id = job
         .metadata
@@ -602,93 +638,89 @@ pub(crate) async fn run_extraction_job(
     let guard = continuous_scan::pause_for_job_guarded(&job.index_db)
         .await
         .map_err(|err| format!("{err:?}"))?;
-    let cleanup = IncompleteJobCleanup::arm(&job.index_db);
-
-    let result = run_extraction_job_inner(&job, &inference_id).await;
+    let result = run_extraction_job_inner(&job, &inference_id, &cleanup).await;
     guard.resume().await;
-    match result {
-        Ok(outcome) => {
-            cleanup.disarm();
-            // Maintenance is no longer run per job: the queue's boundary hook
-            // runs one pass per DB once nothing else is queued for it.
-            Ok(outcome)
-        }
-        Err(err) => {
-            cleanup.run().await;
-            Err(err.detail().to_owned())
-        }
+    if result.is_err() {
+        cleanup_incomplete_jobs(&job.index_db).await;
     }
+    result.map_err(|err| err.detail().to_owned())
 }
 
-/// Marks this job's unfinished `data_log` row incomplete when the job fails or
-/// is cancelled (`Drop` covers cancellation).
-struct IncompleteJobCleanup {
-    index_db: Option<String>,
-}
+/// The runner owns cancellation cleanup. A delayed sweep in a detached drop
+/// task could mark the *next* job cancelled or delete its outputs in atomic
+/// mode. The runner waits for this sweep before handing the queue back.
+#[derive(Clone, Default)]
+pub(super) struct ExtractionCleanup(Arc<OnceLock<PendingExtraction>>);
 
-impl IncompleteJobCleanup {
-    fn arm(index_db: &str) -> Self {
-        Self {
-            index_db: Some(index_db.to_string()),
-        }
-    }
-
-    fn disarm(mut self) {
-        self.index_db = None;
-    }
-
-    async fn run(mut self) {
-        if let Some(index_db) = self.index_db.take() {
-            cleanup_incomplete_jobs(&index_db).await;
-        }
-    }
-}
-
-impl Drop for IncompleteJobCleanup {
-    fn drop(&mut self) {
-        if let Some(index_db) = self.index_db.take() {
-            tokio::spawn(async move {
-                cleanup_incomplete_jobs(&index_db).await;
-            });
-        }
-    }
-}
-
-/// Stamps the job's `data_log` row `cancelled` with an `end_time` when the
-/// task is aborted. Never disarmed: the UPDATE only applies while the outcome
-/// is unset or already `cancelled`.
-struct CancelledJobStamp {
+struct PendingExtraction {
     index_db: String,
-    job_id: i64,
-    /// The buffered failure records, so a cancelled job's failures get listed.
-    counters: Arc<Mutex<JobCounters>>,
+    // Retain the handles if the runner aborts the dispatch future.
+    items: Mutex<ItemTasks>,
+    marker: OnceLock<tempfile::TempPath>,
+    // Cancellation may race AddDataLog before we have its id.
+    row: OnceLock<(i64, Arc<Mutex<JobCounters>>)>,
 }
 
-impl Drop for CancelledJobStamp {
-    fn drop(&mut self) {
-        let index_db = self.index_db.clone();
-        let job_id = self.job_id;
-        let counters = Arc::clone(&self.counters);
-        // `Drop` cannot await, so the (uncontended) lock is taken in the task.
-        tokio::spawn(async move {
-            let (failures, dropped) = {
-                let mut guard = counters.lock().await;
-                (std::mem::take(&mut guard.failures), guard.failures_dropped)
+impl PendingExtraction {
+    async fn stop_items(&self) {
+        // Aborting a Tokio task is asynchronous. Join every submitter before
+        // draining the detached flush, or a late write can miss the recount.
+        self.items.lock().await.tasks.shutdown().await;
+        crate::db::output_batch::drain_batcher(&self.index_db).await;
+    }
+}
+
+impl ExtractionCleanup {
+    fn arm(&self, index_db: &str) -> &PendingExtraction {
+        self.0.get_or_init(|| PendingExtraction {
+            index_db: index_db.to_owned(),
+            items: Mutex::default(),
+            marker: OnceLock::new(),
+            row: OnceLock::new(),
+        })
+    }
+
+    pub(super) async fn interrupted(self) {
+        let Some(pending) = self.0.get() else {
+            return;
+        };
+        pending.stop_items().await;
+        let index_db = &pending.index_db;
+        if let Some((job_id, counters)) = pending.row.get() {
+            let update = {
+                let guard = counters.lock().await;
+                guard.data_log_update(
+                    guard.total.saturating_sub(guard.processed),
+                    false,
+                    OUTCOME_RUNNING,
+                    None,
+                )
             };
-            // Before the stamp, as on the normal end path.
-            write_job_failures(&index_db, job_id, failures, dropped).await;
-            let result = call_index_db_writer(&index_db, |reply| {
-                IndexDbWriterMessage::FinalizeCancelledJob { job_id, reply }
+            // A last guarded progress update preserves errors and timings
+            // since the debounce. It cannot replace a finished job's outcome.
+            if let Err(err) = write_final_job_log(index_db, *job_id, counters, &update).await {
+                tracing::warn!(job_id, error = ?err, "failed to record cancelled job progress");
+            }
+        }
+        // The sweep recounts committed outputs only while outcome is unset.
+        // Stamp the true cancellation time *after* that recount.
+        cleanup_incomplete_jobs(index_db).await;
+        if let Some((job_id, _)) = pending.row.get() {
+            let result = call_index_db_writer(index_db, |reply| {
+                IndexDbWriterMessage::FinalizeCancelledJob {
+                    job_id: *job_id,
+                    reply,
+                }
             })
             .await;
             if let Err(err) = result {
                 tracing::warn!(job_id, error = ?err, "failed to stamp a cancelled extraction job");
             }
-        });
+        }
     }
 }
 
-/// Writes a job's item-failure audit rows; warns when the cap dropped some.
+/// Writes a job's item-failure audit rows and reports a truncated listing once.
 async fn write_job_failures(
     index_db: &str,
     job_id: i64,
@@ -696,7 +728,7 @@ async fn write_job_failures(
     dropped: i64,
 ) {
     if dropped > 0 {
-        tracing::warn!(
+        tracing::info!(
             job_id,
             recorded = records.len(),
             dropped,
@@ -720,46 +752,67 @@ async fn write_job_failures(
     }
 }
 
-/// Writes the record of a job that ran to its end, item failures first.
-async fn finalize_finished_job(
+/// Writes the last record for a job, item failures first.
+async fn write_final_job_log(
     index_db: &str,
     job_id: i64,
     counters: &Arc<Mutex<JobCounters>>,
     update: &DataLogUpdate,
-) {
+) -> ApiResult<()> {
     let (failures, dropped) = {
         let mut guard = counters.lock().await;
-        (std::mem::take(&mut guard.failures), guard.failures_dropped)
+        (
+            std::mem::take(&mut guard.failures),
+            std::mem::take(&mut guard.failures_dropped),
+        )
     };
     write_job_failures(index_db, job_id, failures, dropped).await;
-    let _ = call_index_db_writer(index_db, |reply| IndexDbWriterMessage::UpdateDataLog {
+    call_index_db_writer(index_db, |reply| IndexDbWriterMessage::UpdateDataLog {
         job_id,
         update: update.clone(),
         reply,
     })
-    .await;
+    .await
 }
 
-/// Ordinary item errors are already counted by process_item. A task that
-/// never returned may have bypassed those counters. Drain its siblings before
-/// finalizing the failed job so their writes and counts are preserved.
-async fn finish_item_tasks(mut tasks: tokio::task::JoinSet<()>) -> ApiResult<()> {
-    let mut failure = None;
-    while let Some(result) = tasks.join_next().await {
+/// Keep only in-flight items, even for jobs with millions of rows. A task
+/// panic or cancellation bypasses the counters. Remember the first one while
+/// draining healthy siblings so their writes and counts are preserved.
+#[derive(Default)]
+struct ItemTasks {
+    tasks: tokio::task::JoinSet<()>,
+    failure: Option<ApiError>,
+}
+
+impl ItemTasks {
+    fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.spawn(task);
+        while let Some(result) = self.tasks.try_join_next() {
+            self.note_result(result);
+        }
+    }
+
+    fn note_result(&mut self, result: Result<(), tokio::task::JoinError>) {
         if let Err(err) = result
-            && failure.is_none()
+            && self.failure.is_none()
         {
             let cause = if err.is_panic() {
                 "panicked"
             } else {
                 "was cancelled"
             };
-            failure = Some(ApiError::internal(format!(
+            self.failure = Some(ApiError::internal(format!(
                 "An extraction item task {cause}. Check the server logs and rerun the job."
             )));
         }
     }
-    failure.map_or(Ok(()), Err)
+
+    async fn finish(&mut self) -> ApiResult<()> {
+        while let Some(result) = self.tasks.join_next().await {
+            self.note_result(result);
+        }
+        self.failure.take().map_or(Ok(()), Err)
+    }
 }
 
 /// Writes the record of a job that stopped early, with the `failed` outcome.
@@ -770,26 +823,19 @@ async fn finalize_unfinished_job(
     total_remaining: i64,
     reason: &str,
 ) {
-    let (update, failures, dropped) = {
-        let mut guard = counters.lock().await;
-        let failures = std::mem::take(&mut guard.failures);
-        let dropped = guard.failures_dropped;
+    let update = {
+        let guard = counters.lock().await;
         // Stopped before re-running its work query: the rest was never reached.
-        let update = guard.data_log_update(
+        guard.data_log_update(
             total_remaining.saturating_sub(guard.processed),
             false,
             OUTCOME_FAILED,
             Some(reason.to_string()),
-        );
-        (update, failures, dropped)
+        )
     };
-    write_job_failures(index_db, job_id, failures, dropped).await;
-    let _ = call_index_db_writer(index_db, |reply| IndexDbWriterMessage::UpdateDataLog {
-        job_id,
-        update: update.clone(),
-        reply,
-    })
-    .await;
+    if let Err(err) = write_final_job_log(index_db, job_id, counters, &update).await {
+        tracing::error!(job_id, error = ?err, "failed to record failed extraction job");
+    }
 }
 
 async fn cleanup_incomplete_jobs(index_db: &str) {
@@ -804,6 +850,7 @@ async fn cleanup_incomplete_jobs(index_db: &str) {
 async fn run_extraction_job_inner(
     job: &crate::jobs::queue::Job,
     inference_id: &str,
+    cleanup: &ExtractionCleanup,
 ) -> ApiResult<ExtractionOutcome> {
     let config_store = SystemConfigStore::from_env();
     let config = config_store.load(&job.index_db)?;
@@ -877,8 +924,6 @@ async fn run_extraction_job_inner(
     let mut count_conn = open_index_db_read(&job.index_db, &job.user_data_db).await?;
     let total_remaining =
         run_compiled_count(&mut count_conn, &compiled_count.sql, &compiled_count.params).await?;
-    drop(count_conn);
-
     if total_remaining < 1 {
         tracing::info!(inference_id, "no items to process");
         // Nothing loaded, nothing written: the common cron no-op reports only
@@ -890,8 +935,11 @@ async fn run_extraction_job_inner(
         });
     }
 
+    let db_uuid = crate::db::identity::current_index_db_uuid(&mut count_conn).await;
+    drop(count_conn);
     // Same format as the writer's end_time updates, so the two compare.
     let scan_time = crate::db::extraction_write::current_iso_timestamp();
+    let pending = cleanup.arm(&job.index_db);
     let job_id = call_index_db_writer(&job.index_db, |reply| IndexDbWriterMessage::AddDataLog {
         scan_time: scan_time.clone(),
         threshold: defaults.threshold,
@@ -902,18 +950,26 @@ async fn run_extraction_job_inner(
     })
     .await?;
 
+    if let Some(db_uuid) = db_uuid {
+        let active = ActiveExtraction {
+            index_db: job.index_db.clone(),
+            db_uuid,
+            job_id,
+            start_time: scan_time,
+        };
+        if let Some(marker) = active.record() {
+            let _ = pending.marker.set(marker);
+        }
+    }
+
     let counters = Arc::new(Mutex::new(JobCounters {
         total: total_remaining,
         ..JobCounters::default()
     }));
     let abort = Arc::new(JobAbort::default());
-    // From here on the job owns a `data_log` row, and every way out finalizes
-    // it: the block's result on both paths, and the drop guard on cancellation.
-    let _cancel_stamp = CancelledJobStamp {
-        index_db: job.index_db.clone(),
-        job_id,
-        counters: Arc::clone(&counters),
-    };
+    // On abort the runner can now flush the item's buffered audit and stamp
+    // this specific row, even though the job task itself has been dropped.
+    let _ = pending.row.set((job_id, Arc::clone(&counters)));
     let items_result: ApiResult<i64> = async {
         // The setter row must exist before any output references it. Written
         // inside the block so a failure here is finalized like any other.
@@ -963,8 +1019,9 @@ async fn run_extraction_job_inner(
         )));
         let unit_capacity = request_unit_capacity(defaults.batch_size);
         let batch_cap = gpu_batch_cap(defaults.batch_size);
-        // Dropping the JoinSet on cancellation aborts every item task.
-        let mut tasks = tokio::task::JoinSet::new();
+        // Only the dispatcher uses these handles while it is running.
+        // On interruption the runner takes over after the future drops.
+        let mut tasks = pending.items.lock().await;
 
         let (cursor_column, partition_column) = work_query_keys(&model);
         let chunk_sql = chunked_work_query_sql(&compiled.sql, cursor_column, WORK_CHUNK_ROWS);
@@ -1020,7 +1077,8 @@ async fn run_extraction_job_inner(
                 let ledger_shas = Arc::clone(&ledger_shas);
                 let abort = Arc::clone(&abort);
                 tasks.spawn(async move {
-                    let result = process_item(
+                    // process_item records and logs its own failures by stage.
+                    let _ = process_item(
                         &index_db,
                         &model,
                         job_id,
@@ -1040,11 +1098,6 @@ async fn run_extraction_job_inner(
                         &abort,
                     )
                     .await;
-                    if let Err(err) = result
-                        && ITEM_ERRORS.admit_for(&format!("{err:?}"))
-                    {
-                        tracing::error!(error = ?err, "extraction item failed");
-                    }
                 });
             }
             if fetched < WORK_CHUNK_ROWS {
@@ -1053,7 +1106,8 @@ async fn run_extraction_job_inner(
         }
         drop(dispatched);
 
-        finish_item_tasks(tasks).await?;
+        tasks.finish().await?;
+        drop(tasks);
 
         let mut count_conn = open_index_db_read(&job.index_db, &job.user_data_db).await?;
         run_compiled_count(&mut count_conn, &compiled_count.sql, &compiled_count.params).await
@@ -1063,6 +1117,7 @@ async fn run_extraction_job_inner(
     let remaining_after = match items_result {
         Ok(remaining) => remaining,
         Err(err) => {
+            pending.stop_items().await;
             finalize_unfinished_job(
                 &job.index_db,
                 job_id,
@@ -1075,7 +1130,7 @@ async fn run_extraction_job_inner(
         }
     };
 
-    let (final_update, failure, processed_data, partial_reason) = {
+    let (final_update, processed_data, partial_reason) = {
         let guard = counters.lock().await;
         let failure =
             classify_extraction_job_failure(guard.processed, guard.errors, guard.input_errors);
@@ -1101,26 +1156,15 @@ async fn run_extraction_job_inner(
                 blocked.join(", ")
             );
         }
-        // An aborted job is failed, not partial.
-        let unsettled = unsettled_failures(guard.errors, guard.input_errors);
-        let partial_reason = if failure == JobFailure::None && !abort.is_set() && unsettled > 0 {
-            let mut reason = format!(
-                "{unsettled} of {} attempted items could not be processed and remain eligible for retry",
-                guard.processed
-            );
-            if guard.requeued_items > 0 {
-                reason.push_str(&format!(
-                    " ({} items were re-queued across the job)",
-                    guard.requeued_items
-                ));
-            }
-            Some(format!("{reason}. {JOB_ERROR_HINT}"))
+        let update = job_ending(&guard, failure, &abort, remaining_after);
+        let partial_reason = if update.outcome == OUTCOME_PARTIAL {
+            update.failure_reason.clone()
         } else {
             None
         };
         if let Some(reason) = &partial_reason {
             tracing::warn!(
-                unsettled,
+                unsettled = unsettled_failures(guard.errors, guard.input_errors),
                 attempted = guard.processed,
                 requeued = guard.requeued_items,
                 setter = %model.setter_name,
@@ -1152,22 +1196,6 @@ async fn run_extraction_job_inner(
                 );
             }
         }
-        // The job's own word for how it ended, written into the record.
-        let (outcome, failure_reason) = if let Some(reason) = abort.reason() {
-            (OUTCOME_FAILED, Some(reason.to_string()))
-        } else if failure == JobFailure::Systemic {
-            (OUTCOME_FAILED, Some(systemic_failure_reason(guard.errors)))
-        } else if let Some(reason) = &partial_reason {
-            (OUTCOME_PARTIAL, Some(reason.clone()))
-        } else {
-            (OUTCOME_COMPLETED, None)
-        };
-        let update = guard.data_log_update(
-            remaining_after,
-            failure != JobFailure::Systemic && !abort.is_set(),
-            outcome,
-            failure_reason,
-        );
         // The stored times are phase wall-clock (busy); aggregate worker time
         // only goes to the log, where work / busy reads as average parallelism.
         tracing::info!(
@@ -1177,27 +1205,31 @@ async fn run_extraction_job_inner(
             inference_work_secs = guard.inference_time.work_secs(),
             "extraction job phase timing"
         );
-        (
-            update,
-            failure,
-            guard.processed - guard.errors > 0,
-            partial_reason,
-        )
+        (update, guard.processed - guard.errors > 0, partial_reason)
     };
-    finalize_finished_job(&job.index_db, job_id, &counters, &final_update).await;
+    if let Err(err) = write_final_job_log(&job.index_db, job_id, &counters, &final_update).await {
+        finalize_unfinished_job(
+            &job.index_db,
+            job_id,
+            &counters,
+            total_remaining,
+            err.detail(),
+        )
+        .await;
+        return Err(err);
+    }
 
     // No unload here: the job reports the model it loaded and the queue's
     // boundary decides, so a following job for the same setter reuses it
     // instead of reloading (design §B). Every path that loses the boundary's
     // unload still falls back to the inferio TTL sweep, as it always did.
 
-    if let Some(reason) = abort.reason() {
-        return Err(ApiError::internal(reason.to_string()));
-    }
-    if failure == JobFailure::Systemic {
-        return Err(ApiError::internal(systemic_failure_reason(
-            final_update.errors,
-        )));
+    if final_update.outcome == OUTCOME_FAILED {
+        return Err(ApiError::internal(
+            final_update
+                .failure_reason
+                .unwrap_or_else(|| "Extraction failed".to_owned()),
+        ));
     }
     summary.or_with(ChangeSummary {
         wrote_data: processed_data,
@@ -1226,7 +1258,7 @@ async fn heal_blocked_errors(index_db: &str) -> ApiResult<()> {
     }
     // Binding pdfium and spawning ffmpeg both block; the probes run off the
     // async runtime.
-    let present = tokio::task::spawn_blocking(move || {
+    let present = crate::heap::spawn_blocking(move || {
         waiting
             .into_iter()
             .filter(|blocker| crate::jobs::files::probe_blocker(*blocker))
@@ -1322,6 +1354,11 @@ async fn process_item(
     detect_outros: bool,
     abort: &JobAbort,
 ) -> ApiResult<()> {
+    // A loader may have queued up just before the stop and obtained its
+    // permit afterwards. Do not start expensive preparation in that case.
+    if abort.is_set() {
+        return Ok(());
+    }
     let item_type = item.item_type.clone();
     let sha256 = item.sha256.clone();
     let path = item.path.clone();
@@ -1375,6 +1412,9 @@ async fn process_item(
         if result.is_ok() {
             clear_ledger_row(index_db, model, &prepared.item.sha256, ledger_shas).await;
         } else if let Err(err) = &result {
+            if TRANSIENT_ITEM_FAILURES.admit_for(&format!("{STAGE_OUTPUT}: {}", err.detail())) {
+                tracing::error!(path = %prepared.item.path, stage = STAGE_OUTPUT, error = %err.detail(), "extraction item failed");
+            }
             note_job_failure(
                 &counters,
                 &model.setter_name,
@@ -1501,7 +1541,8 @@ async fn process_item(
                 )
                 .await;
             }
-            return Err(fail_inference(err.to_string(), format!("{err:#}")).await);
+            let detail = inference_job_error(&err);
+            return Err(fail_inference(detail.clone(), detail).await);
         }
     };
 
@@ -1529,7 +1570,7 @@ async fn process_item(
             inference.outputs
         }
         SlotVerdict::Transient(detail) => {
-            return Err(fail_inference(detail.clone(), detail).await);
+            return Err(fail_inference(detail, "The inference worker could not process this item. Check the worker logs and rerun the job.".to_owned()).await);
         }
         SlotVerdict::InputMedia(detail) => {
             // The worker — the component that actually decoded the bytes —
@@ -1849,6 +1890,9 @@ async fn run_item_inference(
 ) -> anyhow::Result<Option<ItemInference>> {
     let mut requeued = false;
     loop {
+        if abort.is_set() {
+            return Ok(None);
+        }
         let err = match run_chunked_inference(
             setter_name,
             pool,
@@ -1857,10 +1901,16 @@ async fn run_item_inference(
             batch_cap,
             inputs,
             counters,
+            abort,
         )
         .await
         {
             Ok(inference) => return Ok(Some(inference)),
+            Err(err) if err.is::<StoppedBeforeSend>() => return Ok(None),
+            Err(err) if err.is::<crate::inferio_client::PeerFrozen>() => {
+                abort.freeze();
+                return Err(err);
+            }
             Err(err) => err,
         };
         match classify_item_failure(&err, requeued) {
@@ -1869,6 +1919,7 @@ async fn run_item_inference(
                 abort.set(reason);
                 return Ok(None);
             }
+            InferenceRecovery::Requeue if abort.is_set() => return Err(err),
             InferenceRecovery::Requeue => {
                 requeued = true;
                 *requeued_out = true;
@@ -1964,7 +2015,7 @@ fn cooldown_reason(failure: &crate::inferio_client::InferenceFailure) -> String 
     let model = failure.model.as_deref().unwrap_or("the model");
     let mut reason = format!("Inference is unavailable: {model} is in a load-failure cooldown");
     if let Some(failures) = failure.failures {
-        reason.push_str(&format!(" after {failures} consecutive load failures"));
+        reason.push_str(&format!(" after {failures} consecutive failures"));
     }
     if let Some(retry_at) = &failure.retry_at {
         reason.push_str(&format!("; retry at {retry_at}"));
@@ -1987,6 +2038,7 @@ fn cooldown_reason(failure: &crate::inferio_client::InferenceFailure) -> String 
 /// a unit that fails alone fails the whole item transiently. See
 /// docs/failed-media-retry-design.md, "Batch isolation and the worker
 /// protocol (parity, req 1)".
+#[allow(clippy::too_many_arguments)]
 async fn run_chunked_inference(
     setter_name: &str,
     pool: &InferencePool,
@@ -1995,63 +2047,80 @@ async fn run_chunked_inference(
     batch_cap: Option<u32>,
     inputs: &[InferenceInput],
     counters: &Arc<Mutex<JobCounters>>,
+    abort: &JobAbort,
 ) -> anyhow::Result<ItemInference> {
     let mut merged: Option<PredictOutput> = None;
     let mut slot_errors: Vec<PredictSlotError> = Vec::new();
     let mut base = 0usize;
     // A chunk refused as too large is replaced in place by its two halves.
-    let mut pending: std::collections::VecDeque<&[InferenceInput]> =
-        chunk_inputs(inputs, unit_capacity.max(1), REQUEST_BYTE_BUDGET).into();
+    let mut pending: std::collections::VecDeque<&[InferenceInput]> = chunk_inputs(
+        inputs,
+        unit_capacity.max(1),
+        crate::inferio::dispatch::max_window_bytes(),
+    )
+    .into();
     while let Some(chunk) = pending.pop_front() {
-        let response =
-            match predict_units(setter_name, pool, unit_slots, batch_cap, counters, chunk).await {
-                Ok(response) => response,
-                Err(err) if is_protocol_violation(&err) => return Err(err),
-                // Refused as too large: halve and resend.
-                Err(err) if is_request_too_large(&err) => {
-                    if chunk.len() == 1 {
-                        let reason = oversize_reason(&err, &chunk[0]);
-                        return Err(err.context(OversizeInput(reason)));
-                    }
-                    let (left, right) = chunk.split_at(chunk.len() / 2);
-                    tracing::warn!(
-                        setter = setter_name,
-                        inputs = chunk.len(),
-                        bytes = chunk.iter().map(input_wire_bytes).sum::<usize>(),
-                        "inference request refused as too large; splitting this chunk in two"
-                    );
-                    pending.push_front(right);
-                    pending.push_front(left);
-                    continue;
+        let response = match predict_units(
+            setter_name,
+            pool,
+            unit_slots,
+            batch_cap,
+            counters,
+            chunk,
+            abort,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(err) if is_protocol_violation(&err) || err.is::<StoppedBeforeSend>() => {
+                return Err(err);
+            }
+            // Refused as too large: halve and resend.
+            Err(err) if is_request_too_large(&err) => {
+                if chunk.len() == 1 {
+                    let reason = oversize_reason(&err, &chunk[0]);
+                    return Err(err.context(OversizeInput(reason)));
                 }
-                // Not about any single unit; handled in `run_item_inference`.
-                Err(err) if is_unit_agnostic_failure(&err) => return Err(err),
-                Err(err) if chunk.len() > 1 => {
-                    tracing::warn!(
-                        setter = setter_name,
-                        inputs = chunk.len(),
-                        "inference batch failed; retrying this item's inputs one at a time: {err:#}"
-                    );
-                    // One isolation pass only: the retry itself is never isolated
-                    // again, so the worst case is 2x the requests for this chunk.
-                    isolate_inputs(chunk, |single, max_batch| async move {
-                        predict_units(
-                            setter_name,
-                            pool,
-                            unit_slots,
-                            Some(max_batch),
-                            counters,
-                            &single,
-                        )
-                        .await
-                    })
+                let (left, right) = chunk.split_at(chunk.len() / 2);
+                tracing::warn!(
+                    setter = setter_name,
+                    inputs = chunk.len(),
+                    bytes = chunk.iter().map(input_wire_bytes).sum::<usize>(),
+                    "inference request refused as too large; splitting this chunk in two"
+                );
+                pending.push_front(right);
+                pending.push_front(left);
+                continue;
+            }
+            // Not about any single unit; handled in `run_item_inference`.
+            Err(err) if is_unit_agnostic_failure(&err) => return Err(err),
+            Err(err) if chunk.len() > 1 => {
+                tracing::warn!(
+                    setter = setter_name,
+                    inputs = chunk.len(),
+                    "inference batch failed; retrying this item's inputs one at a time: {err:#}"
+                );
+                // One isolation pass only: the retry itself is never isolated
+                // again, so the worst case is 2x the requests for this chunk.
+                isolate_inputs(chunk, |single, max_batch| async move {
+                    predict_units(
+                        setter_name,
+                        pool,
+                        unit_slots,
+                        Some(max_batch),
+                        counters,
+                        &single,
+                        abort,
+                    )
                     .await
-                    .with_context(|| {
-                        format!("batch failed and isolation did not recover it: {err:#}")
-                    })?
-                }
-                Err(err) => return Err(err),
-            };
+                })
+                .await
+                .with_context(|| {
+                    format!("batch failed and isolation did not recover it: {err:#}")
+                })?
+            }
+            Err(err) => return Err(err),
+        };
         for mut error in response.errors {
             error.index += base;
             slot_errors.push(error);
@@ -2080,6 +2149,17 @@ async fn run_chunked_inference(
     })
 }
 
+#[derive(Debug)]
+struct StoppedBeforeSend;
+
+impl std::fmt::Display for StoppedBeforeSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The job stopped before sending this request")
+    }
+}
+
+impl std::error::Error for StoppedBeforeSend {}
+
 /// One predict request for a slice of an item's work units, holding one unit
 /// permit per unit for its duration and timing it into the job's inference
 /// phase. `max_batch` is the user's cap (`None` = auto), or
@@ -2091,8 +2171,13 @@ async fn predict_units(
     max_batch: Option<u32>,
     counters: &Arc<Mutex<JobCounters>>,
     inputs: &[InferenceInput],
+    abort: &JobAbort,
 ) -> anyhow::Result<PredictResponse> {
     let permits = unit_slots.acquire(inputs.len() as u32).await?;
+    if abort.is_set() {
+        unit_slots.release(permits);
+        return Err(StoppedBeforeSend.into());
+    }
     let (inference_span, remaining) = {
         let counters = counters.lock().await;
         // Include this item. Once the live query outgrows the initial count,
@@ -2200,11 +2285,66 @@ impl std::fmt::Display for OversizeInput {
 
 impl std::error::Error for OversizeInput {}
 
-/// The verdict for such an input: `resource` (a limit of this machine, as in
-/// `input_handlers::check_frame_budget`), never `input`.
+/// Only the server's typed hard limit is a resource verdict. A proxy can
+/// change its limit without any local configuration change or retry directive.
 fn oversize_input_verdict(err: &anyhow::Error) -> Option<ApiError> {
+    if !inference_failure(err).is_some_and(|failure| failure.is_request_too_large()) {
+        return None;
+    }
     err.downcast_ref::<OversizeInput>()
         .map(|oversize| ApiError::resource(oversize.to_string()))
+}
+
+/// Never store arbitrary upstream bodies, request URLs or transport source
+/// chains in the per-item audit. These diagnostics are local explanations.
+fn inference_job_error(err: &anyhow::Error) -> String {
+    if let Some(oversize) = err.downcast_ref::<OversizeInput>() {
+        return oversize.to_string();
+    }
+    if err.is::<crate::inferio_client::PeerFrozen>() {
+        return "The inference server did not answer its health checks. Check the server and whether a proxy queued the checks behind predictions.".to_owned();
+    }
+    let Some(failure) = inference_failure(err) else {
+        return "The inference result could not be processed. Check the server logs.".to_owned();
+    };
+    if matches!(failure.status, 403 | 429) || failure.is_gateway_timeout() {
+        // These are mapped to fixed local messages by InferenceFailure::parse.
+        return format!(
+            "Inference refused ({}). {}",
+            failure.status, failure.message
+        );
+    }
+    if let Some(transport) = failure.transport {
+        return format!(
+            "Inference transport failed during {} ({}). Check the connection and any proxy's request size limit.",
+            transport.phase.as_str(),
+            transport.class
+        );
+    }
+    if failure.is_worker_death() {
+        return "The inference worker died before returning a result. Check the worker logs and available memory.".to_owned();
+    }
+    if failure.is_body_budget_exhausted() {
+        return "The inference server had no room for the request body. Retry with less work in flight.".to_owned();
+    }
+    if failure.is_request_incomplete() {
+        return "The inference server could not read the full request. Check the connection and any proxy's request size limit.".to_owned();
+    }
+    if failure.status == 503
+        && failure.kind.as_deref() == Some(crate::inferio::http::MODEL_UNLOADED_KIND)
+    {
+        return "The model was unloaded before prediction began (HTTP 503). Rerun the job when the inference server is ready.".to_owned();
+    }
+    if matches!(failure.status, 502 | 503) && !failure.is_load_cooldown() {
+        return format!(
+            "Inference request failed (HTTP {}). Check the inference server and any proxy's upstream connection limit or queue timeout.",
+            failure.status
+        );
+    }
+    format!(
+        "Inference request failed (HTTP {}). Check the inference server logs.",
+        failure.status
+    )
 }
 
 /// A failure eligible for whole-item requeue or a load cooldown says
@@ -2215,6 +2355,7 @@ fn is_unit_agnostic_failure(err: &anyhow::Error) -> bool {
         failure.warrants_resubmission()
             || failure.is_load_cooldown()
             || failure.is_gateway_timeout()
+            || matches!(failure.status, 401 | 403 | 429 | 502 | 503)
     })
 }
 
@@ -2972,7 +3113,7 @@ mod tests {
         let input = |bytes: usize| {
             InferenceInput::new(
                 serde_json::json!({}),
-                Some(InferenceFile::Bytes(vec![0u8; bytes])),
+                Some(InferenceFile::Bytes(vec![0u8; bytes].into())),
             )
         };
         let sizes = |chunks: Vec<&[InferenceInput]>| -> Vec<usize> {
@@ -3093,7 +3234,7 @@ mod tests {
                     }
                 }),
             );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = crate::inferio_client::tests::loopback_listener().await;
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
                 crate::serve_with_stream_limit(listener, app, std::future::pending()).await
@@ -3111,7 +3252,7 @@ mod tests {
         let input = |id: u64, bytes: usize| {
             InferenceInput::new(
                 serde_json::json!({ "i": id }),
-                Some(InferenceFile::Bytes(vec![0u8; bytes])),
+                Some(InferenceFile::Bytes(vec![0u8; bytes].into())),
             )
         };
         let budget = Arc::new(UnitBudget::new(1_000));
@@ -3133,6 +3274,7 @@ mod tests {
                 None,
                 &inputs,
                 &counters,
+                &JobAbort::default(),
             )
             .await
             .expect("the halves are accepted, so no item is charged");
@@ -3164,6 +3306,7 @@ mod tests {
                 None,
                 &[input(0, 16)],
                 &counters,
+                &JobAbort::default(),
             )
             .await
             .err()
@@ -3198,26 +3341,26 @@ mod tests {
                 None,
                 &inputs[..2],
                 &counters,
+                &JobAbort::default(),
             )
             .await
             .err()
             .expect("the first isolated input is too large");
             assert_eq!(*seen.lock().unwrap(), vec![2, 1]);
-            assert_eq!(
-                oversize_input_verdict(&isolated)
-                    .expect("isolated 413")
-                    .detail(),
-                oversize_input_verdict(&err).unwrap().detail()
-            );
-
-            let verdict = oversize_input_verdict(&err).expect("a verdict about this machine");
-            assert_eq!(
-                verdict.persisted_class(),
-                Some("resource"),
-                "the same class check_frame_budget writes for the same fact, so a raised \
-                 limit clears it; `input` would call the media bad"
-            );
-            assert_eq!(verdict.skip_after(), crate::api_error::SKIP_AFTER_CONFIRMED);
+            assert_eq!(inference_job_error(&isolated), inference_job_error(&err));
+            assert!(inference_job_error(&err).contains(limit));
+            for refusal in [&err, &isolated] {
+                if typed {
+                    let verdict = oversize_input_verdict(refusal).expect("a hard server limit");
+                    assert_eq!(verdict.persisted_class(), Some("resource"));
+                    assert_eq!(verdict.skip_after(), crate::api_error::SKIP_AFTER_CONFIRMED);
+                } else {
+                    assert!(
+                        oversize_input_verdict(refusal).is_none(),
+                        "a proxy limit can change outside the gateway"
+                    );
+                }
+            }
         }
     }
 
@@ -3243,17 +3386,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completed_items_are_reaped_during_dispatch_without_losing_panics() {
+        let mut tasks = ItemTasks::default();
+        for index in 0..1024 {
+            tasks.spawn(async move {
+                assert_ne!(index, 0, "private item details");
+            });
+            // A single-thread runtime with one ready item per dispatch.
+            tokio::task::yield_now().await;
+            assert!(tasks.tasks.len() <= 2, "completed tasks accumulated");
+        }
+        assert!(tasks.failure.is_some(), "early panic got lost");
+        let err = tasks.finish().await.expect_err("an item was lost");
+        assert!(err.detail().contains("panicked"));
+        assert!(!err.detail().contains("private item details"));
+    }
+
+    #[tokio::test]
     async fn a_panicked_item_fails_the_job_after_healthy_items_finish() {
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = ItemTasks::default();
         let (sent, received) = tokio::sync::oneshot::channel();
         tasks.spawn(async { panic!("private item details") });
         tasks.spawn(async move {
             tokio::task::yield_now().await;
             sent.send(()).unwrap();
         });
-        let err = finish_item_tasks(tasks)
-            .await
-            .expect_err("an item was lost");
+        let err = tasks.finish().await.expect_err("an item was lost");
         received.await.expect("the sibling finished");
         assert!(err.detail().contains("panicked"));
         assert!(!err.detail().contains("private item details"));
@@ -3330,7 +3488,9 @@ mod tests {
             );
             guard.data_log_update(0, true, OUTCOME_COMPLETED, None)
         };
-        finalize_finished_job(index_db, job_id, &counters, &update).await;
+        write_final_job_log(index_db, job_id, &counters, &update)
+            .await
+            .unwrap();
 
         let mut conn = crate::db::open_index_db_read_no_user_data(index_db)
             .await
@@ -4127,6 +4287,58 @@ mod tests {
         })
     }
 
+    #[test]
+    fn proxy_capacity_errors_keep_local_guidance_without_an_upstream_page() {
+        for status in [
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let failure = crate::inferio_client::InferenceFailure::parse(
+                status,
+                None,
+                r#"{"detail":{"message":"<html>PRIVATE</html>"}}"#,
+            );
+            let detail = inference_job_error(&anyhow::Error::new(failure));
+            assert!(detail.contains(&status.as_u16().to_string()));
+            assert!(detail.contains("proxy") && detail.contains("connection limit"));
+            assert!(!detail.contains("PRIVATE"));
+        }
+        let unloaded = crate::inferio_client::InferenceFailure::parse(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            Some(1),
+            r#"{"detail":{"kind":"model_unloaded","message":"PRIVATE"}}"#,
+        );
+        let detail = inference_job_error(&anyhow::Error::new(unloaded));
+        assert!(detail.contains("unloaded") && !detail.contains("PRIVATE"));
+        let frozen = anyhow::Error::new(crate::inferio_client::PeerFrozen);
+        assert!(inference_job_error(&frozen).contains("proxy"));
+        let abort = JobAbort::default();
+        abort.freeze();
+        assert!(abort.reason().unwrap().contains("proxy"));
+    }
+
+    #[test]
+    fn a_rate_limit_is_actionable_without_echoing_a_proxys_response() {
+        for body in [
+            "<html>PRIVATE</html>",
+            r#"{"detail":{"message":"PRIVATE","kind":"worker_died"}}"#,
+        ] {
+            let err = anyhow::Error::new(crate::inferio_client::InferenceFailure::parse(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                Some(10),
+                body,
+            ));
+            let detail = inference_job_error(&err);
+            assert!(
+                detail.contains("429") && detail.contains("rate limit"),
+                "{detail}"
+            );
+            assert!(!detail.contains("PRIVATE"));
+            assert!(is_unit_agnostic_failure(&err));
+            assert_eq!(classify_item_failure(&err, false), InferenceRecovery::Fail);
+        }
+    }
+
     /// A job aborted by a load cooldown says which model, for how long and
     /// why, on the `load_model_all` path too; any other failure keeps its
     /// whole cause chain.
@@ -4140,7 +4352,7 @@ mod tests {
         let reason = load_failure_reason(&wrapped, "http://gpu:7777");
         assert!(reason.contains("group/model-a"), "the model: {reason}");
         assert!(
-            reason.contains("after 3 consecutive load failures"),
+            reason.contains("after 3 consecutive failures"),
             "the failure count: {reason}"
         );
         assert!(
@@ -4192,7 +4404,7 @@ mod tests {
     async fn refused_model_metadata_is_a_502_naming_the_server() {
         use axum::response::IntoResponse;
         let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::FORBIDDEN });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::inferio_client::tests::loopback_listener().await;
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -4349,7 +4561,7 @@ mod tests {
                     for expected in [
                         "group/model-a",
                         "2026-09-04T12:00:00Z",
-                        "3 consecutive load failures",
+                        "3 consecutive failures",
                         "failed fatally",
                     ] {
                         assert!(reason.contains(expected), "{expected} missing: {reason}");
@@ -4430,45 +4642,160 @@ mod tests {
         assert!(abort.is_set());
     }
 
-    /// A cancelled job hands its buffered failure records on to be written
-    /// instead of dropping them with the guard: they are already counted in
-    /// `data_log`, so dropping them is the counted-but-not-listed asymmetry
-    /// this surface exists to close. That they round trip is
-    /// `db::job_failures::recorded_failures_come_back_with_their_item_and_path`.
     #[tokio::test]
     async fn cancelling_a_job_still_hands_over_its_failure_records() {
-        let counters = Arc::new(Mutex::new(JobCounters::default()));
+        let _test_env = test_data_dir();
+        let db = ledger_test_db(
+            "extraction_cancel_counts",
+            &[(1, "sha_one", "C:/data/1.png")],
+        )
+        .await;
+        let model = image_model();
+        let job_id = data_log_job(db, &model).await;
+        let counters = Arc::new(Mutex::new(JobCounters {
+            total: 3,
+            errors: 1,
+            processed: 1,
+            ..JobCounters::default()
+        }));
         note_job_failure(
             &counters,
             "test/clip",
             crate::db::extraction_errors::STAGE_INFERENCE,
             "sha_one",
             true,
-            "inferio worker test/clip failed fatally: early eof".to_string(),
+            "the worker died".to_string(),
         )
         .await;
-        assert_eq!(counters.lock().await.failures.len(), 1);
-
-        let stamp = CancelledJobStamp {
-            // No writer is registered here, so the write WARNs and is
-            // swallowed — losing the audit must never fail a job.
-            index_db: "cancelled-job-stamp-test".to_string(),
-            job_id: 1,
-            counters: Arc::clone(&counters),
-        };
-        drop(stamp);
-
-        // The guard's work happens on a spawned task.
-        for _ in 0..64 {
-            if counters.lock().await.failures.is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        let cleanup = ExtractionCleanup::default();
+        let pending = cleanup.arm(db);
+        assert!(pending.row.set((job_id, counters)).is_ok());
+        let (waiting, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        pending.items.lock().await.spawn(async move {
+            let _waiting = waiting;
+            std::future::pending::<()>().await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), cleanup.interrupted())
+            .await
+            .expect("cleanup cancels even a pending item");
         assert!(
-            counters.lock().await.failures.is_empty(),
-            "the cancel guard must take the buffered failures, not drop them"
+            matches!(
+                dropped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "no submitter can outlive cleanup"
         );
+        // The next job may start immediately after this call returns.
+        let next = data_log_job(db, &model).await;
+        let mut conn = crate::db::open_index_db_read_no_user_data(db)
+            .await
+            .unwrap();
+        let row: (String, i64, i64, i64) = sqlx::query_as(
+            "SELECT outcome, errors, total_remaining, (SELECT count(*) FROM data_job_failures) FROM data_log WHERE job_id = ?"
+        ).bind(job_id).fetch_one(&mut conn).await.unwrap();
+        assert_eq!(
+            row,
+            (
+                crate::db::job_failures::OUTCOME_CANCELLED.to_owned(),
+                1,
+                2,
+                1
+            )
+        );
+        let next_outcome: String =
+            sqlx::query_scalar("SELECT outcome FROM data_log WHERE job_id = ?")
+                .bind(next)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(next_outcome, OUTCOME_RUNNING);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_job_audit_is_reported_once_and_only_at_info() {
+        let _test_env = test_data_dir();
+        let db = ledger_test_db("extraction_audit_cap", &[(1, "sha_one", "C:/data/1.png")]).await;
+        let job_id = data_log_job(db, &image_model()).await;
+        let owed = MAX_RECORDED_JOB_FAILURES as i64 + 1;
+        let counters = Arc::new(Mutex::new(JobCounters {
+            total: owed,
+            processed: owed,
+            errors: owed,
+            ..JobCounters::default()
+        }));
+        for _ in 0..owed {
+            note_job_failure(
+                &counters,
+                "test/clip",
+                crate::db::extraction_errors::STAGE_INFERENCE,
+                "sha_one",
+                true,
+                "No response".to_owned(),
+            )
+            .await;
+        }
+        let snapshot = {
+            let guard = counters.lock().await;
+            assert_eq!(guard.failures.len(), MAX_RECORDED_JOB_FAILURES);
+            assert_eq!(guard.failures_dropped, 1);
+            guard.data_log_update(owed, false, OUTCOME_RUNNING, None)
+        };
+        let ((), log) = crate::inferio_client::tests::logs_during(async {
+            // Cancellation can arrive while a final update is being written.
+            // Retaking the counters must not report truncation a second time.
+            for _ in 0..2 {
+                write_final_job_log(db, job_id, &counters, &snapshot)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        let reports: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("more items failed than the per-job failure audit"))
+            .collect();
+        assert_eq!(reports.len(), 1, "{log}");
+        assert!(
+            reports[0].contains("INFO") && reports[0].contains("dropped=1"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_terminal_write_cannot_report_a_completed_job() {
+        let _test_env = test_data_dir();
+        let db = ledger_test_db(
+            "extraction_terminal_error",
+            &[(1, "sha_one", "C:/data/1.png")],
+        )
+        .await;
+        let model = image_model();
+        let job_id = data_log_job(db, &model).await;
+        {
+            let mut conn = crate::db::open_index_db_write_no_user_data(db)
+                .await
+                .unwrap();
+            sqlx::query("CREATE TRIGGER reject_completion BEFORE UPDATE ON data_log WHEN NEW.completed = 1 BEGIN SELECT RAISE(FAIL, 'reject completion'); END")
+                .execute(&mut conn).await.unwrap();
+        }
+        let counters = Arc::new(Mutex::new(JobCounters::default()));
+        let update = counters
+            .lock()
+            .await
+            .data_log_update(0, true, OUTCOME_COMPLETED, None);
+        let err = write_final_job_log(db, job_id, &counters, &update)
+            .await
+            .unwrap_err();
+        finalize_unfinished_job(db, job_id, &counters, 1, err.detail()).await;
+        let mut conn = crate::db::open_index_db_read_no_user_data(db)
+            .await
+            .unwrap();
+        let outcome: String = sqlx::query_scalar("SELECT outcome FROM data_log WHERE job_id = ?")
+            .bind(job_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(outcome, OUTCOME_FAILED);
     }
 
     fn image_model() -> ModelMetadata {
@@ -4576,6 +4903,230 @@ mod tests {
             height: None,
             data_id: None,
             text: None,
+        }
+    }
+
+    /// Real multipart requests, job accounting and SQLite output. A proxy
+    /// change or a recovered endpoint must make the next run sufficient.
+    #[tokio::test]
+    async fn a_partial_outage_leaves_only_unwritten_items_for_the_next_run() {
+        use axum::{
+            Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+        let _test_env = test_data_dir();
+        let files = [
+            (1, "survivor", "C:/data/1.png"),
+            (2, "oversize", "C:/data/2.png"),
+            (3, "timeout", "C:/data/3.png"),
+            (4, "crashes", "C:/data/4.png"),
+            (5, "freeze", "C:/data/5.png"),
+            (6, "pending", "C:/data/6.png"),
+        ];
+        let db = ledger_test_db("extraction_partial_outage", &files).await;
+        let mut model = image_model();
+        model.input_handler = "md5".into();
+        model.output_type = "clip".into();
+        let recovered = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let health = Arc::clone(&recovered);
+        let ready = Arc::clone(&recovered);
+        let seen = Arc::clone(&calls);
+        let app = Router::new()
+            .route(
+                "/api/inference/health",
+                get(move || {
+                    let ready = health.load(SeqCst);
+                    async move {
+                        if ready {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/inference/predict/test/clip",
+                post(move |body: axum::body::Bytes| {
+                    let attempt = seen.fetch_add(1, SeqCst);
+                    let ready = ready.load(SeqCst);
+                    async move {
+                        let text = String::from_utf8_lossy(&body);
+                        let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
+                        if !ready {
+                            if attempt == 0 || text.contains("md5_crashes") {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    json,
+                                    r#"{"detail":{"kind":"worker_died","message":"PRIVATE"}}"#,
+                                );
+                            }
+                            if text.contains("md5_oversize") {
+                                return (
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    json,
+                                    "<html>PRIVATE</html>",
+                                );
+                            }
+                            if text.contains("md5_timeout") {
+                                return (StatusCode::GATEWAY_TIMEOUT, json, "<html>PRIVATE</html>");
+                            }
+                            if text.contains("md5_freeze") {
+                                return std::future::pending().await;
+                            }
+                        }
+                        (StatusCode::OK, json, r#"{"outputs":[[1.0]]}"#)
+                    }
+                }),
+            );
+        let listener = crate::inferio_client::tests::loopback_listener().await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::inferio_client::tests::health_checked_client(
+            &url,
+            crate::inferio_client::Transport::Http11,
+        )
+        .await;
+        let pool = InferencePool::new(vec![crate::config::InferenceEndpointConfig {
+            base_url: url,
+            weight: 1.0,
+            use_for_jobs: true,
+        }])
+        .unwrap();
+        let mut remaining = vec![1, 2, 3, 4, 5, 6];
+        for rerun in [false, true] {
+            if rerun {
+                recovered.store(true, SeqCst);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while client.frozen_after_recheck().await.is_some() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let job_id = data_log_job(db, &model).await;
+            let total = remaining.len() as i64;
+            let counters = Arc::new(Mutex::new(JobCounters {
+                total,
+                ..Default::default()
+            }));
+            let abort = JobAbort::default();
+            for id in remaining {
+                let (_, sha, path) = files[id as usize - 1];
+                let mut selected = model.clone();
+                if !rerun && id == 6 {
+                    // A loader that got its permit after the frozen verdict
+                    // must not even call prepare_item on this unknown handler.
+                    assert!(abort.is_set());
+                    selected.input_handler = "must-not-prepare".into();
+                }
+                let result = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    process_item(
+                        db,
+                        &selected,
+                        job_id,
+                        image_item(id, sha, path),
+                        None,
+                        &pool,
+                        Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+                        &Arc::new(Semaphore::new(1024)),
+                        1024,
+                        &Arc::new(UnitBudget::new(64)),
+                        64,
+                        None,
+                        Arc::clone(&counters),
+                        total,
+                        &Default::default(),
+                        false,
+                        &abort,
+                    ),
+                )
+                .await
+                .expect("bounded recovery");
+                assert_eq!(
+                    result.is_err(),
+                    !rerun && (2..=5).contains(&id),
+                    "item {id}: {result:?}"
+                );
+            }
+            let mut conn = crate::db::open_index_db_read_no_user_data(db)
+                .await
+                .unwrap();
+            remaining = work_query_items(&mut conn, &model).await;
+            let update = {
+                let guard = counters.lock().await;
+                let failure = classify_extraction_job_failure(
+                    guard.processed,
+                    guard.errors,
+                    guard.input_errors,
+                );
+                if rerun {
+                    assert!(remaining.is_empty());
+                    assert_eq!(
+                        (guard.processed, guard.errors, guard.requeued_items),
+                        (5, 0, 0)
+                    );
+                    assert_eq!(calls.load(SeqCst), 12, "one request per remaining item");
+                } else {
+                    assert_eq!(remaining, [2, 3, 4, 5, 6]);
+                    assert_eq!(
+                        (guard.processed, guard.errors, guard.requeued_items),
+                        (5, 4, 2)
+                    );
+                    assert_eq!(calls.load(SeqCst), 7, "only worker deaths are requeued");
+                    assert_eq!(guard.failures.len(), 4);
+                    assert!(
+                        guard
+                            .failures
+                            .iter()
+                            .all(|row| !row.error.contains("PRIVATE"))
+                    );
+                    assert!(guard.failures[0].error.contains("413"));
+                    assert!(guard.failures[1].error.contains("504"));
+                    assert!(guard.failures[2].requeued);
+                    assert!(systemic_failure_reason(&guard).contains("413"));
+                }
+                job_ending(&guard, failure, &abort, remaining.len() as i64)
+            };
+            assert_eq!(
+                update.outcome,
+                if rerun {
+                    OUTCOME_COMPLETED
+                } else {
+                    OUTCOME_PARTIAL
+                }
+            );
+            write_final_job_log(db, job_id, &counters, &update)
+                .await
+                .unwrap();
+            let stored: (String, i64, i64) = sqlx::query_as(
+                "SELECT outcome, errors, total_remaining FROM data_log WHERE job_id = ?",
+            )
+            .bind(job_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert_eq!(
+                stored,
+                (
+                    update.outcome.to_owned(),
+                    update.errors,
+                    update.total_remaining
+                )
+            );
+        }
+        for (id, _, _) in files {
+            assert_eq!(
+                stored_indices(db, "clip", id).await,
+                [0],
+                "no duplicate output for {id}"
+            );
         }
     }
 

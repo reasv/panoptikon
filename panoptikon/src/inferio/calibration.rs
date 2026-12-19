@@ -13,7 +13,7 @@
 //! are debounced ([`WRITE_DEBOUNCE`]) and run on a blocking thread.
 
 use std::cmp::Reverse;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, Weak};
@@ -36,6 +36,49 @@ pub const SAMPLE_RING: usize = 64;
 /// Minimum interval between two writes of the local store.
 pub const WRITE_DEBOUNCE: Duration = Duration::from_secs(30);
 
+/// An allocator correction only protects the next start of the same
+/// device and runtime. Stale evidence must not constrain future runs.
+const DEVICE_MARGIN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A recently failed, room-sized GPU batch. A clean batch reaching that
+/// size records a clearance (zero units) so an older asynchronous update
+/// cannot restore the penalty. Both records expire after one day.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceMargin {
+    changed_us: u64,
+    pub failed_units: u64,
+    margin_ppm: u32,
+}
+
+impl DeviceMargin {
+    fn now_us() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64
+    }
+
+    pub fn changed(previous: Option<Self>, failed_units: u64, margin: f64) -> Self {
+        Self {
+            changed_us: Self::now_us().max(previous.map_or(0, |p| p.changed_us.saturating_add(1))),
+            failed_units,
+            margin_ppm: (margin * 1_000_000.0).round() as u32,
+        }
+    }
+
+    fn recent(self) -> bool {
+        let now = Self::now_us();
+        self.changed_us <= now.saturating_add(1_000_000)
+            && now.saturating_sub(self.changed_us) < DEVICE_MARGIN_LIFETIME.as_micros() as u64
+    }
+
+    pub fn floor(self) -> Option<f64> {
+        (self.failed_units > 1 && self.margin_ppm > 1_000_000 && self.recent())
+            .then_some(f64::from(self.margin_ppm) / 1_000_000.0)
+    }
+}
+
 /// One profile as it appears in a store file (design doc, "File format").
 /// Fields through `aggregation` are the matching key, except `gpu`
 /// (provenance); the rest are measurement. All `*_mb` quantities are MiB.
@@ -53,7 +96,7 @@ pub struct CalibrationProfile {
     pub gpu: String,
     /// `windows` | `linux` | `macos`.
     pub platform: String,
-    /// Accelerator extra: `cuda` | `rocm` | `cpu`.
+    /// Accelerator extra: `cuda` | `rocm` | `mps` | `cpu`.
     pub backend: String,
     /// Full `torch.__version__`; lookup falls back to `major.minor`.
     pub torch: String,
@@ -81,8 +124,12 @@ pub struct CalibrationProfile {
     /// Marginal cost in MiB per unit. Zero means no fit.
     #[serde(default)]
     pub slope_mb_per_unit: f64,
-    /// The working batch size, when one was measured: the largest size that
-    /// measured faster than the one below it.
+    /// Fixed allocated memory above the load baseline. Older profiles
+    /// omitted it. A local sample ring supplies a more precise estimate.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub intercept_mb: f64,
+    /// The working batch size, when measured. The smallest batch whose
+    /// rate was within `KNEE_RATIO` of the best measured rate wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knee_units: Option<u64>,
     #[serde(default)]
@@ -131,6 +178,10 @@ pub struct CalibrationProfile {
     /// Temporary ceiling after a possible host kill, independent of the fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_retry_units: Option<u64>,
+    /// Unlike the architecture-wide fit, a recent OOM only speaks
+    /// for the physical device that experienced it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_margins: BTreeMap<String, DeviceMargin>,
     /// The fit sample ring as parallel arrays: `sample_units[i]` units
     /// allocated `sample_delta_mb[i]` MiB over `allocated_at_load`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -149,6 +200,10 @@ fn is_zero_u64(value: &u64) -> bool {
 
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 impl CalibrationProfile {
@@ -194,6 +249,7 @@ impl CalibrationProfile {
         self.ram_startup_mb = 0;
         self.ram_first_units = 0;
         self.ram_retry_units = None;
+        self.device_margins.clear();
         self.sample_units.clear();
         self.sample_delta_mb.clear();
     }
@@ -271,9 +327,11 @@ impl CalibrationProfile {
         }
     }
 
-    /// Zero a negative or non-finite slope/residual (TOML cannot hold
-    /// non-finite floats).
+    /// Non-finite or negative numbers are unusable as memory prices.
     fn sanitize(&mut self) {
+        if !self.intercept_mb.is_finite() || self.intercept_mb < 0.0 {
+            self.intercept_mb = 0.0;
+        }
         if !self.slope_mb_per_unit.is_finite() || self.slope_mb_per_unit < 0.0 {
             self.slope_mb_per_unit = 0.0;
         }
@@ -349,20 +407,23 @@ pub struct RamEvidence {
 pub struct ProfileSeed {
     pub base_mb: u64,
     pub slope_mb_per_unit: f64,
+    pub intercept_mb: f64,
     pub residual_mb: f64,
     pub samples: usize,
     /// The working batch size, when the matched entry carries one.
     pub knee_units: Option<u64>,
-    /// Zero unless `local`.
+    /// Only a local match on the same generator and torch build resumes the wait.
     pub knee_trials: TrialCadence,
-    /// An unfinished trial's observations, `(units, units/sec)`. Empty
-    /// unless `local`.
+    /// An unfinished trial's observations, `(units, units/sec)`, with the same
+    /// provenance requirement as the wait.
     pub knee_rates: Vec<(u64, f64)>,
     pub ram: RamEvidence,
+    /// Local, exact generator and torch build only.
+    pub device_margins: BTreeMap<String, DeviceMargin>,
     /// True only for an entry from the local store.
     pub local: bool,
-    /// Whether the fit fields came from a local entry; differs from `local`
-    /// when the fit was borrowed (design doc, "Layering and lifecycle").
+    /// True only when the fit itself was measured locally on the queried
+    /// torch build. The winning entry can borrow a compatible older fit.
     pub fit_is_local: bool,
     /// False when the match came through the `major.minor` torch tier.
     pub exact_torch: bool,
@@ -391,6 +452,7 @@ pub struct ProfileUpdate {
     /// Additive provenance for `dtype`; nothing keys on it.
     pub dtype_method: Option<String>,
     pub slope_mb_per_unit: f64,
+    pub intercept_mb: f64,
     pub residual_mb: f64,
     pub samples: usize,
     /// `None` leaves the stored working size as it is.
@@ -402,6 +464,11 @@ pub struct ProfileUpdate {
     pub ram: RamEvidence,
     /// Only clear a cap this device actually held and recovered from.
     pub recovered_ram_limit: Option<u64>,
+    /// Only this GPU may introduce or clear its own correction.
+    pub device_margin: Option<(String, DeviceMargin)>,
+    /// Superseded local host measurements. An update from another card
+    /// that has recorded a different peak must keep that newer evidence.
+    pub retired_ram_peaks: VecDeque<FitSample>,
     pub max_units_measured: u64,
     pub local_samples: u32,
     pub ring: Vec<FitSample>,
@@ -616,15 +683,14 @@ impl CalibrationStore {
     ) -> Option<String> {
         let path = &self.paths.local_path;
         let folder = path.parent().unwrap_or(Path::new("."));
-        // The folder to hand over is the data folder.
+        // Ownership diagnostics need the root of the data directory.
         let data_folder = folder.parent().unwrap_or(folder);
-        // A name not in the folder checks the folder alone.
-        let checked = if write {
-            path.with_extension("new")
+        let cause = if write {
+            crate::ownership::replace_problem(data_folder, path)
         } else {
-            path.clone()
-        };
-        let cause = crate::ownership::create_problem(data_folder, &checked).unwrap_or(error);
+            crate::ownership::create_problem(data_folder, path)
+        }
+        .unwrap_or(error);
         if state.warned.as_ref() == Some(&cause) {
             return None;
         }
@@ -767,6 +833,7 @@ impl CalibrationStore {
                 base_platform: None,
                 dtype_method: update.dtype_method,
                 slope_mb_per_unit: update.slope_mb_per_unit,
+                intercept_mb: update.intercept_mb,
                 knee_units: update.knee_units,
                 knee_trials_failed: update.knee_trials.failed,
                 knee_retest_after: update.knee_trials.retest_after,
@@ -777,6 +844,7 @@ impl CalibrationStore {
                 ram_startup_mb: update.ram.startup_mb,
                 ram_first_units: update.ram.first_units,
                 ram_retry_units: update.ram.retry_units,
+                device_margins: BTreeMap::new(),
                 samples: update.samples.min(u32::MAX as usize) as u32,
                 residual_mb: update.residual_mb,
                 measured_at: now_rfc3339(),
@@ -791,6 +859,24 @@ impl CalibrationStore {
                 .local
                 .iter_mut()
                 .find(|existing| existing.same_entry(&profile));
+            // The grant is settled under the ledger lock, but its store
+            // write races with other settlements. Merge the newest change
+            // on each device, including explicit clearances.
+            if let Some(old) = &slot
+                && old.generator == profile.generator
+            {
+                profile.device_margins = old.device_margins.clone();
+                profile.device_margins.retain(|_, event| event.recent());
+            }
+            if let Some((gpu, event)) = update.device_margin
+                && event.recent()
+                && profile
+                    .device_margins
+                    .get(&gpu)
+                    .is_none_or(|old| event.changed_us > old.changed_us)
+            {
+                profile.device_margins.insert(gpu, event);
+            }
             // Cards sharing an architecture can update the same row. Keep
             // the larger peaks and first-batch terms even when one replica
             // has yet to report host RAM. Never relabel another build's data.
@@ -808,6 +894,7 @@ impl CalibrationStore {
                 profile.ram_retry_units = Some(profile.ram_retry_units.unwrap_or(limit).min(limit));
             }
             let mut ram = prior.ring;
+            ram.retain(|sample| !update.retired_ram_peaks.contains(sample));
             for sample in update.ram.ring {
                 if sample.units > 0 && sample.delta_mb > 0 {
                     push_fit_sample(&mut ram, sample);
@@ -827,6 +914,7 @@ impl CalibrationStore {
                     if profile.slope_mb_per_unit <= 0.0 && profile.samples == 0 {
                         // No fit in this update: keep the stored one.
                         profile.slope_mb_per_unit = slot.slope_mb_per_unit;
+                        profile.intercept_mb = slot.intercept_mb;
                         profile.residual_mb = slot.residual_mb;
                         profile.samples = slot.samples;
                     }
@@ -1008,16 +1096,23 @@ impl CalibrationProfiles for CalibrationStore {
                 .iter()
                 .find(|candidate| candidate.profile.slope_mb_per_unit > 0.0)
         };
+        // A compatible working size can still open the next run. Its
+        // timings and backoff only describe the build that ran the trial.
+        let current_local = state.local_loaded
+            && best.local
+            && best.exact_torch
+            && !best.profile.generator.is_empty()
+            && best.profile.generator == self.env.generator;
         Some(ProfileSeed {
             base_mb: best.profile.base_mb,
             slope_mb_per_unit: donor.map_or(0.0, |donor| donor.profile.slope_mb_per_unit),
+            intercept_mb: donor.map_or(0.0, |donor| donor.profile.intercept_mb),
             residual_mb: donor.map_or(0.0, |donor| donor.profile.residual_mb),
             samples: donor.map_or(0, |donor| donor.profile.samples as usize),
-            knee_units: best
-                .profile
-                .knee_units
-                .or_else(|| donor.and_then(|donor| donor.profile.knee_units)),
-            knee_trials: if best.local {
+            // Only the price is portable. The working size shares the
+            // winner's trial history and its provenance on writeback.
+            knee_units: best.profile.knee_units,
+            knee_trials: if current_local {
                 TrialCadence {
                     failed: best.profile.knee_trials_failed,
                     retest_after: best.profile.knee_retest_after,
@@ -1025,18 +1120,25 @@ impl CalibrationProfiles for CalibrationStore {
             } else {
                 TrialCadence::default()
             },
-            knee_rates: {
+            knee_rates: if current_local {
                 let profile = &best.profile;
                 let rates = profile.knee_rates.iter().copied();
                 profile.knee_rate_units.iter().copied().zip(rates).collect()
+            } else {
+                Vec::new()
             },
-            ram: if state.local_loaded && best.local && best.exact_torch {
+            ram: if current_local {
                 best.profile.ram_evidence(&self.env.generator)
             } else {
                 RamEvidence::default()
             },
+            device_margins: if current_local {
+                best.profile.device_margins.clone()
+            } else {
+                BTreeMap::new()
+            },
             local: best.local,
-            fit_is_local: donor.is_some_and(|donor| donor.local),
+            fit_is_local: donor.is_some_and(|donor| donor.local && donor.exact_torch),
             exact_torch: best.exact_torch,
             max_units_measured: best.profile.max_units_measured,
             local_samples: best.profile.local_samples,
@@ -1205,7 +1307,8 @@ fn read_file(path: &Path) -> std::io::Result<Vec<CalibrationProfile>> {
     let mut profiles = Vec::with_capacity(total);
     for (index, entry) in entries.into_iter().enumerate() {
         match entry.try_into::<CalibrationProfile>() {
-            Ok(profile) => {
+            Ok(mut profile) => {
+                profile.sanitize();
                 if profile.base_mb == 0 && profile.slope_mb_per_unit == 0.0 {
                     tracing::warn!(
                         path = %path.display(),
@@ -1364,6 +1467,7 @@ mod tests {
             base_method: Some("nvml".to_owned()),
             dtype_method: Some("selected".to_owned()),
             slope_mb_per_unit: slope,
+            intercept_mb: 0.0,
             residual_mb: 96.0,
             samples: 38,
             knee_units: None,
@@ -1371,6 +1475,8 @@ mod tests {
             knee_rates: Vec::new(),
             ram: Default::default(),
             recovered_ram_limit: None,
+            device_margin: None,
+            retired_ram_peaks: Default::default(),
             max_units_measured: 1024,
             local_samples: 12,
             ring: (1..=4).map(|k| sample(k * 8)).collect(),
@@ -1456,6 +1562,36 @@ sample_units = [8, 16]
 sample_delta_mb = [80, 160]
 "#
         )
+    }
+
+    #[test]
+    fn a_profile_intercept_is_optional_and_must_be_a_nonnegative_price() {
+        for (price, expected) in [
+            (None, 0.0),
+            (Some("385.0"), 385.0),
+            (Some("-1.0"), 0.0),
+            (Some("nan"), 0.0),
+            (Some("inf"), 0.0),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut profile = shipped_toml("clip/vit", TORCH, "fp16", 8.0);
+            if let Some(price) = price {
+                profile.push_str(&format!("intercept_mb = {price}\n"));
+            }
+            write_shipped(root.path(), "a.toml", &profile);
+            let shipped = store(root.path());
+            let seed = lookup(&shipped, "clip/vit").unwrap();
+            approx(seed.intercept_mb, expected);
+            assert!(seed.ring.is_empty());
+        }
+        let root = tempfile::tempdir().unwrap();
+        store(root.path()).record(ProfileUpdate {
+            intercept_mb: 385.0,
+            ring: Vec::new(),
+            ..update("clip/vit", "fp16", 8.0)
+        });
+        let reread = store(root.path());
+        approx(lookup(&reread, "clip/vit").unwrap().intercept_mb, 385.0);
     }
 
     /// Write → read: every field survives, including the parallel-array ring,
@@ -1982,9 +2118,17 @@ sample_delta_mb = [80, 160]
             ),
         );
         let store = store(root.path());
-        for id in ["clip/good-first", "clip/good-last"] {
-            assert!(lookup(&store, id).is_some(), "{id} survived its neighbours");
-        }
+        let logs = crate::test_utils::captured_logs(|| {
+            for id in ["clip/good-first", "clip/good-last"] {
+                assert!(lookup(&store, id).is_some(), "{id} survived its neighbours");
+            }
+        });
+        assert!(
+            logs.iter().any(|(level, message)| {
+                *level == tracing::Level::WARN && message.contains("not valid TOML")
+            }),
+            "{logs:?}"
+        );
         for id in [
             "clip/vit",
             "clip/old",
@@ -2453,6 +2597,59 @@ sample_delta_mb = [80, 160]
     }
 
     #[test]
+    fn device_margin_is_local_exact_temporary_and_ordered_per_card() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || store(root.path());
+        let id = "clip/vit";
+        let record = |gpu: &str, event| {
+            open().record(ProfileUpdate {
+                device_margin: Some((gpu.to_owned(), event)),
+                ..update(id, "fp16", 1.0)
+            })
+        };
+        let first = DeviceMargin::changed(None, 100, 1.1);
+        let other = DeviceMargin::changed(None, 64, 1.2);
+        record("a", first);
+        record("b", other);
+        open().record(update(id, "fp16", 1.0));
+        let margins = || lookup(&open(), id).unwrap().device_margins;
+        assert_eq!(margins()["a"].floor(), Some(1.1));
+        assert_eq!(margins()["b"], other);
+        let fallback = query(id, Some("2.7.2+cu128"), Some("fp16"));
+        assert!(open().lookup(&fallback).unwrap().device_margins.is_empty());
+        let newer = store_with_env(
+            root.path(),
+            StoreEnv {
+                generator: "different build".to_owned(),
+                ..env()
+            },
+        );
+        assert!(lookup(&newer, id).unwrap().device_margins.is_empty());
+
+        let cleared = DeviceMargin::changed(Some(first), 0, 0.0);
+        record("a", cleared);
+        record("a", first); // stale settlement finishes after the clearance
+        assert_eq!(margins()["a"].floor(), None);
+        assert_eq!(margins()["b"].floor(), Some(1.2));
+        let mut expired = first;
+        expired.changed_us -= DEVICE_MARGIN_LIFETIME.as_micros() as u64;
+        assert_eq!(expired.floor(), None);
+        record("c", expired);
+        assert!(!margins().contains_key("c"));
+
+        let path = root.path().join("data/inferio/calibration.toml");
+        write_shipped(
+            root.path(),
+            "baseline.toml",
+            &fs::read_to_string(&path).unwrap(),
+        );
+        fs::remove_file(path).unwrap();
+        let shipped = lookup(&open(), id).unwrap();
+        assert!(!shipped.local);
+        assert!(shipped.device_margins.is_empty());
+    }
+
+    #[test]
     fn host_ram_evidence_requires_the_same_local_build_and_exact_key() {
         let root = tempfile::tempdir().unwrap();
         let open = || store(root.path());
@@ -2506,6 +2703,34 @@ sample_delta_mb = [80, 160]
         assert_eq!(shipped.ram, RamEvidence::default());
     }
 
+    /// A delayed write can replace the observation it retired, but a
+    /// second card may have measured a larger peak in the meantime.
+    #[test]
+    fn retiring_a_ram_peak_preserves_a_newer_measurement_from_another_card() {
+        for (latest, expected) in [(800, 80), (900, 900)] {
+            let root = tempfile::tempdir().unwrap();
+            let open = || store(root.path());
+            let peak = |delta_mb| FitSample { units: 8, delta_mb };
+            let write = |cost, retired| {
+                open().record(ProfileUpdate {
+                    ram: RamEvidence {
+                        ring: [peak(cost)].into(),
+                        ..Default::default()
+                    },
+                    retired_ram_peaks: retired,
+                    ..update("clip/vit", "fp16", 0.79)
+                });
+            };
+            write(800, Default::default());
+            write(latest, Default::default());
+            write(80, [peak(800)].into());
+            assert_eq!(
+                lookup(&open(), "clip/vit").unwrap().ram.ring,
+                [peak(expected)]
+            );
+        }
+    }
+
     #[test]
     fn stored_host_ram_keeps_only_bounded_positive_peaks_from_paired_arrays() {
         let root = tempfile::tempdir().unwrap();
@@ -2524,6 +2749,50 @@ sample_delta_mb = [80, 160]
         let ring = profile.ram_evidence(&generator).ring;
         assert_eq!(ring.len(), SAMPLE_RING);
         assert_eq!(ring[0].units, 2);
+    }
+
+    #[test]
+    fn trial_rates_and_wait_require_the_same_local_build_and_exact_torch() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "clip/vit";
+        let history = || ProfileUpdate {
+            knee_units: Some(15),
+            knee_trials: TrialCadence {
+                failed: 3,
+                retest_after: 84,
+            },
+            knee_rates: vec![(15, 41.5), (30, 43.25)],
+            ..update(id, "fp16", 0.79)
+        };
+        let open = |generator: &str| {
+            store_with_env(
+                root.path(),
+                StoreEnv {
+                    generator: generator.to_owned(),
+                    ..env()
+                },
+            )
+        };
+        let check_hint = |seed: ProfileSeed| {
+            assert_eq!(seed.knee_units, Some(15));
+            approx(seed.slope_mb_per_unit, 0.79);
+            assert_eq!(seed.max_units_measured, 1024);
+            assert_eq!(seed.knee_trials, TrialCadence::default());
+            assert!(seed.knee_rates.is_empty());
+        };
+        open("build A").record(history());
+        let a = open("build A");
+        let patch = query(id, Some("2.7.2+cu128"), Some("fp16"));
+        check_hint(a.lookup(&patch).unwrap());
+        let b = open("build B");
+        check_hint(lookup(&b, id).unwrap());
+        // A fresh trial on B can finish and back off across B restarts.
+        b.record(history());
+        let same = lookup(&open("build B"), id).unwrap();
+        assert_eq!(same.knee_trials, history().knee_trials);
+        assert_eq!(same.knee_rates, history().knee_rates);
+        open("").record(history());
+        check_hint(lookup(&open(""), id).unwrap());
     }
 
     /// The working size is read back by the next run and, like the anchor,
@@ -2693,6 +2962,8 @@ sample_delta_mb = [80, 160]
         let own = tempfile::tempdir().unwrap();
         fs::create_dir_all(own.path().join("share/inferio")).unwrap();
         symlink(folder, own.path().join("share/inferio/calibration.toml")).unwrap();
+        // A foreign sibling must not become the reason for the failed write.
+        symlink(folder, own.path().join("share/inferio/calibration.new")).unwrap();
         let read_only = fs::Permissions::from_mode(0o555);
         fs::set_permissions(own.path().join("share/inferio"), read_only).unwrap();
         relink(own.path());
@@ -2729,15 +3000,17 @@ sample_delta_mb = [80, 160]
         write_shipped(
             root.path(),
             "base.toml",
-            &shipped_toml("clip/vit", TORCH, "fp16", 0.5),
+            &(shipped_toml("clip/vit", TORCH, "fp16", 0.5) + "knee_units = 256\n"),
         );
         let store = store(root.path());
+        assert_eq!(lookup(&store, "clip/vit").unwrap().knee_units, Some(256));
         // Exactly what `pending_update_locked` hands over in that state: real
         // local evidence, no fit fields at all.
         store.record(ProfileUpdate {
             slope_mb_per_unit: 0.0,
             residual_mb: 0.0,
             samples: 0,
+            knee_units: None,
             ..update("clip/vit", "fp16", 0.0)
         });
         let seed = lookup(&store, "clip/vit").expect("matches");
@@ -2745,6 +3018,7 @@ sample_delta_mb = [80, 160]
         assert_eq!(seed.samples, 20, "and its confidence comes with it");
         approx(seed.residual_mb, 50.0);
         assert!(seed.local, "the winner is still the local entry");
+        assert_eq!(seed.knee_units, None, "no local trial chose a working size");
         assert_eq!(
             (seed.max_units_measured, seed.local_samples),
             (1024, 12),
@@ -2760,6 +3034,35 @@ sample_delta_mb = [80, 160]
         let seed = lookup(&store, "clip/vit").unwrap();
         approx(seed.slope_mb_per_unit, 0.79);
         assert!(seed.fit_is_local);
+        assert_eq!(seed.knee_units, None);
+    }
+
+    #[test]
+    fn a_borrowed_fit_keeps_its_own_torch_build_provenance() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        store.record(ProfileUpdate {
+            torch: "2.7.0+cu126".to_owned(),
+            knee_units: Some(256),
+            knee_trials: TrialCadence {
+                failed: 2,
+                retest_after: 48,
+            },
+            knee_rates: vec![(256, 998.0)],
+            ..update("clip/vit", "fp16", 0.5)
+        });
+        store.record(ProfileUpdate {
+            samples: 0,
+            knee_units: Some(64),
+            ..update("clip/vit", "fp16", 0.0)
+        });
+        let seed = lookup(&store, "clip/vit").unwrap();
+        assert!(seed.local && seed.exact_torch);
+        assert_eq!(seed.knee_units, Some(64), "the local trial stands");
+        assert_eq!(seed.knee_trials, TrialCadence::default());
+        assert!(seed.knee_rates.is_empty());
+        approx(seed.slope_mb_per_unit, 0.5);
+        assert!(!seed.fit_is_local, "the donor used a different torch build");
     }
 
     /// The persisted ring is bounded and keeps the newest samples — on

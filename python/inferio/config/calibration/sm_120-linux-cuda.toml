@@ -1409,49 +1409,6 @@ generator = "calibration-protocol baselines.py"
 max_units_measured = 192
 
 [[profile]]
-inference_id = "clip/nemotron-embed-vl-1b-v2"
-epoch = 2
-arch = "sm_120"
-gpu = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
-platform = "linux"
-backend = "cuda"
-torch = "2.7.1+cu128"
-dtype = "bf16"
-unit = "pixel"
-aggregation = "sum"
-base_mb = 3788
-base_method = "nvml"
-dtype_method = "selected"
-slope_mb_per_unit = 0.00015890202003883438
-samples = 8
-residual_mb = 0.2106918238997082
-measured_at = "2026-09-07T11:51:00.141938851Z"
-generator = "panoptikon 0.1.8"
-max_units_measured = 67108864
-
-[[profile]]
-inference_id = "clip/nemotron-embed-vl-1b-v2"
-epoch = 2
-arch = "sm_120"
-gpu = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
-platform = "windows"
-backend = "cuda"
-torch = "2.7.1+cu128"
-dtype = "bf16"
-unit = "pixel"
-aggregation = "sum"
-base_mb = 3788
-base_method = "nvml"
-base_platform = "linux"
-dtype_method = "selected"
-slope_mb_per_unit = 0.00015890202003883438
-samples = 8
-residual_mb = 0.2106918238997082
-measured_at = "2026-09-07T11:51:00.141938851Z"
-generator = "calibration-protocol baselines.py"
-max_units_measured = 67108864
-
-[[profile]]
 inference_id = "clip/open-clip-vit-h-nsfw-finetune"
 epoch = 1
 arch = "sm_120"

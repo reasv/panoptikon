@@ -1,6 +1,10 @@
 use crate::api_error::ApiError;
 use crate::inference_errors::UpstreamFailure;
-use crate::inferio_client::{InferenceApiClient, InferenceInput, PredictOutput, PredictResponse};
+use crate::inferio_client::{
+    BODY_BUDGET_KIND, GATEWAY_TIMEOUT_KIND, InferenceApiClient, InferenceFailure, InferenceInput,
+    LOAD_COOLDOWN_KIND, PredictOutput, PredictResponse, REQUEST_INCOMPLETE_KIND, TRANSPORT_KIND,
+    WORKER_DIED_KIND, inference_failure,
+};
 use crate::pql::embedding_utils::{embedding_from_npy_bytes, extract_embeddings, serialize_f32};
 use crate::pql::model::{
     DistanceFunction, EmbedArgs, FailedFor, HasUnprocessedData, InBookmarks, InPinboard, IndexMode,
@@ -9,6 +13,7 @@ use crate::pql::model::{
     SimilarTo,
 };
 use crate::pql::utils::parse_and_escape_query;
+use axum::http::StatusCode;
 use base64::{Engine as _, engine::general_purpose};
 use hashlink::LruCache;
 use serde::Serialize;
@@ -26,6 +31,52 @@ pub(crate) struct PqlError {
     /// Set when the inference server refused the request (403), failed the
     /// TLS handshake, or could not be reached.
     pub upstream: Option<UpstreamFailure>,
+    /// Set when the inference server, or a proxy in front of it, failed the
+    /// request without rejecting the query (5xx, 429, no response).
+    server: Option<ServerFailure>,
+}
+
+/// An embed the server failed rather than rejected: the status the search
+/// answers with, and what to name in its message. Only the status and a kind
+/// token this client knows are kept: the server's own text may come from a
+/// foreign proxy, and this message can reach job history.
+#[derive(Debug)]
+struct ServerFailure {
+    status: StatusCode,
+    what: String,
+}
+
+impl ServerFailure {
+    /// `None` for a 4xx other than 429: the server rejected the query itself.
+    fn of(failure: &InferenceFailure) -> Option<Self> {
+        let status = match failure.status {
+            0 => StatusCode::BAD_GATEWAY,
+            429 | 503 => StatusCode::SERVICE_UNAVAILABLE,
+            504 => StatusCode::GATEWAY_TIMEOUT,
+            500..=599 => StatusCode::BAD_GATEWAY,
+            _ => return None,
+        };
+        let kind = failure.kind.as_deref().filter(|kind| {
+            [
+                WORKER_DIED_KIND,
+                LOAD_COOLDOWN_KIND,
+                REQUEST_INCOMPLETE_KIND,
+                BODY_BUDGET_KIND,
+                GATEWAY_TIMEOUT_KIND,
+                TRANSPORT_KIND,
+            ]
+            .contains(kind)
+        });
+        let answer = match failure.status {
+            0 => "no response".to_owned(),
+            status => format!("HTTP {status}"),
+        };
+        let what = match kind {
+            Some(kind) => format!("{answer}, {kind}"),
+            None => answer,
+        };
+        Some(Self { status, what })
+    }
 }
 
 impl PqlError {
@@ -33,15 +84,24 @@ impl PqlError {
         Self {
             message: message.into(),
             upstream: None,
+            server: None,
         }
     }
 
-    /// A 400 with `message`, or the upstream failure's own status and
+    /// A 400 with `message`, or the upstream failure's own status and a
     /// message naming `inference_url`.
     fn into_api_error(self, inference_url: &str) -> ApiError {
-        match self.upstream {
-            Some(failure) => failure.api_error(inference_url),
-            None => ApiError::bad_request(self.message),
+        match (self.upstream, self.server) {
+            (Some(failure), _) => failure.api_error(inference_url),
+            (None, Some(server)) => ApiError::new(
+                server.status,
+                format!(
+                    "The inference server at {inference_url} failed the embed request ({}); \
+                     see its log",
+                    server.what
+                ),
+            ),
+            (None, None) => ApiError::bad_request(self.message),
         }
     }
 }
@@ -949,6 +1009,7 @@ fn inference_error(context: &'static str, err: anyhow::Error) -> PqlError {
     PqlError {
         message: context.to_owned(),
         upstream: UpstreamFailure::classify(&err),
+        server: inference_failure(&err).and_then(ServerFailure::of),
     }
 }
 
@@ -1375,6 +1436,137 @@ mod inference_error_tests {
 
         let error = PqlError::invalid("bad query").into_api_error("http://gpu:7777");
         assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// An embed the server failed during an outage is the server's failure,
+    /// not a bad query (WP4-4a): 5xx and no response name the server with the
+    /// status and a known kind, and never the body's text; a query the
+    /// server rejected stays a 400.
+    #[test]
+    fn a_failed_embed_is_an_upstream_status_and_a_rejected_one_stays_400() {
+        use crate::inferio_client::{InferenceFailure, TransportPhase};
+        let typed = |status: u16, body: &str| {
+            anyhow::Error::new(InferenceFailure::parse(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                None,
+                body,
+            ))
+        };
+        let url = "http://gpu:7777";
+        let cases = [
+            (
+                typed(
+                    500,
+                    r#"{"detail":{"kind":"worker_died","message":"SECRET"}}"#,
+                ),
+                StatusCode::BAD_GATEWAY,
+                Some("HTTP 500, worker_died"),
+            ),
+            (
+                typed(
+                    503,
+                    r#"{"detail":{"kind":"load_cooldown","message":"SECRET"}}"#,
+                ),
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("HTTP 503, load_cooldown"),
+            ),
+            (
+                typed(500, r#"{"detail":{"kind":"SECRET","message":"SECRET"}}"#),
+                StatusCode::BAD_GATEWAY,
+                Some("HTTP 500"),
+            ),
+            (
+                typed(502, "<html>SECRET</html>"),
+                StatusCode::BAD_GATEWAY,
+                Some("HTTP 502"),
+            ),
+            (
+                typed(504, ""),
+                StatusCode::GATEWAY_TIMEOUT,
+                Some("HTTP 504, gateway_timeout"),
+            ),
+            (
+                typed(429, "SECRET"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("HTTP 429"),
+            ),
+            (
+                anyhow::Error::new(InferenceFailure::transport(
+                    TransportPhase::Body,
+                    "body",
+                    "SECRET".to_owned(),
+                )),
+                StatusCode::BAD_GATEWAY,
+                Some("no response, transport"),
+            ),
+            (typed(400, "SECRET"), StatusCode::BAD_REQUEST, None),
+            (typed(404, "SECRET"), StatusCode::BAD_REQUEST, None),
+            (typed(422, "SECRET"), StatusCode::BAD_REQUEST, None),
+        ];
+        for (err, status, what) in cases {
+            let label = format!("{err:#}");
+            let error = inference_error("inference embed error", err.context("predict"))
+                .into_api_error(url);
+            let expected = match what {
+                Some(what) => format!(
+                    "The inference server at {url} failed the embed request ({what}); see its log"
+                ),
+                None => "inference embed error".to_owned(),
+            };
+            assert_eq!(error.detail(), expected, "{label}");
+            assert!(!error.detail().contains("SECRET"), "{label}");
+            assert_eq!(error.into_response().status(), status, "{label}");
+        }
+    }
+
+    /// The same through the entry point, against a server that answers every
+    /// predict with a typed 503 or 500.
+    #[tokio::test]
+    async fn an_embed_during_an_outage_is_a_5xx_from_the_entry_point() {
+        use axum::Router;
+        for (status, kind, expected) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "load_cooldown",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worker_died",
+                StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            let app = Router::new().fallback(move || async move {
+                (
+                    status,
+                    axum::Json(serde_json::json!({"detail": {"kind": kind, "message": "x"}})),
+                )
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let client =
+                crate::inferio_client::InferenceApiClient::new_with_metadata_cache(&url, false)
+                    .unwrap();
+            let query: super::QueryElement = serde_json::from_value(serde_json::json!({
+                "text_embeddings": { "query": "hello", "model": "textembed/test" }
+            }))
+            .unwrap();
+            let error = super::preprocess_query_async(query, &client, 0, None)
+                .await
+                .unwrap_err();
+            assert!(
+                error.detail().starts_with(&format!(
+                    "The inference server at {url} failed the embed request (HTTP {}, {kind})",
+                    status.as_u16()
+                )),
+                "{}",
+                error.detail()
+            );
+            assert_eq!(error.into_response().status(), expected);
+        }
     }
 
     // The entry point search and extraction jobs call: a semantic query

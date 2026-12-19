@@ -84,6 +84,8 @@ fn a_shipped_profiles_anchor_caps_growth_and_does_not_open_the_run() {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             local: false,
             fit_is_local: false,
             exact_torch: true,
@@ -147,6 +149,8 @@ fn a_seeded_anchor_is_never_written_back_as_this_machines_own() {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             local: false,
             fit_is_local: false,
             exact_torch: true,
@@ -283,6 +287,8 @@ fn an_oom_halves_a_seeded_anchor_but_not_a_measured_one() {
                 knee_trials: Default::default(),
                 knee_rates: Vec::new(),
                 ram: Default::default(),
+                intercept_mb: 0.0,
+                device_margins: Default::default(),
                 local: true,
                 fit_is_local: true,
                 exact_torch: true,
@@ -557,6 +563,8 @@ fn a_profile_from_another_sku_of_this_architecture_prices_and_opens_it() {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             // Measured on a 32 GB card of this architecture; this host's
             // card holds 12 GB. Not local: it is not this machine's own.
             local: false,
@@ -652,6 +660,8 @@ fn a_local_profile_resumes_the_measured_range() {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             local: true,
             fit_is_local: true,
             exact_torch: true,
@@ -696,6 +706,8 @@ fn seeding_happens_once_per_model_and_gpu() {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             local: true,
             fit_is_local: true,
             exact_torch: true,
@@ -802,6 +814,8 @@ fn a_fallback_matched_local_profile_confers_growth_but_not_confirmation() {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             local: true,
             fit_is_local: true,
             // The store fell back across torch builds to find this.
@@ -928,6 +942,8 @@ fn a_seeded_fit_is_never_laundered_into_local_provenance() {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             // A shipped baseline: pricing, nothing else.
             local: false,
             fit_is_local: false,
@@ -1143,6 +1159,98 @@ fn an_unpersistable_worker_says_why_once() {
     }
 }
 
+/// Reloading on the same ledger can follow a registry edit. The store
+/// query already carries the new units. Neither the old ring nor the old
+/// trial may survive in memory and be written under that new identity.
+#[test]
+fn a_changed_cost_dimension_retires_the_live_fit_before_reload() {
+    let original = CostDimension {
+        unit: CostUnit::Pixel,
+        aggregation: Some(CostAggregation::Sum),
+        ..item_cost(4)
+    };
+    for changed in [
+        CostDimension {
+            epoch: 2,
+            ..original
+        },
+        CostDimension {
+            unit: CostUnit::AudioSecond,
+            ..original
+        },
+        CostDimension {
+            aggregation: Some(CostAggregation::MaxTimesCount),
+            ..original
+        },
+    ] {
+        let profiles = Arc::new(FakeProfiles::default());
+        let ledger = ledger_with(100_000, no_margin(), &profiles);
+        let handle = loaded(Some(1000), Some(0));
+        let old = ledger
+            .register_worker("g/a", original, &handle, None)
+            .unwrap();
+        push_memory(&handle, 90_000, 0);
+        for units in [4, 8, 16] {
+            measured_window(&handle, &old, units);
+        }
+        assert!(ledger.calibration_state("g/a", GPU).unwrap().fit.is_some());
+        drop(old);
+        let fresh = loaded(Some(1000), Some(0));
+        let new = ledger
+            .register_worker("g/a", changed, &fresh, None)
+            .unwrap();
+        push_memory(&fresh, 90_000, 0);
+        let state = ledger.calibration_state("g/a", GPU).unwrap();
+        assert!(
+            state.samples.is_empty() && state.fit.is_none(),
+            "{changed:?}"
+        );
+        assert_eq!(state.max_units_measured, 0);
+        assert_eq!(measured_window(&fresh, &new, 4), 4);
+        let updates = profiles.updates.lock().unwrap();
+        let update = updates.last().unwrap();
+        assert_eq!(update.epoch, changed.epoch);
+        assert_eq!(update.unit, changed.unit.as_str());
+        assert_eq!(update.aggregation, changed.aggregation.unwrap().as_str());
+        assert_eq!(update.ring.len(), 1);
+        assert_eq!(update.slope_mb_per_unit, 0.0);
+    }
+}
+
+#[test]
+fn a_late_old_epoch_receipt_releases_its_claim_without_training_the_replacement() {
+    let profiles = Arc::new(FakeProfiles::default());
+    let ledger = ledger_with(100_000, no_margin(), &profiles);
+    let stale = loaded(Some(1000), Some(0));
+    let old = register_item_worker(&ledger, "g/a", 4, &stale).unwrap();
+    push_memory(&stale, 90_000, 0);
+    measured_window(&stale, &old, 4);
+    let outstanding = old.request_grant(8, None, 1, 0).unwrap();
+    let old_id = old.worker_id();
+    let fresh = loaded(Some(1000), Some(0));
+    let changed = CostDimension {
+        epoch: 2,
+        ..item_cost(4)
+    };
+    let new = ledger
+        .register_worker("g/a", changed, &fresh, None)
+        .unwrap();
+    assert!(!ledger.lock().workers[&old_id].grants.is_empty());
+    push_memory(&fresh, 85_000, 0);
+    measured_window(&fresh, &new, 4);
+    let before = ledger.calibration_state("g/a", GPU).unwrap();
+    let writes = profiles.updates.lock().unwrap().len();
+    stale
+        .lock()
+        .unwrap()
+        .record_measurements(vec![measurement(8, 0, 9000)]);
+    outstanding.finish(WindowOutcome::Responded { oom: None });
+    old.note_demand(0);
+    assert!(ledger.lock().workers[&old_id].grants.is_empty());
+    assert_eq!(ledger.calibration_state("g/a", GPU).unwrap(), before);
+    assert_eq!(profiles.updates.lock().unwrap().len(), writes);
+}
+
 /// The shape the calibration store persists: the ratchet anchor, the fit
 /// sample ring and the fit, all serde-able.
 #[test]
@@ -1188,16 +1296,21 @@ fn calibration_state_exports_the_persistable_shape() {
 
 /// A local profile's sample ring gives the seeded fit its intercept, so the
 /// first window after a restart is priced with the fixed part. A shipped
-/// profile carries no ring and prices by its slope until this GPU has fitted.
+/// profile carries no ring and can provide an optional fixed price.
 #[test]
 fn a_local_profiles_ring_restores_the_fits_intercept() {
     let ring = [4u64, 8, 16].map(|units| FitSample {
         units,
         delta_mb: 100 + 10 * units,
     });
-    for (local, intercept_mb, mb) in [(true, 100.0, 325), (false, 0.0, 200)] {
+    for (local, supplied, intercept_mb, mb) in [
+        (true, 385.0, 100.0, 325),
+        (false, 0.0, 0.0, 200),
+        (false, 385.0, 385.0, 682),
+    ] {
         let profiles = Arc::new(FakeProfiles {
             seed: Some(ProfileSeed {
+                intercept_mb: supplied,
                 ring: if local { ring.to_vec() } else { Vec::new() },
                 ..seeded_anchor(16, local)
             }),
@@ -1213,4 +1326,131 @@ fn a_local_profiles_ring_restores_the_fits_intercept() {
         let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
         assert_eq!((token.grant().unit_budget, token.grant().mb), (16, mb));
     }
+}
+
+/// A GPU's RAM guard learns from the first one-, two- and four-item
+/// windows. A short local series must not replace a fit covering the
+/// intended opening before a full device window has run.
+#[test]
+fn item_capped_warmup_preserves_a_wider_shipped_fit() {
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(seeded_anchor(128, false)),
+        ..FakeProfiles::default()
+    });
+    let ledger = ledger_with(100_000, no_margin(), &profiles);
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    push_memory(&handle, 90_000, 0);
+    for (units, peak) in [(1, 150), (2, 200), (4, 400)] {
+        ledger
+            .lock()
+            .workers
+            .get_mut(&admission.worker_id())
+            .unwrap()
+            .item_cap = Some(units as u32);
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert_eq!(token.grant().unit_budget, units);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![measurement(units, 0, peak)]);
+        token.finish(WindowOutcome::Responded { oom: None });
+    }
+    ledger
+        .lock()
+        .workers
+        .get_mut(&admission.worker_id())
+        .unwrap()
+        .item_cap = None;
+    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(token.grant().unit_budget, 128);
+    assert!(token.grant().mb <= 1600, "{:?}", token.grant());
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![measurement(128, 0, 1400)]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    assert!(ledger.lock().calibration[&("g/a".to_owned(), GPU.to_owned())].fit_is_local);
+}
+
+/// A previous deployment left a large intercept. A cheap clean run at
+/// the floor is enough to start measuring the current deployment again.
+#[test]
+fn a_stale_local_intercept_cannot_pin_the_first_batch_forever() {
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(ProfileSeed {
+            ring: [1, 2, 4]
+                .map(|units| FitSample {
+                    units,
+                    delta_mb: 30_000 + 10 * units,
+                })
+                .to_vec(),
+            ..seeded_anchor(128, true)
+        }),
+        ..FakeProfiles::default()
+    });
+    let ledger = ledger_with(36_000, no_margin(), &profiles);
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    push_memory(&handle, 25_000, 0);
+    let next = || admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    let token = next();
+    assert_eq!(token.grant().unit_budget, 1);
+    // Neither an abort nor one unusually cheap reading on its own
+    // justifies throwing out established high-water measurements.
+    drop(token);
+    let token = next();
+    assert_eq!(token.grant().unit_budget, 1);
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![measurement(1, 0, 100)]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    let token = next();
+    assert_eq!(token.grant().unit_budget, 1);
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![measurement(1, 0, 100); 3]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    assert!(
+        profiles
+            .updates
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|update| update.ring.is_empty() || update.ring.len() >= 3)
+    );
+    let next = next();
+    assert_eq!(
+        next.grant().unit_budget,
+        2,
+        "resume from the local measurement"
+    );
+}
+
+#[test]
+fn an_old_metal_intercept_can_be_relearned_without_a_large_trial() {
+    let ledger = mps_ledger();
+    let mut seed = seeded_anchor(128, true);
+    seed.ring = [1, 2, 4]
+        .map(|units| FitSample {
+            units,
+            delta_mb: 30_000 + 10 * units,
+        })
+        .to_vec();
+    let key = ("g/a".to_owned(), MPS_GPU.to_owned());
+    VramLedger::seed_calibration_locked(&mut ledger.lock(), &key, true, Some(seed), "g/a", MPS_GPU);
+    let handle = loaded_mps(Some(36_000));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    push_ram(&handle, 36_000, 64_000, 0, 0);
+    let next = || admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    let token = next();
+    assert_eq!(token.grant().unit_budget, 1);
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![measurement(1, 0, 100); 3]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    assert_eq!(next().grant().unit_budget, 2);
 }

@@ -13,21 +13,29 @@ pub(super) fn persistable_anchor(cal: &ModelCalibration) -> u64 {
 /// The trial cadence as it is stored: the trials in a row that left the
 /// working size in place, and the wait for the next rounded down to whole
 /// [`RETEST_WINDOWS`], so a wait is written once per that many windows.
+/// Trials the shape ceiling held to the smaller size are left out, and the
+/// wait is at most what the rest would have set.
 fn stored_cadence(cal: &ModelCalibration) -> (u32, u32) {
-    (
-        cal.failed_trials,
-        cal.retest_after / RETEST_WINDOWS * RETEST_WINDOWS,
-    )
+    let failed = cal.failed_trials.saturating_sub(cal.shape_held_trials);
+    let wait = match cal.shape_held_trials {
+        0 => cal.retest_after,
+        _ => cal
+            .retest_after
+            .min(RETEST_WINDOWS << failed.saturating_sub(1).min(RETEST_MAX_DOUBLINGS)),
+    };
+    (failed, wait / RETEST_WINDOWS * RETEST_WINDOWS)
 }
 
 impl VramLedger {
     /// Prime a (model, GPU)'s calibration from a matched profile. A profile
-    /// confers the fit always; the anchor (as a seeded claim) and the working
-    /// size when it carries a fit; the sample ring only when local;
-    /// `local_samples` only when local
-    /// with the exact torch string. Runs once per (model, GPU) per run: the
-    /// first attempt sets the flag even without a match, so a reload cannot
-    /// duplicate the ring.
+    /// with a positive slope confers its fit when none is held, its anchor (as
+    /// a seeded claim) and, unless a trial here placed one, its working size.
+    /// The sample ring comes only from a local profile; `local_samples` only
+    /// from a local one with the exact torch string, which on a device with
+    /// private memory also confers the RAM price and, on a discrete GPU, the
+    /// device margin. Runs once per (model, GPU) while the cost identity
+    /// holds. The first attempt sets the flag even without a match, so a
+    /// reload cannot duplicate the ring.
     pub(super) fn seed_calibration_locked(
         state: &mut LedgerState,
         key: &(String, String),
@@ -89,6 +97,13 @@ impl VramLedger {
         }
         // Recompute the price using the live estimator. One size still
         // requires item caps. The new worker supplies its own RSS baseline.
+        if confirms && private_gpu && gpu != cpu::DEVICE_KEY {
+            cal.device_margin = seed.device_margins.get(gpu).copied().filter(|event| {
+                event
+                    .floor()
+                    .is_some_and(|floor| floor <= POOL_MARGIN_MAX_CUDA)
+            });
+        }
         if confirms && private_gpu && cal.ram_samples.is_empty() {
             if let Some(limit) = seed.ram.retry_units {
                 cal.death_cap_units = Some(limit);
@@ -107,9 +122,9 @@ impl VramLedger {
         if adopt_fit {
             cal.fit = Some(FitSnapshot {
                 slope_mb_per_unit: seed.slope_mb_per_unit,
-                // Not stored: read off the local ring, 0 without one.
+                // The measured local ring outranks the portable estimate.
                 intercept_mb: measurements::intercept_at(&seed.ring, seed.slope_mb_per_unit)
-                    .unwrap_or(0.0),
+                    .unwrap_or(seed.intercept_mb),
                 residual_mb: seed.residual_mb,
                 samples: seed.samples,
                 version,
@@ -141,6 +156,7 @@ impl VramLedger {
                 knee: cal.knee_units.filter(|_| cal.knee_is_local),
                 cadence: stored_cadence(cal),
                 ram_retry_units: cal.death_cap_units,
+                device_margin: cal.device_margin,
             });
         }
         tracing::debug!(
@@ -168,6 +184,9 @@ impl VramLedger {
         worker: WorkerId,
     ) -> Option<ProfileUpdate> {
         let entry = state.workers.get(&worker)?;
+        if entry.calibration_retired {
+            return None;
+        }
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         let identity = (
             entry.inference_id.clone(),
@@ -225,7 +244,14 @@ impl VramLedger {
                     limit
                 }
             });
-        let fit_version = cal.fit.map(|fit| fit.version).unwrap_or(0);
+        // A stale local price may be under remeasurement. Until the
+        // replacement is fitted, keep its old slope and ring together
+        // on disk even when an independent RAM update has to be written.
+        let fit_version = cal
+            .fit
+            .map(|fit| fit.version)
+            .or_else(|| before.map(|previous| previous.fit_version))
+            .unwrap_or(0);
         // Only a working size a trial here measured is written; `None` leaves
         // the stored one as it is.
         let knee = cal.knee_units.filter(|_| cal.knee_is_local);
@@ -238,6 +264,7 @@ impl VramLedger {
                 && before.anchor >= anchor
                 && (knee.is_none() || before.knee == knee)
                 && before.ram_retry_units == ram_retry_units
+                && before.device_margin == cal.device_margin
                 && before.cadence == cadence
         }) && !unfinished
             && !ram_changed
@@ -252,12 +279,14 @@ impl VramLedger {
             knee,
             cadence,
             ram_retry_units,
+            device_margin: cal.device_margin,
         });
         let fit = cal.fit.filter(|_| cal.fit_is_local);
         let reason = match before {
             Some(before) if before.fit_version != fit_version => "fit_changed",
             Some(before) if knee.is_some() && before.knee != knee => "knee_changed",
             Some(before) if before.cadence != cadence => "trial_cadence",
+            Some(before) if before.device_margin != cal.device_margin => "device_margin",
             Some(_) if ram_changed => "host_ram",
             Some(before) if before.anchor >= anchor => "trial_unfinished",
             Some(_) => "anchor_advanced",
@@ -285,6 +314,7 @@ impl VramLedger {
             base_method: identity.5,
             dtype_method: identity.6,
             slope_mb_per_unit: fit.map(|fit| fit.slope_mb_per_unit).unwrap_or(0.0),
+            intercept_mb: fit.map_or(0.0, |fit| fit.intercept_mb.max(0.0)),
             residual_mb: fit.map(|fit| fit.residual_mb).unwrap_or(0.0),
             samples: fit.map(|fit| fit.samples).unwrap_or(0),
             knee_units: knee,
@@ -293,18 +323,27 @@ impl VramLedger {
                 retest_after: cadence.1,
             },
             knee_rates: cal.unfinished.clone(),
+            device_margin: cal
+                .device_margin
+                .filter(|event| before.and_then(|p| p.device_margin) != Some(*event))
+                .map(|event| (key.1.clone(), event)),
             ram: RamEvidence {
                 ring: cal.ram_samples.clone(),
                 startup_mb: cal.ram_startup_mb,
                 first_units: cal.ram_first_units,
                 retry_units: ram_retry_units,
             },
+            retired_ram_peaks: std::mem::take(&mut cal.retired_ram_peaks),
             recovered_ram_limit: before
                 .and_then(|old| old.ram_retry_units)
                 .filter(|_| ram_retry_units.is_none()),
             max_units_measured,
             local_samples: cal.local_samples,
-            ring: cal.samples.iter().copied().collect(),
+            ring: if cal.fit.is_none() && fit_version > 0 {
+                Vec::new()
+            } else {
+                cal.samples.iter().copied().collect()
+            },
         })
     }
 

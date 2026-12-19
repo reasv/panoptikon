@@ -9,22 +9,20 @@ fn design_mb_per_unit(entry: &WorkerEntry) -> f64 {
     SEED_BUDGET_MB as f64 / entry.seed_units.max(1) as f64
 }
 
-/// Metal grows its driver pool in steps. The ratio observed at a smaller
-/// batch can be far below the next step. Beyond the largest pool measurement
-/// keep the initial allowance, even if a noisy fit missed the last peak.
+/// A second price line for growth beyond the measured range. Metal
+/// may need a fresh heap there. An early fit on a discrete GPU may
+/// still be biased by a one-time allocation in the smallest batch.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct MetalGrowth {
+struct GrowthFloor {
     measured: u64,
-    // A larger tensor may need a fresh heap even with a large pool.
-    // Cancel the share's free pool credit only for that extrapolation.
-    held_mb: u64,
+    fixed_mb: u64,
     mb_per_unit: f64,
 }
 
-impl MetalGrowth {
+impl GrowthFloor {
     fn cost(self, units: u64) -> f64 {
         if units > self.measured {
-            self.held_mb as f64 + units as f64 * self.mb_per_unit
+            self.fixed_mb as f64 + units as f64 * self.mb_per_unit
         } else {
             0.0
         }
@@ -34,33 +32,51 @@ impl MetalGrowth {
 /// How a batch is priced before the model's cost is fitted: by what its
 /// batches measured on this device, and until one measured growth, by what
 /// its seed was sized for.
-pub(super) struct PreFitPrice {
-    growth: Option<MetalGrowth>,
+pub(super) struct PreFitPrice<'a> {
+    growth: Option<GrowthFloor>,
+    /// CPU resident growth already in the footprint. A GPU pool is
+    /// credited separately, in driver MiB, when splitting headroom.
+    resident_mb: u64,
+    cpu_burst_per_unit: f64,
     /// Pool growth per MiB a batch allocates.
     margin: f64,
     /// `(units, allocated MiB)` of the batch sizes measured, smallest first.
     measured: Vec<(u64, f64)>,
-    /// Allocated MiB each unit past the largest measured size is priced at:
-    /// the rise between the two largest sizes, at least 0, and with one size
-    /// or none the registry's seed budget per seed batch (a design figure,
-    /// exact only for a model whose seed was measured). At 0 a larger batch
-    /// costs what the largest did; the ratchet admits at most twice that batch.
+    /// Full CPU high-water ring, including sizes excluded from the slope.
+    cpu_samples: Option<&'a VecDeque<FitSample>>,
+    /// The rise between the two largest sizes, or the seed's design
+    /// figure with fewer than two sizes. A flat or falling pair can
+    /// price smaller batches but cannot justify free growth.
     per_unit: f64,
+    extra_per_unit: f64,
 }
 
-impl PreFitPrice {
+impl PreFitPrice<'_> {
     /// Two batch sizes of this model measured growth on this device, so
     /// [`Self::per_unit`] is a measured rise, not the design figure.
     pub(super) fn has_measured_rise(&self) -> bool {
         self.measured.len() >= 2
     }
 
-    /// Only shrink a reservation within observed sizes. With one sample
-    /// there is no evidence about the fixed cost of a smaller batch.
-    pub(super) fn measured_cost_mb(&self, units: u64) -> Option<u64> {
+    /// Only shrink a reservation within observed sizes. With one sample a
+    /// shorter queue or item cap can still use the entire measured price.
+    /// Keep a pressure-limited share intact until we see a second size.
+    pub(super) fn measured_cost_mb(&self, units: u64, content_limited: bool) -> Option<u64> {
         let &(largest, _) = self.measured.last()?;
-        (units == largest || (units < largest && self.has_measured_rise()))
-            .then(|| self.cost_mb(units))
+        if units > largest {
+            // A smaller CPU batch may have undercut this size. Do not
+            // project the older price onto new sizes, but its positive
+            // high-water mark can still bound a repeat reservation.
+            let peak = self
+                .cpu_samples?
+                .iter()
+                .find(|sample| sample.units == units && sample.delta_mb > 0)?;
+            return Some(self.charge_mb(units, peak.delta_mb as f64));
+        }
+        if units < largest && !self.has_measured_rise() {
+            return content_limited.then(|| self.cost_mb(largest));
+        }
+        Some(self.cost_mb(units))
     }
 
     /// The price of a batch of `units`, rounded up: the largest measured
@@ -71,21 +87,32 @@ impl PreFitPrice {
         let line = match self.measured.last() {
             Some((largest, allocated)) => {
                 let fewer = units.min(*largest) as f64 / *largest as f64;
-                let line = allocated + (units as f64 - *largest as f64) * self.per_unit;
+                let slope = if units > *largest {
+                    self.extra_per_unit
+                } else {
+                    self.per_unit
+                };
+                let line = allocated + (units as f64 - *largest as f64) * slope;
                 line.max(allocated * fewer)
             }
             None => units as f64 * self.per_unit,
         };
+        self.charge_mb(units, line)
+    }
+
+    fn charge_mb(&self, units: u64, line: f64) -> u64 {
         let at_or_below = self.measured.iter().filter(|(size, _)| *size <= units);
         let allocated = at_or_below.map(|(_, mb)| *mb).fold(line, f64::max);
         let growth = self.growth.map_or(0.0, |g| g.cost(units));
-        (allocated * self.margin).max(growth).ceil() as u64
+        let additional =
+            (allocated - self.resident_mb as f64).max(self.cpu_burst_per_unit * units as f64);
+        (additional * self.margin).max(growth).ceil() as u64
     }
 
-    /// The largest batch of at most `units` that `mb` covers, at least one
-    /// unit. The price never falls as the batch grows.
+    /// The largest batch of at most `units` that `mb` covers, or zero
+    /// if even the first unit does not fit. The price never falls as the batch grows.
     pub(super) fn units(&self, mb: u64, units: u64) -> u64 {
-        let (mut covered, mut over) = (1, units.max(1));
+        let (mut covered, mut over) = (0, units.max(1));
         if self.cost_mb(over) <= mb {
             return over;
         }
@@ -105,16 +132,25 @@ impl PreFitPrice {
 /// pool margin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct FitPrice {
-    growth: Option<MetalGrowth>,
-    /// The part every batch costs whatever its size: the fit's intercept,
-    /// at least 0.
-    pub(super) fixed_mb: f64,
-    pub(super) mb_per_unit: f64,
+    growth: Option<GrowthFloor>,
+    /// The nonnegative intercept less CPU memory already resident.
+    /// May be negative internally when the resident set covers part of
+    /// the slope too. Only the resulting total is floored at zero.
+    fixed_mb: f64,
+    pub(super) fixed_allocated_mb: u64,
+    mb_per_unit: f64,
+    /// Measured temporary allocation, even with the resident credit.
+    cpu_burst_per_unit: f64,
 }
 
 impl FitPrice {
+    pub(super) fn fixed_mb(&self) -> u64 {
+        self.fixed_mb.max(0.0) as u64
+    }
+
     pub(super) fn cost(&self, units: u64) -> f64 {
-        let fitted = self.fixed_mb + units as f64 * self.mb_per_unit;
+        let fitted = (self.fixed_mb + units as f64 * self.mb_per_unit)
+            .max(self.cpu_burst_per_unit * units as f64);
         self.growth.map_or(fitted, |g| fitted.max(g.cost(units)))
     }
 
@@ -128,8 +164,11 @@ impl FitPrice {
         let fitted = ((mb as f64 - self.fixed_mb) / self.mb_per_unit)
             .floor()
             .max(0.0) as u64;
+        if self.cpu_burst_per_unit > 0.0 {
+            return fitted.min((mb as f64 / self.cpu_burst_per_unit).floor() as u64);
+        }
         self.growth.map_or(fitted, |g| {
-            let covered = (mb.saturating_sub(g.held_mb) as f64 / g.mb_per_unit).floor() as u64;
+            let covered = (mb.saturating_sub(g.fixed_mb) as f64 / g.mb_per_unit).floor() as u64;
             fitted.min(covered.max(g.measured))
         })
     }
@@ -155,7 +194,7 @@ impl Side {
 
 /// Initial and maximum pool margins. Metal can reserve nearly four times
 /// its sampled tensor peak. The CPU allocator on the same Mac is separate.
-fn pool_margins(state: &LedgerState, gpu: &str) -> (f64, f64) {
+pub(super) fn pool_margins(state: &LedgerState, gpu: &str) -> (f64, f64) {
     if state.metal_allocator && gpu != cpu::DEVICE_KEY {
         (POOL_MARGIN_MAX_MPS, POOL_MARGIN_MAX_MPS)
     } else {
@@ -253,12 +292,94 @@ impl VramLedger {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Split new RAM across waiting CPU workers and GPU workers with
+    /// measured host costs. Count no worker that already holds a grant.
+    /// Each worker keeps the use of its own resident memory. When only
+    /// CPU workers compete, their normal device split handles it.
+    fn host_share_locked(
+        &self,
+        state: &LedgerState,
+        requesting: &WorkerEntry,
+        headroom: u64,
+    ) -> u64 {
+        // Compare expected new MiB at the working batch size. A pre-fit
+        // CPU worker uses its base as in the device split.
+        let appetite = |entry: &WorkerEntry| -> Option<(u64, u64)> {
+            let anchor = Self::anchor_locked(state, entry);
+            let units = if anchor == 0 {
+                entry.seed_units
+            } else {
+                anchor
+            };
+            let units = units
+                .min(Self::knee_locked(state, entry).unwrap_or(units))
+                .max(1);
+            if entry.gpu == cpu::DEVICE_KEY {
+                return Some(match Self::grant_price_locked(state, entry) {
+                    Some(price) => (price.cost_mb(1), price.cost_mb(units)),
+                    None => (
+                        self.one_unit_appetite_mb_locked(state, entry).ceil() as u64,
+                        self.appetite_mb_locked(state, entry).ceil() as u64,
+                    ),
+                });
+            }
+            if !entry.has_ram_side() {
+                return None;
+            }
+            let cal = cal_locked(state, entry)?;
+            let cost = cal.ram_cost.as_ref()?;
+            let credit = entry.ram_growth_mb().saturating_sub(entry.ram_booked_mb());
+            let startup = if entry.ram_started {
+                0
+            } else {
+                cal.ram_startup_mb
+            };
+            let new_mb = |units| {
+                cost.booking_mb(units)
+                    .saturating_add(startup)
+                    .saturating_sub(credit)
+            };
+            Some((new_mb(1), new_mb(units)))
+        };
+        let Some((floor, wanted)) = appetite(requesting) else {
+            return headroom;
+        };
+        let extra = wanted.saturating_sub(floor).max(1);
+        let mut floors = floor;
+        let mut extras = u128::from(extra);
+        let mut shared = requesting.has_ram_side();
+        for other in state.workers.values() {
+            if std::ptr::eq(other, requesting)
+                || other.pending_requests == 0
+                || !other.grants.is_empty()
+            {
+                continue;
+            }
+            if let Some((minimum, cost)) = appetite(other) {
+                shared |= other.has_ram_side();
+                floors = floors.saturating_add(minimum);
+                extras += u128::from(cost.saturating_sub(minimum).max(1));
+            }
+        }
+        if !shared || (floors == floor && extras == u128::from(extra)) {
+            return headroom;
+        }
+        // Keep one unit each when possible. If even that will not fit,
+        // fund the first caller that can run one. The rest can wait.
+        let remaining = headroom.saturating_sub(floors);
+        let part = (u128::from(remaining) * u128::from(extra))
+            .checked_div(extras)
+            .unwrap_or(0);
+        floor.saturating_add(part as u64).min(headroom)
+    }
+
     /// The largest batch, in units, a GPU replica's host RAM admits, and the
     /// MiB per unit it books at; `None` without a RAM side. The room is the
     /// CPU device's headroom (its cap, reserve and other processes' usage,
     /// net of every booking) plus this replica's own resident growth no
-    /// booking claims. At least one unit; the seed until a batch measured the
-    /// cost, when nothing is booked.
+    /// booking claims. Zero units means the dispatcher must wait. A cold
+    /// worker with positive room targets the seed under a separate item cap
+    /// until a measurement supplies a price.
     pub(super) fn ram_ceiling_locked(
         &self,
         state: &LedgerState,
@@ -267,31 +388,64 @@ impl VramLedger {
         if !entry.has_ram_side() {
             return None;
         }
+        let margin = self.budgets.for_gpu(cpu::DEVICE_KEY).margin_in_force();
+        let headroom = self.overdraft_with_margin_locked(state, cpu::DEVICE_KEY, margin);
         let cal = cal_locked(state, entry);
-        let Some(mut cost) = cal.and_then(|cal| cal.ram_cost) else {
+        let Some(mut cost) = cal.and_then(|cal| cal.ram_cost.clone()) else {
+            // A cold worker has no evidence that one item fits below
+            // the reserve. Do not send all such workers out at once.
             return Some(RamCeiling {
-                units: entry.seed_units.max(1),
+                units: if headroom > 0 { u64::MAX } else { 0 },
+                target: if headroom > 0 {
+                    entry.seed_units.max(1)
+                } else {
+                    1
+                },
                 cost: None,
             });
         };
         // Before its first batch a replica will add start-up memory as well.
         if !entry.ram_started {
-            cost.fixed_mb += cal.map_or(0, |cal| cal.ram_startup_mb) as f64;
+            cost.startup_mb = cal.map_or(0, |cal| cal.ram_startup_mb);
         }
-        let margin = self.budgets.for_gpu(cpu::DEVICE_KEY).margin_in_force();
-        let headroom = self.overdraft_with_margin_locked(state, cpu::DEVICE_KEY, margin);
         let credit = entry.ram_growth_mb().saturating_sub(entry.ram_booked_mb());
         let room = (headroom + i128::from(credit)).max(0) as f64;
+        let share = self.host_share_locked(state, entry, headroom.max(0) as u64);
+        let own = room.min(share.saturating_add(credit) as f64);
         // The first window reuses another worker's measurements. Let its
         // variable cost miss high without spending the host reserve. Keep
         // the booking itself at the observed price, including startup.
         let spendable = if !entry.ram_started && cost.fitted {
-            cost.fixed_mb + (room - cost.fixed_mb).max(0.0) / (1.0 + UNCONFIRMED_MARGIN_BONUS)
+            cost.fixed_cost_mb()
+                + (own - cost.fixed_cost_mb()).max(0.0) / (1.0 + UNCONFIRMED_MARGIN_BONUS)
         } else {
-            room
+            own
+        };
+        let mut target = cost.units_within(spendable);
+        // A stored GPU working size can jump straight from a handful of
+        // cheap pages to hundreds. When a worker retains the pages, the
+        // early growth samples can be only a small fraction of a page's
+        // cost. Allow one seed or a doubling from what actually ran here.
+        // A batch reusing held memory also counts towards that progress,
+        // even though it could not supply a larger peak.
+        if credit > 0 {
+            let measured = cost.measured_units.max(entry.ram_ran_units);
+            target = target.min(
+                entry
+                    .seed_units
+                    .max(measured.saturating_mul(RATCHET_FACTOR)),
+            );
+        }
+        let units = if cost.booking_mb(1) as f64 > room {
+            0
+        } else if entry.unit == CostUnit::Item || (spendable == room && credit == 0) {
+            target
+        } else {
+            cost.units_within(room)
         };
         Some(RamCeiling {
-            units: cost.units_within(spendable),
+            units,
+            target,
             cost: Some(cost),
         })
     }
@@ -304,7 +458,7 @@ impl VramLedger {
     pub(super) fn item_cap_locked(state: &LedgerState, entry: &WorkerEntry) -> Option<u32> {
         let cal = cal_locked(state, entry);
         let cold = entry.item_cap.filter(|_| {
-            cal.and_then(|cal| cal.ram_cost)
+            cal.and_then(|cal| cal.ram_cost.as_ref())
                 .is_none_or(|cost| !cost.fitted)
         });
         let backoff = cal.and_then(|cal| cal.host_backoff).map(|(cap, _)| cap);
@@ -718,17 +872,25 @@ impl VramLedger {
                     .map(|(_, ratio)| *ratio)
             })
             .filter(|ratio| ratio.is_finite())
-            .unwrap_or(initial);
+            .unwrap_or(initial)
+            .clamp(POOL_MARGIN_MIN, maximum);
         let steps = cal.map_or(0, |cal| cal.oom_margin_steps);
+        // Only the correction for a proven shortfall can survive a
+        // restart. Do not compound it with a new process's initial ratio.
+        let floor = cal
+            .and_then(|cal| cal.device_margin)
+            .and_then(DeviceMargin::floor)
+            .unwrap_or(POOL_MARGIN_MIN);
         (observed * OOM_MARGIN_STEP.powi(i32::try_from(steps).unwrap_or(i32::MAX)))
-            .clamp(POOL_MARGIN_MIN, maximum)
+            .max(floor)
+            .min(maximum)
     }
 
     fn metal_growth_locked(
         state: &LedgerState,
         entry: &WorkerEntry,
         slope: f64,
-    ) -> Option<MetalGrowth> {
+    ) -> Option<GrowthFloor> {
         if !state.metal_allocator || entry.gpu == cpu::DEVICE_KEY {
             return None;
         }
@@ -755,25 +917,94 @@ impl VramLedger {
         } else {
             0.0
         };
-        Some(MetalGrowth {
-            held_mb,
+        Some(GrowthFloor {
+            // A larger tensor may need a fresh heap. Cancel the share's
+            // pool credit only beyond the measured range.
+            fixed_mb: held_mb,
             measured,
             mb_per_unit: (slope.max(peak) * POOL_MARGIN_MAX_MPS).max(driver),
         })
     }
 
+    /// One anomalous first measurement affects at least half the
+    /// pairwise slopes until there are five sizes. Before then, when
+    /// growing beyond the largest size, also price the rise between
+    /// the two largest sizes. Never extrapolate it faster than the
+    /// whole cost per unit at the larger size.
+    fn fitted_growth_locked(
+        state: &LedgerState,
+        entry: &WorkerEntry,
+        fit: FitSnapshot,
+        margin: f64,
+    ) -> Option<GrowthFloor> {
+        if entry.gpu == cpu::DEVICE_KEY {
+            return None;
+        }
+        if state.metal_allocator {
+            return Self::metal_growth_locked(state, entry, fit.slope_mb_per_unit);
+        }
+        let cal = cal_locked(state, entry)?;
+        if !cal.fit_is_local || !(MIN_FIT_SAMPLES..5).contains(&cal.samples.len()) {
+            return None;
+        }
+        let samples = cal.samples.iter().filter(|s| s.units > 0 && s.delta_mb > 0);
+        let largest = samples.clone().max_by_key(|s| s.units)?;
+        let prior = samples
+            .filter(|s| s.units < largest.units)
+            .max_by_key(|s| s.units)?;
+        let rise = largest.delta_mb.saturating_sub(prior.delta_mb) as f64
+            / (largest.units - prior.units) as f64;
+        let whole = largest.delta_mb as f64 / largest.units as f64;
+        let slope = rise.min(whole);
+        if slope <= fit.slope_mb_per_unit {
+            return None;
+        }
+        Some(GrowthFloor {
+            measured: largest.units,
+            fixed_mb: ((largest.delta_mb as f64 - largest.units as f64 * slope) * margin).ceil()
+                as u64,
+            mb_per_unit: slope * margin,
+        })
+    }
+
+    /// A CPU process can hold part of a previous batch's allocations
+    /// above the fitted intercept. Only credit that memory after a clean
+    /// batch ran with it already resident and measured its additional
+    /// allocations. An RSS jump alone says nothing about reuse.
+    fn cpu_burst_locked(entry: &WorkerEntry) -> Option<CpuBurst> {
+        entry
+            .cpu_burst
+            .filter(|burst| entry.reserved_mb == Some(burst.resident_mb))
+    }
+
     /// What a grant is priced at: the fit's intercept (at least 0) plus its
     /// allocated-memory slope per unit, both times the pool margin. The
-    /// intercept is measured over the level at load, so what the replica
-    /// holds of it in use ([`WorkerEntry::growth_in_use_mb`], on the CPU
-    /// device) is in its footprint and taken off before the margin. `None`
+    /// whole line is measured over the level at load, so what the replica
+    /// holds in use ([`WorkerEntry::growth_in_use_mb`], on the CPU device)
+    /// is in its footprint and taken off before the margin. `None`
     /// exactly when [`Self::pricing_fit_locked`] is.
     pub(super) fn grant_price_locked(state: &LedgerState, entry: &WorkerEntry) -> Option<FitPrice> {
         let margin = Self::pool_margin_locked(state, entry);
-        Self::pricing_fit_locked(state, entry).map(|fit| FitPrice {
-            growth: Self::metal_growth_locked(state, entry, fit.slope_mb_per_unit),
-            fixed_mb: (fit.intercept_mb - entry.growth_in_use_mb() as f64).max(0.0) * margin,
-            mb_per_unit: fit.slope_mb_per_unit * margin,
+        Self::pricing_fit_locked(state, entry).map(|fit| {
+            let live = entry.live_device_growth_mb.min(entry.pool_growth_mb());
+            let fixed = fit.intercept_mb.max(live as f64) - entry.growth_in_use_mb() as f64;
+            let burst =
+                Self::cpu_burst_locked(entry).filter(|burst| fixed < 0.0 && burst.already_resident);
+            FitPrice {
+                growth: Self::fitted_growth_locked(state, entry, fit, margin),
+                fixed_mb: if burst.is_some() {
+                    fixed
+                } else {
+                    fixed.max(0.0)
+                } * margin,
+                fixed_allocated_mb: if entry.gpu == cpu::DEVICE_KEY {
+                    0
+                } else {
+                    fixed.ceil() as u64
+                },
+                mb_per_unit: fit.slope_mb_per_unit * margin,
+                cpu_burst_per_unit: burst.map_or(0.0, |burst| burst.per_unit_mb * margin),
+            }
         })
     }
 
@@ -828,7 +1059,9 @@ impl VramLedger {
                 .workers
                 .values()
                 .filter(|entry| {
-                    entry.gpu == device || (device == cpu::DEVICE_KEY && entry.has_ram_side())
+                    entry.unit != CostUnit::None
+                        && (entry.gpu == device
+                            || (device == cpu::DEVICE_KEY && entry.has_ram_side()))
                 })
                 .count();
             let loads = state
@@ -842,11 +1075,15 @@ impl VramLedger {
 
     /// [`PreFitPrice`] for this replica's (model, device). A batch that
     /// measured no growth is no measurement, and neither is one that a
-    /// smaller batch has since undercut per unit: a batch's cost per unit
-    /// only rises as it shrinks, so the larger one measured memory that is
-    /// no longer needed.
-    pub(super) fn pre_fit_price_locked(state: &LedgerState, entry: &WorkerEntry) -> PreFitPrice {
-        let samples: Vec<&FitSample> = cal_locked(state, entry)
+    /// smaller batch has since undercut per unit. The larger one may
+    /// include startup overhead. A CPU repeat can use that peak to bound
+    /// its own reservation without projecting it onto larger batches.
+    pub(super) fn pre_fit_price_locked<'a>(
+        state: &'a LedgerState,
+        entry: &WorkerEntry,
+    ) -> PreFitPrice<'a> {
+        let cal = cal_locked(state, entry);
+        let samples: Vec<&FitSample> = cal
             .into_iter()
             .flat_map(|cal| &cal.samples)
             .filter(|sample| sample.units > 0 && sample.delta_mb > 0)
@@ -874,11 +1111,23 @@ impl VramLedger {
             }
             _ => design_mb_per_unit(entry),
         };
+        let burst = Self::cpu_burst_locked(entry).filter(|_| !measured.is_empty());
+        let extra_per_unit = if per_unit > 0.0 {
+            per_unit
+        } else {
+            design_mb_per_unit(entry)
+        };
         PreFitPrice {
-            growth: Self::metal_growth_locked(state, entry, per_unit),
+            growth: Self::metal_growth_locked(state, entry, extra_per_unit),
+            resident_mb: burst.map_or(0, |_| entry.growth_in_use_mb()),
+            cpu_burst_per_unit: burst.map_or(0.0, |burst| burst.per_unit_mb),
             margin: Self::pool_margin_locked(state, entry),
             measured,
+            cpu_samples: cal
+                .filter(|_| entry.gpu == cpu::DEVICE_KEY)
+                .map(|cal| &cal.samples),
             per_unit,
+            extra_per_unit,
         }
     }
 
@@ -908,6 +1157,43 @@ impl VramLedger {
                 && (entry.grants_on(&requesting.gpu) > 0
                     || peers.iter().any(|peer| entry.grants_on(peer) > 0))
         })
+    }
+
+    /// Do not immediately reclaim the entire card from a pre-fit
+    /// neighbour still running an underfunded one-unit window. With only
+    /// one size measured it also needs the next unit to learn its cost.
+    /// A peer's existing grant or pool already funds part of this price.
+    fn joining_room_locked(state: &LedgerState, worker: WorkerId, gpu: &str, pre_fit: bool) -> u64 {
+        state
+            .workers
+            .iter()
+            .filter(|(id, peer)| {
+                **id != worker
+                    && peer.gpu == gpu
+                    && peer.pending_requests > 0
+                    && (peer.grants.is_empty()
+                        || peer
+                            .grants
+                            .values()
+                            .any(|grant| grant.squeezed && grant.unit_budget == 1))
+                    && Self::pricing_fit_locked(state, peer).is_none()
+            })
+            .map(|(_, peer)| {
+                let price = Self::pre_fit_price_locked(state, peer);
+                let units = if matches!(price.measured.as_slice(), [(1, _)]) {
+                    2
+                } else if pre_fit {
+                    // The ordinary pre-fit split already protects other
+                    // cold starts. Only a stuck single size needs more.
+                    return 0;
+                } else {
+                    1
+                };
+                price
+                    .cost_mb(units)
+                    .saturating_sub(peer.reusable_pool_mb().max(peer.grants_mb()))
+            })
+            .fold(0_u64, u64::saturating_add)
     }
 
     /// Contention split among hungry workers (pending requests, no grant
@@ -955,13 +1241,32 @@ impl VramLedger {
             }
         };
         let replicas = Self::replicas_locked(state, &requesting.gpu).max(1);
-        let pre_fit = Self::grant_price_locked(state, requesting).is_none();
+        let fitted = Self::grant_price_locked(state, requesting);
+        let pre_fit = fitted.is_none();
+        // Protect one unit for the requesting worker too. A model with no
+        // pending demand claims nothing from another model's grant.
+        let available = if replicas > 1 && requesting.gpu != cpu::DEVICE_KEY {
+            let own = fitted
+                .map_or_else(
+                    || Self::pre_fit_price_locked(state, requesting).cost_mb(1),
+                    |price| price.cost_mb(1),
+                )
+                .saturating_sub(credit);
+            let joining = Self::joining_room_locked(state, worker, &requesting.gpu, pre_fit);
+            headroom.saturating_sub(joining.min(headroom.saturating_sub(own)))
+        } else {
+            headroom
+        };
+        let available = if requesting.gpu == cpu::DEVICE_KEY {
+            available.min(self.host_share_locked(state, requesting, headroom))
+        } else {
+            available
+        };
         // (equal part, the batch's price beyond what the replica holds).
         let bounds = (pre_fit && replicas > 1).then(|| {
             let cost = Self::pre_fit_price_locked(state, requesting).cost_mb(units);
-            let held = credit.saturating_add(requesting.growth_in_use_mb());
             let part = headroom / replicas;
-            let growth = cost.saturating_sub(held);
+            let growth = cost.saturating_sub(credit);
             // Without a competing reservation an unmeasured replica runs
             // its seed regardless. Only split its price when it can shrink.
             if growth <= part || !Self::neighbour_reserved_locked(state, worker) {
@@ -973,7 +1278,10 @@ impl VramLedger {
                 .workers
                 .iter()
                 .filter(|(id, entry)| {
-                    **id != worker && entry.gpu == requesting.gpu && entry.grants.is_empty()
+                    **id != worker
+                        && entry.unit != CostUnit::None
+                        && entry.gpu == requesting.gpu
+                        && entry.grants.is_empty()
                 })
                 .map(|(_, entry)| {
                     let unit = (design_mb_per_unit(entry) * pool_margins(state, &entry.gpu).0)
@@ -988,7 +1296,7 @@ impl VramLedger {
                 Some((part, cost)) => split.min(part).max(cost),
                 None => split,
             };
-            share.max(floor).min(headroom)
+            share.max(floor).min(available)
         };
         // Sole claimant: the whole headroom is its split, but the floor is
         // still reported for the squeeze test.
@@ -1009,7 +1317,10 @@ impl VramLedger {
         } else {
             headroom / hungry.len() as u64
         };
-        let floor_sum: u64 = hungry.iter().map(|entry| floor_mb(entry)).sum();
+        let floor_sum = hungry
+            .iter()
+            .map(|entry| floor_mb(entry))
+            .fold(0_u64, u64::saturating_add);
         let mut floor = floor_mb(requesting);
         if floor_sum > headroom && floor_sum > 0 {
             floor = ((u128::from(floor) * u128::from(headroom)) / u128::from(floor_sum)) as u64;

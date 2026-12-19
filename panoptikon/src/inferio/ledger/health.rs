@@ -32,6 +32,10 @@ impl VramLedger {
                         let knee = cal.and_then(|cal| cal.knee_units).filter(|knee| *knee > 0);
                         let shape_ceiling = shape_ceiling_for(cal, entry);
                         let pressure_cap = cal.and_then(|cal| cal.pressure_cap);
+                        let budget = Self::budget_locked(state, entry, pressure);
+                        let unit_budget = self
+                            .ram_ceiling_locked(state, entry)
+                            .map_or(budget, |ram| budget.min(ram.packing_limit()));
                         LedgerWorkerHealth {
                             inference_id: entry.inference_id.clone(),
                             footprint_mb: entry.footprint_mb(),
@@ -49,10 +53,18 @@ impl VramLedger {
                             grants_outstanding: entry.grants.len(),
                             grants_mb: entry.grants_mb(),
                             pending_requests: entry.pending_requests,
-                            seed_units: entry.seed_units,
+                            seed_units: if entry.unit == CostUnit::None {
+                                0
+                            } else {
+                                entry.seed_units
+                            },
                             deflation: entry.deflation,
                             clean_windows: entry.clean_windows,
-                            unit_budget: Self::budget_locked(state, entry, pressure),
+                            unit_budget: if entry.unit == CostUnit::None {
+                                0
+                            } else {
+                                unit_budget
+                            },
                             max_units_measured: anchor,
                             knee_units: knee,
                             shape_ceiling_units: shape_ceiling,
@@ -67,7 +79,7 @@ impl VramLedger {
                             effective_margin: self.effective_margin_locked(state, entry),
                             ram_resident_mb: entry.has_ram_side().then(|| entry.ram_resident_mb()),
                             ram_mb_per_unit: cal
-                                .and_then(|cal| cal.ram_cost)
+                                .and_then(|cal| cal.ram_cost.as_ref())
                                 .map(|cost| cost.mb_per_unit),
                             ram_booked_mb: entry.ram_booked_mb(),
                             ram_ceiling_binding: entry.ram_bound,
@@ -118,58 +130,61 @@ impl VramLedger {
     }
 }
 
-/// One GPU's ledger state in `GET /health`.
+/// Admission accounting for a single device in `GET /health`.
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GpuBudgetHealth {
+    /// Ledger key used for device placement and per-device budget settings.
     pub gpu_uuid: String,
+    /// Device name from the host inventory or an admitted worker.
     pub gpu_name: String,
-    /// `"cuda"`, `"rocm"`, `"mps"` or `"cpu"`; a host can list several kinds.
+    /// Backend for this device (`cuda`, `rocm`, `mps` or `cpu`).
     pub device_kind: String,
-    /// Calibration profile key (`sm_120`, `gfx1100`, `apple-m3`, `cpu`); `null`
-    /// until a load report names one.
+    /// Calibration architecture such as `sm_120` or `gfx1100`, absent until known.
     pub gpu_arch: Option<String>,
+    /// Device capacity used by admission, in MiB, including any adopted worker total.
     pub total_mb: u64,
-    /// `max(0, total − free − Σ our footprints)`: what other processes hold.
-    /// On unified memory the footprints of every device sharing the RAM
-    /// count, an APU's only beyond the carve-out it can still use. On a GPU
-    /// that spills to system RAM, while it reads full or our own memory on it
-    /// changed since its last reading, at least its value at the last reading
-    /// that was neither. An APU reports this, the reserve, the limit and the
-    /// headroom from the side that binds: its VRAM and GTT (its own memory
-    /// only) or the RAM behind it.
+    /// Estimated MiB used outside our workers, zero before the first reading.
+    /// Unified devices account for peers using the same RAM. An APU reports
+    /// the more restrictive of device and host memory. A full device that
+    /// can spill to RAM retains a floor from the last reading before it filled.
     pub external_mb: u64,
-    /// False when no free reading exists yet and `external_mb` is assumed 0.
+    /// Whether a free-memory reading was available to estimate external usage.
     pub external_known: bool,
-    /// Source of the freshest free reading: `"nvml"`, `"torch"`,
-    /// `"nvidia-smi"` or `"amdgpu-sysfs"`.
+    /// Source of the current reading, e.g. `nvml`, `torch`, `amdgpu-sysfs`,
+    /// `mps` or `ram`. Absent until the first reading.
     pub external_source: Option<String>,
+    /// Milliseconds since the reading or its latest adjustment for a worker's
+    /// footprint change. Absent before the first reading.
     pub external_sample_age_ms: Option<u64>,
-    /// Admission budget after reserving space within both the configured
-    /// partition and physical memory. External usage and RAM-domain peers
-    /// reduce physical room. An APU can still use its dedicated carve-out.
+    /// Admission budget in MiB after the configured cap, reserve, external
+    /// usage and claims from peers sharing host RAM.
     pub limit_mb: u64,
     /// Reserve for whichever limit binds, in MiB.
     pub reserve_mb: u64,
-    /// `"user_margin"` (configured, uncapped), `"capped_default"` (default
-    /// fraction, clamped), `"gpu_floor"` (3 % of the card, at most 1 GiB,
-    /// where the default fraction gives less; not on Apple Silicon),
-    /// `"flat_default"` (the cap itself, on a CUDA GPU that spills to system
-    /// RAM) or `"ram_floor"` (the minimum on the CPU device, an APU and Apple
-    /// Silicon: a tenth of RAM, at most 16 GiB, at least 2 GiB or a quarter
-    /// of RAM).
+    /// Rule that set the reserve. `user_margin` is configured, `capped_default`
+    /// and `flat_default` are device defaults, and `gpu_floor` and `ram_floor`
+    /// are minimum reserves for the corresponding kind of memory.
     pub reserve_rule: String,
-    /// `limit_mb − charges_mb − load_reservations_mb`.
+    /// Remaining MiB after worker charges and in-flight loads, floored at zero.
     pub headroom_mb: u64,
-    /// `Σ` per-worker `footprint + max(0, grants − pool growth)`; what
-    /// `headroom_mb` subtracts. On the CPU device it includes GPU replicas'
-    /// resident sets and RAM bookings, as `footprints_mb` and `grants_mb` do.
+    /// Worker charges in MiB, including outstanding reservations beyond
+    /// reusable memory. The CPU device also accounts for GPU workers' host RAM.
     pub charges_mb: u64,
+    /// MiB currently held by workers. On the CPU device this includes the
+    /// observed resident sets of GPU workers that book host RAM.
     pub footprints_mb: u64,
+    /// MiB reserved for loads in progress, including host staging on the CPU device.
     pub load_reservations_mb: u64,
+    /// MiB reserved for outstanding windows, including GPU workers' host
+    /// bookings on the CPU device. Reusable memory can overlap this figure.
     pub grants_mb: u64,
+    /// Number of outstanding windows belonging to workers on this device.
     pub grants_outstanding: usize,
+    /// Device reserve fraction before any model-specific widening or minimum.
     pub margin: f64,
+    /// Configured fraction of capacity available to admission, absent if uncapped.
     pub cap_fraction: Option<f64>,
+    /// Resident workers assigned to this device, ordered by model ID.
     pub workers: Vec<LedgerWorkerHealth>,
 }
 
@@ -186,47 +201,55 @@ pub(crate) fn publish_adopted_totals(gpus: &mut [super::gpu::GpuInfo], vram: &[G
 /// One resident replica's ledger state.
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LedgerWorkerHealth {
+    /// Model ID of this replica, including its registry group.
     pub inference_id: String,
-    /// `base + max(0, reserved − reserved_at_load)`: this resident's footprint.
+    /// Current footprint in MiB, including pool growth above its load level.
     pub footprint_mb: u64,
-    /// `footprint + max(0, grants − pool growth)`: this replica's charge now.
-    /// On the CPU device `footprint + grants`.
+    /// MiB charged to the device for this replica, including the portion of
+    /// grants beyond its reusable pool. CPU grants reserve new memory.
     pub charge_mb: u64,
+    /// Device memory in MiB attributed to this load, absent if unmeasured.
     pub base_mb: Option<u64>,
-    /// The allocator pool at load and now; on the CPU device the replica's
-    /// resident set.
+    /// Allocator pool at load in MiB, or CPU resident set. Absent if unknown.
     pub reserved_at_load_mb: Option<u64>,
+    /// Latest allocator pool in MiB, or CPU resident set. Absent if unknown.
     pub reserved_mb: Option<u64>,
-    /// Allocator retries in the last window that reported them, and the total.
-    /// Absent off CUDA; absent is not zero.
+    /// Allocation retries in the last window reporting a count. Absent without telemetry.
     pub alloc_retries_last_window: Option<u64>,
+    /// Total reported allocation retries for this replica. Absent without telemetry.
     pub alloc_retries_total: Option<u64>,
-    /// Trims that freed memory, and the last one's MiB and `empty_cache()`
-    /// time. Absent off CUDA and MPS.
+    /// Trims that released memory. Absent until a worker reports a release amount.
     pub pool_releases: Option<u64>,
+    /// MiB released by the latest measured trim, absent before one was measured.
     pub last_release_mb: Option<u64>,
+    /// Milliseconds spent releasing the pool, absent if no timing was reported.
     pub last_release_ms: Option<f64>,
-    /// The first batch after a host-requested release: MiB the pool grew back,
-    /// and that batch's whole duration.
+    /// MiB regained by the pool on the first batch after a requested trim,
+    /// absent until measured.
     pub last_regrow_mb: Option<u64>,
+    /// Whole duration of that batch in milliseconds, absent if unreported.
     pub last_regrow_batch_ms: Option<f64>,
+    /// Number of windows holding a grant for this replica.
     pub grants_outstanding: usize,
+    /// MiB reserved on this device by this replica's outstanding windows.
     pub grants_mb: u64,
-    /// Demand signal behind the contention split.
+    /// Latest count of requests awaiting or receiving service, used to share room.
     pub pending_requests: usize,
+    /// Initial batch size before calibration, zero for a resident-only model.
     pub seed_units: u64,
     /// Halvings currently applied by OOM / throughput-collapse deflation.
     pub deflation: u32,
-    /// Consecutive clean windows since the last negative sample.
+    /// Clean windows since the last negative sample or deflation repayment.
     pub clean_windows: u32,
-    /// The unit budget as of this snapshot: the batch size under the ratchet,
-    /// at most the working size while macOS reports memory pressure.
+    /// Batch target under the ratchet, memory pressure and host RAM ceiling
+    /// at this snapshot. Zero for a resident-only model. Queue contents
+    /// and device sharing can lower the target.
     pub unit_budget: u64,
-    /// Ratchet anchor: largest locally measured clean priced batch.
+    /// Largest clean batch in model cost units, possibly seeded from a
+    /// matching profile. Zero before any size is known.
     pub max_units_measured: u64,
-    /// The working batch size: the smallest whose rate measured within 5 %
-    /// of the best, or the size this replica opened at until a trial has
-    /// measured the sizes next to it.
+    /// Working batch size in model cost units, seeded or learned. Absent
+    /// until a working size is chosen.
     pub knee_units: Option<u64>,
     /// A trial on this machine measured the sizes next to `knee_units` and
     /// moved to it or left it in place, in this run or the one that stored
@@ -239,8 +262,9 @@ pub struct LedgerWorkerHealth {
     pub retest_after_windows: u32,
     /// Shape ceiling from `index_limit` clamps: caps `unit_budget`; runtime-only.
     pub shape_ceiling_units: Option<u64>,
-    /// Temporary limit after a likely memory kill. Starts at half the lost
-    /// budget, then doubles for two clean windows before it is removed.
+    /// Temporary limit in model units after a likely memory kill. A lost
+    /// multi-item batch halves the attempted size, or the grant if unknown.
+    /// Two full clean windows at the retry size lift the limit.
     pub death_cap_units: Option<u64>,
     /// The batch a macOS paging episode left: caps `unit_budget` until clean
     /// full windows double it back to the batch size admitted at normal
@@ -257,27 +281,35 @@ pub struct LedgerWorkerHealth {
     pub local_samples: u32,
     /// The GPU's margin, widened while the fit is unconfirmed or scattered.
     pub effective_margin: f64,
-    /// A GPU replica's host RAM, booked on the CPU device: its resident set
-    /// (absent when its RAM is not booked), the MiB per unit its grants book
-    /// (absent until a batch measured it), what its outstanding grants hold
-    /// booked, and whether host RAM capped its last grant.
+    /// Latest worker or host reading of the replica's resident set in MiB.
+    /// Absent when there is no separate host RAM booking.
     pub ram_resident_mb: Option<u64>,
+    /// Estimated host MiB per model cost unit, from this run or a matching
+    /// local profile. Absent until measured. Fixed costs and conservative
+    /// extrapolation can increase a booking beyond this rate.
     pub ram_mb_per_unit: Option<f64>,
+    /// Host MiB booked by outstanding windows, including reusable resident growth.
     pub ram_booked_mb: u64,
+    /// Whether host RAM or a host allocation failure constrained the last grant.
     pub ram_ceiling_binding: bool,
+    /// Device cost fit, measured or seeded from a profile. Absent until available.
     pub fit: Option<FitHealth>,
 }
 
 /// The fitted cost model in `GET /health`.
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct FitHealth {
+    /// Estimated additional device MiB per model cost unit.
     pub slope_mb_per_unit: f64,
+    /// Fitted fixed cost in MiB. A live allocation can raise this floor.
     pub intercept_mb: f64,
+    /// Median absolute fit error in MiB.
     pub residual_mb: f64,
+    /// Number of measured batch sizes behind this fit, including a seeded fit.
     pub samples: usize,
-    /// Observed reserved/allocated ratio, raised a tenth (three times at
-    /// most) by out-of-memory windows at the limit of the device's room; a
-    /// grant is `(max(0, intercept) + slope × units) × pool_margin`.
-    /// Runtime-only.
+    /// Current multiplier from allocated to reserved memory. A room-sized
+    /// allocation failure may raise it by ten percent, up to three steps
+    /// per run. A recent local failure on this card can set a temporary
+    /// floor across restarts.
     pub pool_margin: f64,
 }

@@ -27,7 +27,7 @@ use crate::log_throttle::LogThrottle;
 #[derive(Debug, Clone)]
 pub(crate) enum InferenceFile {
     Path(PathBuf),
-    Bytes(Vec<u8>),
+    Bytes(axum::body::Bytes),
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +168,7 @@ pub(crate) struct InferenceFailure {
     /// 0 when there was no response ([`TRANSPORT_KIND`]).
     pub status: u16,
     pub kind: Option<String>,
-    /// `detail.message`, a string `detail`, or the raw body.
+    /// A local explanation, `detail.message` or a string `detail`.
     pub message: String,
     pub model: Option<String>,
     pub last_error: Option<String>,
@@ -193,12 +193,33 @@ impl InferenceFailure {
             retry_after_secs: retry_after,
             transport: None,
         };
+        if status == reqwest::StatusCode::FORBIDDEN {
+            // Gateways and foreign proxies can echo the request or send HTML.
+            // Only our fixed explanations are safe to keep in job history.
+            let parsed = serde_json::from_str::<Value>(body).ok();
+            let reason = parsed
+                .as_ref()
+                .and_then(|v| v.get("reason"))
+                .and_then(Value::as_str);
+            failure.message = match reason {
+                Some("no_policy") => "no policy matched this listener and host. Check the inference server's host and listener policy",
+                Some("ruleset_denied") => "the matched policy's ruleset does not allow this inference route. Check the inference server's ruleset",
+                _ => "check its host/endpoint policy, or any proxy in front of it",
+            }.to_string();
+            return failure;
+        }
         if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
             failure.kind = Some(GATEWAY_TIMEOUT_KIND.to_owned());
             failure.message = GATEWAY_TIMEOUT_REASON.to_owned();
             return failure;
         }
-        failure.message = body.trim().to_owned();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            failure.message = "The inference server or proxy is rate limiting requests. Retry later or check the request rate limit.".to_owned();
+            return failure;
+        }
+        // A proxy can return an HTML error page containing the request or
+        // internal addresses. Keep only the server's structured diagnostics.
+        failure.message = status.canonical_reason().unwrap_or_default().to_owned();
         let Ok(parsed) = serde_json::from_str::<Value>(body) else {
             return failure;
         };
@@ -406,10 +427,10 @@ pub(crate) const INFERENCE_CONNECTION_LANES: usize = 64;
 /// Streams per lane before the next is recruited; below common server limits.
 const H2_STREAMS_PER_CONNECTION: usize = 64;
 
-/// The floor of the h2c concurrency gate, and the fixed HTTP/1.1 gate.
+/// Initial and minimum concurrency, subject to the HTTP/1.1 descriptor limit.
 pub(crate) const INFERENCE_MAX_CONCURRENT_REQUESTS: usize = 4 * H2_STREAMS_PER_CONNECTION;
 
-/// The ceiling of the h2c gate.
+/// The ceiling of both gates before descriptor limits.
 pub(crate) const INFERENCE_MAX_CONCURRENT_STREAMS: usize =
     INFERENCE_CONNECTION_LANES * H2_STREAMS_PER_CONNECTION;
 
@@ -420,12 +441,101 @@ struct Lane {
     in_flight: AtomicUsize,
 }
 
-/// The h2c gate's target and the shrink not yet applied: a shrink withholds
-/// permits as they come back.
+/// Keep descriptors available for databases, listeners, worker pipes and
+/// logs. A local HTTP/1.1 request uses both ends of a loopback connection.
+pub(crate) const FD_RESERVE: usize = 256;
+pub(crate) const FDS_PER_IN_FLIGHT_ITEM: usize = 2;
+
+pub(crate) fn http1_request_capacity(soft_nofile: u64) -> usize {
+    let budget = usize::try_from(soft_nofile).unwrap_or(usize::MAX);
+    budget.saturating_sub(FD_RESERVE) / FDS_PER_IN_FLIGHT_ITEM
+}
+
+/// A gate per transport. A shrink retires permits as they return, so permits
+/// in existence equal the target plus the still-pending shrink.
+#[derive(Debug)]
+struct RequestGate {
+    permits: Arc<tokio::sync::Semaphore>,
+    ceiling: usize,
+    state: std::sync::Mutex<GateState>,
+}
+
 #[derive(Debug)]
 struct GateState {
     target: usize,
     pending_shrink: usize,
+}
+
+impl RequestGate {
+    fn new(ceiling: usize) -> Self {
+        let ceiling = ceiling.clamp(1, INFERENCE_MAX_CONCURRENT_STREAMS);
+        let target = INFERENCE_MAX_CONCURRENT_REQUESTS.min(ceiling);
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(target)),
+            ceiling,
+            state: std::sync::Mutex::new(GateState {
+                target,
+                pending_shrink: 0,
+            }),
+        }
+    }
+
+    fn snapshot(&self) -> (usize, usize) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let in_flight =
+            (state.target + state.pending_shrink).saturating_sub(self.permits.available_permits());
+        (state.target, in_flight)
+    }
+
+    /// Follow the endpoint's desired-in-flight figure, clamped to the gate's
+    /// floor and ceiling. Items used as requests only over-provisions permits.
+    fn set_in_flight_target(&self, requests: u64) {
+        let wanted = usize::try_from(requests).unwrap_or(usize::MAX).clamp(
+            INFERENCE_MAX_CONCURRENT_REQUESTS.min(self.ceiling),
+            self.ceiling,
+        );
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match wanted.cmp(&state.target) {
+            std::cmp::Ordering::Greater => {
+                let grow = wanted - state.target;
+                // Growth first cancels a pending shrink.
+                let cancelled = state.pending_shrink.min(grow);
+                state.pending_shrink -= cancelled;
+                if grow > cancelled {
+                    self.permits.add_permits(grow - cancelled);
+                }
+                state.target = wanted;
+            }
+            std::cmp::Ordering::Less => {
+                state.pending_shrink += state.target - wanted;
+                state.target = wanted;
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        let removed = self.permits.forget_permits(state.pending_shrink);
+        state.pending_shrink -= removed;
+    }
+
+    /// Return a permit, retiring it while a shrink is pending (`Semaphore`
+    /// hands a released permit straight to a waiter).
+    fn release(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pending_shrink > 0 {
+            state.pending_shrink -= 1;
+            permit.forget();
+        } else {
+            drop(permit);
+        }
+    }
 }
 
 /// When health checks start and how long one may take. One starts at most
@@ -466,6 +576,9 @@ struct HealthChecks {
     /// Written only by the check task.
     verdict: tokio::sync::watch::Sender<Verdict>,
     state: std::sync::Mutex<HealthCheckState>,
+    /// Successful request heads. A proxy can queue the probe even while
+    /// regular requests are passing through to the inference server.
+    answers: AtomicUsize,
 }
 
 /// The health checks' own clients, sharing no connection or stream limit with
@@ -525,6 +638,30 @@ impl std::fmt::Display for PeerFrozen {
 
 impl std::error::Error for PeerFrozen {}
 
+impl PeerFrozen {
+    fn predict_error(self, phase: TransportPhase) -> anyhow::Error {
+        let failure = InferenceFailure::transport(phase, "timeout", self.to_string());
+        anyhow::Error::new(self)
+            .context(failure)
+            .context("inference predict request failed")
+    }
+}
+
+/// Clear the single-checker flag even if the task is dropped before its first
+/// poll or panics. The normal exit disarms this under the state lock.
+struct RunningChecks {
+    endpoint: Arc<EndpointRuntime>,
+    armed: bool,
+}
+
+impl Drop for RunningChecks {
+    fn drop(&mut self) {
+        if self.armed {
+            self.endpoint.health_checks.lock().running = false;
+        }
+    }
+}
+
 /// One endpoint's clients, lanes and state, shared per base URL.
 #[derive(Debug)]
 struct EndpointRuntime {
@@ -544,11 +681,8 @@ struct EndpointRuntime {
     /// Probes finished and the last verdict, memoized or not, so a caller that
     /// waited out a probe takes its answer.
     last_probe: std::sync::Mutex<(u64, Transport)>,
-    /// Resized by [`Self::set_in_flight_target`].
-    h2_gate: Arc<tokio::sync::Semaphore>,
-    h2_gate_state: std::sync::Mutex<GateState>,
-    /// Fixed: under HTTP/1.1 a request is a socket.
-    h1_gate: Arc<tokio::sync::Semaphore>,
+    h2_gate: RequestGate,
+    h1_gate: RequestGate,
     probe_log: LogThrottle,
     predict_log: LogThrottle,
     stall_log: LogThrottle,
@@ -611,76 +745,15 @@ impl EndpointRuntime {
         best
     }
 
-    /// Follow the endpoint's desired-in-flight figure, clamped to the gate's
-    /// floor and ceiling. Items used as requests only over-provisions permits.
-    fn set_in_flight_target(&self, requests: u64) {
-        let wanted = usize::try_from(requests).unwrap_or(usize::MAX).clamp(
-            INFERENCE_MAX_CONCURRENT_REQUESTS,
-            INFERENCE_MAX_CONCURRENT_STREAMS,
-        );
-        let mut state = self
-            .h2_gate_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match wanted.cmp(&state.target) {
-            std::cmp::Ordering::Greater => {
-                let grow = wanted - state.target;
-                // Growth first cancels a pending shrink.
-                let cancelled = state.pending_shrink.min(grow);
-                state.pending_shrink -= cancelled;
-                if grow > cancelled {
-                    self.h2_gate.add_permits(grow - cancelled);
-                }
-                state.target = wanted;
-            }
-            std::cmp::Ordering::Less => {
-                state.pending_shrink += state.target - wanted;
-                state.target = wanted;
-            }
-            std::cmp::Ordering::Equal => {}
-        }
-        let removed = self.h2_gate.forget_permits(state.pending_shrink);
-        state.pending_shrink -= removed;
-    }
-
-    /// Return a permit, retiring it while a shrink is pending (`Semaphore`
-    /// hands a released permit straight to a waiter).
-    fn release_h2_permit(&self, permit: tokio::sync::OwnedSemaphorePermit) {
-        let mut state = self
-            .h2_gate_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.pending_shrink > 0 {
-            state.pending_shrink -= 1;
-            permit.forget();
-        } else {
-            drop(permit);
+    fn gate(&self, transport: Option<Transport>) -> &RequestGate {
+        match transport {
+            Some(Transport::Http11) => &self.h1_gate,
+            _ => &self.h2_gate,
         }
     }
 
     fn gate_snapshot(&self, transport: Option<Transport>) -> (usize, usize) {
-        match transport {
-            Some(Transport::Http11) => (
-                INFERENCE_MAX_CONCURRENT_REQUESTS,
-                INFERENCE_MAX_CONCURRENT_REQUESTS.saturating_sub(self.h1_gate.available_permits()),
-            ),
-            _ => {
-                // Permits in existence are `target + pending_shrink`.
-                let (target, pending) = {
-                    let state = self
-                        .h2_gate_state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    (state.target, state.pending_shrink)
-                };
-                (
-                    target,
-                    target
-                        .saturating_add(pending)
-                        .saturating_sub(self.h2_gate.available_permits()),
-                )
-            }
-        }
+        self.gate(transport).snapshot()
     }
 
     fn health(&self, base_url: &str) -> InferenceTransportHealth {
@@ -751,7 +824,7 @@ struct EndpointLease {
     endpoint: Arc<EndpointRuntime>,
     lane: Option<usize>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    multiplexed: bool,
+    transport: Transport,
 }
 
 impl Drop for EndpointLease {
@@ -760,11 +833,7 @@ impl Drop for EndpointLease {
             self.endpoint.h2[lane].in_flight.fetch_sub(1, Relaxed);
         }
         if let Some(permit) = self.permit.take() {
-            if self.multiplexed {
-                self.endpoint.release_h2_permit(permit);
-            } else {
-                drop(permit);
-            }
+            self.endpoint.gate(Some(self.transport)).release(permit);
         }
     }
 }
@@ -802,7 +871,9 @@ impl RetryableStrategy for InferenceRetryStrategy {
 
 /// Whether an endpoint is reached over TLS, where ALPN picks the version.
 fn is_tls_endpoint(base_url: &str) -> bool {
-    base_url.len() >= 8 && base_url[..8].eq_ignore_ascii_case("https://")
+    base_url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
 }
 
 /// How an endpoint's h2 lanes are built: prior knowledge in the clear and over
@@ -907,16 +978,8 @@ fn endpoint_runtime(base_url: &str, checks: HealthCheckTiming) -> Result<Arc<End
         announced: std::sync::Mutex::new(None),
         probe_lock: tokio::sync::Mutex::new(()),
         last_probe: std::sync::Mutex::new((0, Transport::Http11)),
-        h2_gate: Arc::new(tokio::sync::Semaphore::new(
-            INFERENCE_MAX_CONCURRENT_REQUESTS,
-        )),
-        h2_gate_state: std::sync::Mutex::new(GateState {
-            target: INFERENCE_MAX_CONCURRENT_REQUESTS,
-            pending_shrink: 0,
-        }),
-        h1_gate: Arc::new(tokio::sync::Semaphore::new(
-            INFERENCE_MAX_CONCURRENT_REQUESTS,
-        )),
+        h2_gate: RequestGate::new(INFERENCE_MAX_CONCURRENT_STREAMS),
+        h1_gate: RequestGate::new(http1_request_capacity(crate::rlimit::soft_nofile_limit())),
         probe_log: LogThrottle::new(
             format!("could not reach the inference endpoint {base_url}"),
             tracing::Level::WARN,
@@ -934,6 +997,7 @@ fn endpoint_runtime(base_url: &str, checks: HealthCheckTiming) -> Result<Arc<End
             clients: OnceLock::new(),
             verdict: tokio::sync::watch::Sender::new(Verdict::default()),
             state: std::sync::Mutex::new(HealthCheckState::default()),
+            answers: AtomicUsize::new(0),
         },
     });
     guard.insert(base_url.to_string(), Arc::clone(&runtime));
@@ -985,16 +1049,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROVISIONAL_MEMO_TTL: Duration = Duration::from_secs(60);
 /// An h2 lane with a request open pings its peer after this long without a
 /// frame from it.
-const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
-/// How long a ping may go unanswered before the connection is closed and its
-/// requests fail. Pings bound how long a peer may be silent, not how long a
-/// batch may take: a working peer answers them while it infers.
-const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+/// The timer starts when hyper requests the ping. It must still get past the
+/// current DATA frame (see [`predict_part`]) and the TCP send queue. A full
+/// 4 MiB queue at 1.5 Mbit/s takes over 22 seconds to clear.
+const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A predict with no response head is logged after this long, and again each
 /// time the wait doubles; it is cut off only if the peer is declared frozen.
-const STALL_WARN_AFTER: Duration = Duration::from_secs(120);
+const STALL_WARN_AFTER: Duration = Duration::from_secs(480);
 /// A frozen server is declared after 30 + 2 × 10 = 50 s, the keep-alive's
-/// own bound (30 + 20 s). `/health` reads in-memory state and touches no
+/// own bound (20 + 30 s). `/health` reads in-memory state and touches no
 /// model, so a server that is alive answers it in well under 10 s however
 /// busy; only the path to it (this process, a proxy) can be slower.
 const HEALTH_CHECKS: HealthCheckTiming = HealthCheckTiming {
@@ -1087,7 +1151,7 @@ impl InferenceApiClient {
             connection_lanes = transport
                 .is_multiplexed()
                 .then_some(INFERENCE_CONNECTION_LANES),
-            max_concurrent = INFERENCE_MAX_CONCURRENT_REQUESTS,
+            max_concurrent = self.endpoint.gate_snapshot(Some(transport)).0,
             "inference transport chosen"
         );
     }
@@ -1249,7 +1313,19 @@ impl InferenceApiClient {
         {
             self.forget_transport().await;
         }
-        result.context(context)
+        let response = result.context(context)?;
+        self.note_answer(&response);
+        Ok(response)
+    }
+
+    fn note_answer(&self, response: &reqwest::Response) {
+        if response.status().is_success() {
+            self.endpoint.health_checks.answers.fetch_add(1, Relaxed);
+        }
+    }
+
+    async fn checked_json_response(&self, response: reqwest::Response) -> Result<Value> {
+        self.until_answered(parse_json_response(response)).await?
     }
 
     /// Awaits `send` unless the server is declared frozen, before or while it
@@ -1258,18 +1334,10 @@ impl InferenceApiClient {
     /// a check awaits its verdict and the others fail at once.
     async fn until_answered<T>(&self, send: impl Future<Output = T>) -> Result<T, PeerFrozen> {
         let checks = &self.endpoint.health_checks;
-        let mut verdict = checks.verdict.subscribe();
-        let seen = *verdict.borrow_and_update();
-        if seen.frozen_since.is_some() {
-            if !self.start_health_checks() {
-                return Err(PeerFrozen);
-            }
-            // A check records its verdict within its deadline.
-            let next = verdict.wait_for(|now| now.checks > seen.checks).await;
-            if !next.is_ok_and(|now| now.frozen_since.is_none()) {
-                return Err(PeerFrozen);
-            }
+        if self.frozen_after_recheck().await.is_some() {
+            return Err(PeerFrozen);
         }
+        let mut verdict = checks.verdict.subscribe();
         let stall = async {
             tokio::time::sleep(checks.timing.after).await;
             checks.lock().stalled += 1;
@@ -1278,21 +1346,33 @@ impl InferenceApiClient {
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            output = send => Ok(output),
+            biased;
             Ok(_) = verdict.wait_for(|now| now.frozen_since.is_some()) => Err(PeerFrozen),
+            output = send => Ok(output),
             () = stall => unreachable!("never completes"),
         }
     }
 
-    /// When the server was declared frozen, `None` while it answers. While it
-    /// is frozen, also starts a health check unless one runs, so asking again
-    /// finds the server once it answers.
-    pub(crate) fn recheck_if_frozen(&self) -> Option<chrono::DateTime<chrono::Local>> {
-        let since = self.endpoint.health_checks.verdict.borrow().frozen_since;
-        if since.is_some() {
-            self.start_health_checks();
+    /// The caller that starts a check waits for its verdict. Concurrent
+    /// callers fail fast while the endpoint is known to be frozen.
+    pub(crate) async fn frozen_after_recheck(&self) -> Option<chrono::DateTime<chrono::Local>> {
+        let checks = &self.endpoint.health_checks;
+        let mut verdict = checks.verdict.subscribe();
+        let seen = *verdict.borrow_and_update();
+        let since = seen.frozen_since?;
+        if !self.start_health_checks() {
+            return Some(since);
         }
-        since
+        // A dropped checker cannot leave the waiter stuck.
+        match tokio::time::timeout(
+            checks.timing.timeout,
+            verdict.wait_for(|now| now.checks > seen.checks),
+        )
+        .await
+        {
+            Ok(Ok(now)) => now.frozen_since,
+            _ => Some(since),
+        }
     }
 
     /// The deadline of one health check.
@@ -1301,7 +1381,7 @@ impl InferenceApiClient {
     }
 
     /// Starts the check task unless it runs; whether this call started it.
-    fn start_health_checks(&self) -> bool {
+    pub(crate) fn start_health_checks(&self) -> bool {
         {
             let mut state = self.endpoint.health_checks.lock();
             if state.running {
@@ -1310,7 +1390,15 @@ impl InferenceApiClient {
             state.running = true;
         }
         let client = self.clone();
-        tokio::spawn(async move { client.run_health_checks().await });
+        let running = RunningChecks {
+            endpoint: Arc::clone(&self.endpoint),
+            armed: true,
+        };
+        tokio::spawn(async move {
+            client
+                .run_health_checks(running, || client.health_check())
+                .await
+        });
         true
     }
 
@@ -1318,12 +1406,24 @@ impl InferenceApiClient {
     /// stalled. The [`HEALTH_CHECK_MISSES`]th miss in a row declares it frozen
     /// and an answer clears that, each change logged once. A task of its own,
     /// so a verdict outlives the request that asked for it.
-    async fn run_health_checks(&self) {
+    async fn run_health_checks<Fut>(
+        &self,
+        mut running: RunningChecks,
+        mut probe: impl FnMut() -> Fut,
+    ) where
+        Fut: Future<Output = std::result::Result<(), String>>,
+    {
         let checks = &self.endpoint.health_checks;
+        let mut answers = checks.answers.load(Relaxed);
         let mut misses = 0;
         loop {
             let started = tokio::time::Instant::now();
-            let answer = self.health_check().await;
+            let mut answer = probe().await;
+            let now = checks.answers.load(Relaxed);
+            if now != answers {
+                answer = Ok(());
+                answers = now;
+            }
             misses = if answer.is_ok() { 0 } else { misses + 1 };
             let mut was_frozen = false;
             checks.verdict.send_modify(|verdict| {
@@ -1348,8 +1448,12 @@ impl InferenceApiClient {
             }
             tokio::time::sleep_until(started + checks.timing.timeout).await;
             let mut state = checks.lock();
-            if state.stalled == 0 {
+            // Finish a run of misses even if keep-alive expired the last
+            // request. Otherwise a retry starts the 30 + 2 × 10 s wait over.
+            let undecided = !was_frozen && (1..HEALTH_CHECK_MISSES).contains(&misses);
+            if state.stalled == 0 && !undecided {
                 state.running = false;
+                running.armed = false;
                 return;
             }
         }
@@ -1380,6 +1484,17 @@ impl InferenceApiClient {
             Ok(response) if matches!(response.status().as_u16(), 502..=504) => {
                 Err(format!("answered {}", response.status()))
             }
+            Ok(mut response) if response.status().is_success() => {
+                // A gateway may have sent just the headers. The request's
+                // timeout covers the body too. Drain it without buffering it.
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return Ok(()),
+                        Err(err) => return Err(error_chain(&err)),
+                    }
+                }
+            }
             Err(err) if err.is_timeout() => Err(error_chain(&err)),
             _ => Ok(()),
         }
@@ -1392,7 +1507,7 @@ impl InferenceApiClient {
         let transport = self.transport().await;
         match transport {
             Transport::H2c => {
-                let permit = Arc::clone(&self.endpoint.h2_gate)
+                let permit = Arc::clone(&self.endpoint.h2_gate.permits)
                     .acquire_owned()
                     .await
                     .ok();
@@ -1407,12 +1522,12 @@ impl InferenceApiClient {
                         endpoint: Arc::clone(&self.endpoint),
                         lane: Some(lane),
                         permit,
-                        multiplexed: true,
+                        transport,
                     },
                 )
             }
             Transport::Http11 => {
-                let permit = Arc::clone(&self.endpoint.h1_gate)
+                let permit = Arc::clone(&self.endpoint.h1_gate.permits)
                     .acquire_owned()
                     .await
                     .ok();
@@ -1423,16 +1538,17 @@ impl InferenceApiClient {
                         endpoint: Arc::clone(&self.endpoint),
                         lane: None,
                         permit,
-                        multiplexed: false,
+                        transport,
                     },
                 )
             }
         }
     }
 
-    /// Apply a desired-in-flight figure this endpoint published (h2c only).
+    /// Update both gates in case the endpoint changes transport mid-job.
     pub fn observe_desired_in_flight(&self, items: u64) {
-        self.endpoint.set_in_flight_target(items);
+        self.endpoint.h2_gate.set_in_flight_target(items);
+        self.endpoint.h1_gate.set_in_flight_target(items);
     }
 
     pub fn from_settings_with_metadata_cache(
@@ -1495,23 +1611,11 @@ impl InferenceApiClient {
                 }
             })
             .await;
-            let response = match response {
-                Ok(response) => response,
-                // As a keep-alive timeout fails it: no answer, not retried here.
-                Err(frozen) => {
-                    let failure = InferenceFailure::transport(
-                        TransportPhase::Headers,
-                        "timeout",
-                        frozen.to_string(),
-                    );
-                    return Err(anyhow::Error::new(frozen))
-                        .context(failure)
-                        .context("inference predict request failed");
-                }
-            };
-
+            let response =
+                response.map_err(|frozen| frozen.predict_error(TransportPhase::Headers))?;
             match response {
                 Ok(response) => {
+                    self.note_answer(&response);
                     if response.status().is_success() {
                         let content_type = response
                             .headers()
@@ -1526,8 +1630,12 @@ impl InferenceApiClient {
                             .and_then(|value| value.to_str().ok())
                             .and_then(|value| value.trim().parse::<u64>().ok())
                             .filter(|value| *value > 0);
-                        let body = match response.bytes().await {
-                            Ok(body) => body.to_vec(),
+                        let body = match self
+                            .until_answered(response.bytes())
+                            .await
+                            .map_err(|frozen| frozen.predict_error(TransportPhase::Body))?
+                        {
+                            Ok(body) => body,
                             // The answer was lost: typed for the job to
                             // re-submit, not retried here.
                             Err(err) => {
@@ -1561,11 +1669,7 @@ impl InferenceApiClient {
                     let retry_after = retry_after_secs(response.headers());
                     // A 504 body is typically a proxy error page; never echo or
                     // buffer it. The body of a 503 says whether it is the cooldown.
-                    let body = if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
-                        String::new()
-                    } else {
-                        response.text().await.unwrap_or_default()
-                    };
+                    let body = error_body(response).await;
                     let failure = InferenceFailure::parse(status, retry_after, &body);
                     if failure.is_load_cooldown() {
                         if self
@@ -1614,7 +1718,7 @@ impl InferenceApiClient {
                         .predict_log
                         .admit_for(&format!("{inference_id} status"))
                     {
-                        warn!(%url, %status, %body, "inference predict failed");
+                        warn!(%url, %status, "inference predict failed");
                     }
                     return Err(anyhow::Error::new(failure));
                 }
@@ -1680,7 +1784,7 @@ impl InferenceApiClient {
                 "inference load request failed",
             )
             .await?;
-        parse_json_response(response).await
+        self.checked_json_response(response).await
     }
 
     pub async fn unload_model(&self, inference_id: &str, cache_key: &str) -> Result<Value> {
@@ -1692,7 +1796,7 @@ impl InferenceApiClient {
                 "inference unload request failed",
             )
             .await?;
-        parse_json_response(response).await
+        self.checked_json_response(response).await
     }
 
     pub async fn clear_cache(&self, cache_key: &str) -> Result<Value> {
@@ -1704,7 +1808,7 @@ impl InferenceApiClient {
                 "inference clear cache request failed",
             )
             .await?;
-        parse_json_response(response).await
+        self.checked_json_response(response).await
     }
 
     // Only exercised by the inferio HTTP tests; mirrors the Python client API.
@@ -1718,7 +1822,7 @@ impl InferenceApiClient {
                 "inference cache list request failed",
             )
             .await?;
-        parse_json_response(response).await
+        self.checked_json_response(response).await
     }
 
     pub async fn get_metadata(&self) -> Result<Value> {
@@ -1756,7 +1860,7 @@ impl InferenceApiClient {
                 "inference metadata request failed",
             )
             .await?;
-        parse_json_response(response).await
+        self.checked_json_response(response).await
     }
 
     pub async fn get_external_inputs(&self) -> Result<Value> {
@@ -1768,7 +1872,7 @@ impl InferenceApiClient {
                 "inference external-input request failed",
             )
             .await?;
-        parse_json_response(response).await
+        self.checked_json_response(response).await
     }
 
     /// Fetch external inputs when the upstream implements the additive
@@ -1786,29 +1890,51 @@ impl InferenceApiClient {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        parse_json_response(response).await.map(Some)
+        self.checked_json_response(response).await.map(Some)
     }
 }
 
-async fn file_to_part(idx: usize, file: &InferenceFile) -> Result<Part> {
-    let name = idx.to_string();
-    let part = match file {
-        InferenceFile::Path(path) => {
-            let bytes = tokio::fs::read(path)
-                .await
-                .with_context(|| format!("failed to read file {}", path.display()))?;
-            Part::bytes(bytes)
+/// A front can advertise a 16 MiB HTTP/2 frame and a large flow-control
+/// window. If hyper hands h2 the entire file at once, a PING cannot interrupt
+/// that DATA frame, even when only a fraction of it fits in the socket.
+/// Offer at most the HTTP/2 default frame size per chunk. Keep the known
+/// multipart length on both transports and share the original allocation.
+fn predict_part(mut bytes: axum::body::Bytes) -> Part {
+    const CHUNK: usize = 16 * 1024;
+    let len = bytes.len() as u64;
+    if bytes.len() <= CHUNK {
+        return Part::stream_with_length(bytes, len);
+    }
+    let chunks = std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
         }
-        InferenceFile::Bytes(bytes) => Part::bytes(bytes.clone()),
+        Some(Ok::<_, std::convert::Infallible>(
+            bytes.split_to(CHUNK.min(bytes.len())),
+        ))
+    });
+    let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+    Part::stream_with_length(body, len)
+}
+
+async fn file_to_part(idx: usize, file: &InferenceFile) -> Result<Part> {
+    let bytes = match file {
+        InferenceFile::Path(path) => tokio::fs::read(path)
+            .await
+            .with_context(|| format!("failed to read file {}", path.display()))?
+            .into(),
+        InferenceFile::Bytes(bytes) => bytes.clone(),
     };
-    Ok(part.file_name(name).mime_str("application/octet-stream")?)
+    Ok(predict_part(bytes)
+        .file_name(idx.to_string())
+        .mime_str("application/octet-stream")?)
 }
 
 async fn build_predict_form(inputs: &[InferenceInput]) -> Result<Form> {
     let payload = json!({
         "inputs": inputs.iter().map(|item| item.data.clone()).collect::<Vec<_>>(),
     });
-    let mut form = Form::new().text("data", serde_json::to_string(&payload)?);
+    let mut form = Form::new().part("data", predict_part(serde_json::to_vec(&payload)?.into()));
     for (idx, input) in inputs.iter().enumerate() {
         if let Some(file) = &input.file {
             let part = file_to_part(idx, file).await?;
@@ -2111,6 +2237,35 @@ fn decode_base64_wrapper(value: &Value) -> Result<Vec<u8>> {
         .context("invalid base64 output")
 }
 
+/// Only a small JSON error can add information to an HTTP status. A proxy's
+/// large or stalled error page must not keep the transport lease indefinitely.
+async fn error_body(mut response: reqwest::Response) -> String {
+    const MAX_ERROR_BYTES: usize = 64 * 1024;
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::GATEWAY_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+    ) {
+        return String::new();
+    }
+    let read = async {
+        let mut bytes = Vec::new();
+        loop {
+            let Some(chunk) = response.chunk().await.ok()? else {
+                return String::from_utf8(bytes).ok();
+            };
+            if bytes.len().saturating_add(chunk.len()) > MAX_ERROR_BYTES {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+    };
+    tokio::time::timeout(HEALTH_CHECKS.timeout, read)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 async fn parse_json_response(response: reqwest::Response) -> Result<Value> {
     if response.status().is_success() {
         return response
@@ -2120,7 +2275,7 @@ async fn parse_json_response(response: reqwest::Response) -> Result<Value> {
     }
     let status = response.status();
     let retry_after = retry_after_secs(response.headers());
-    let body = response.text().await.unwrap_or_default();
+    let body = error_body(response).await;
     // Typed, so a cooldown reaches the job with its kind intact.
     Err(anyhow::Error::new(InferenceFailure::parse(
         status,
@@ -2238,6 +2393,33 @@ pub(crate) mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex as StdMutex};
 
+    /// The kernel may reuse a previous stub's address. Clear its transport
+    /// memo, lane pool and frozen verdict before the new server starts.
+    fn forget_endpoint(addr: SocketAddr) {
+        if let Some(registry) = ENDPOINTS.get() {
+            let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+            for scheme in ["http", "https"] {
+                registry.remove(&normalize_base_url(format!("{scheme}://{addr}")));
+            }
+        }
+    }
+
+    pub(crate) async fn loopback_listener() -> tokio::net::TcpListener {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        forget_endpoint(listener.local_addr().unwrap());
+        listener
+    }
+
+    /// Keep a closed port reserved. Another test cannot bind it while our
+    /// client is still expecting connection refusals there.
+    pub(crate) fn closed_port() -> (tokio::net::TcpSocket, SocketAddr) {
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = held.local_addr().unwrap();
+        forget_endpoint(addr);
+        (held, addr)
+    }
+
     fn text_input(text: &str) -> InferenceInput {
         InferenceInput::new(serde_json::json!({"text": text}), None)
     }
@@ -2264,6 +2446,7 @@ pub(crate) mod tests {
         gate: tokio::sync::watch::Sender<bool>,
         /// What `/health` answers; `None` hangs.
         health: tokio::sync::watch::Sender<Option<StatusCode>>,
+        health_versions: StdMutex<Vec<axum::http::Version>>,
     }
 
     impl ConcurrencyProbe {
@@ -2274,6 +2457,7 @@ pub(crate) mod tests {
                 peers: StdMutex::new(std::collections::HashSet::new()),
                 gate: tokio::sync::watch::channel(false).0,
                 health: tokio::sync::watch::channel(Some(StatusCode::OK)).0,
+                health_versions: StdMutex::new(Vec::new()),
             })
         }
 
@@ -2306,7 +2490,8 @@ pub(crate) mod tests {
             )
             .route(
                 "/api/inference/health",
-                get(move || {
+                get(move |version: axum::http::Version| {
+                    probe.health_versions.lock().unwrap().push(version);
                     let health = *probe.health.borrow();
                     async move {
                         match health {
@@ -2335,7 +2520,7 @@ pub(crate) mod tests {
                     },
                 ),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             // The product's own serve loop, so the stream limit under test is
@@ -2536,7 +2721,7 @@ pub(crate) mod tests {
         config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let backend = backend.trim_start_matches("http://").to_owned();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&accepted);
@@ -2560,9 +2745,10 @@ pub(crate) mod tests {
     /// clear. When ALPN picks h2, a burst costs one connection per recruited
     /// lane: a lane that negotiated per connection dialed once per request of
     /// a cold burst. When the front speaks only HTTP/1.1, an admitted request
-    /// is one socket and no more, so the fixed gate
+    /// is one socket and no more, so the HTTP/1.1 gate
     /// (`both_transports_take_a_concurrency_permit`) is the bound; a burst past
-    /// the gate would cost this process a thousand descriptors.
+    /// the gate would cost this process a thousand descriptors. Health checks
+    /// do not start: each dials its own connection through the front.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tls_front_costs_the_sockets_the_cleartext_path_does() {
@@ -2579,6 +2765,7 @@ pub(crate) mod tests {
             let backend =
                 spawn_blocking_stub(Arc::clone(&probe), crate::MAX_CONCURRENT_STREAMS).await;
             let (base_url, accepted) = spawn_tls_front(&backend, alpn).await;
+            endpoint_runtime(&normalize_base_url(base_url.clone()), NO_HEALTH_CHECKS).unwrap();
             let client = InferenceApiClient::new_with_metadata_cache(base_url, false).unwrap();
             assert_eq!(client.transport().await, transport, "{label}: ALPN decides");
             let before = accepted.load(SeqCst);
@@ -2603,14 +2790,33 @@ pub(crate) mod tests {
             while let Some(result) = inflight.join_next().await {
                 result.expect("no panic");
             }
-            let expected = if transport.is_multiplexed() {
+            let used = if transport.is_multiplexed() {
                 burst.div_ceil(H2_STREAMS_PER_CONNECTION)
             } else {
                 burst
             };
-            assert_eq!(sockets, expected, "{label}: sockets for {burst} requests");
+            assert_eq!(
+                probe.sockets(),
+                used,
+                "{label}: connections that carried a request"
+            );
+            // hyper-util's h2 pool can dial one more connection per lane and
+            // drop it unused: a request whose checkout began before the lane's
+            // first connection landed and whose connect began after.
+            let dialed = if transport.is_multiplexed() {
+                used..=2 * used
+            } else {
+                used..=used
+            };
+            assert!(
+                dialed.contains(&sockets),
+                "{label}: {sockets} sockets for {burst} requests"
+            );
             let total = accepted.load(SeqCst) - before;
-            assert_eq!(total, expected, "{label}: sockets once they all answered");
+            assert!(
+                dialed.contains(&total),
+                "{label}: {total} sockets once they all answered"
+            );
             let health = endpoint_health();
             let health = health
                 .iter()
@@ -2649,7 +2855,7 @@ pub(crate) mod tests {
         }
 
         let backend = backend.trim_start_matches("http://").to_owned();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((front, _)) = listener.accept().await {
@@ -2661,6 +2867,97 @@ pub(crate) mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn a_silent_lane_and_a_frozen_endpoint_have_the_same_bound() {
+        let silence = H2_KEEP_ALIVE_INTERVAL + H2_KEEP_ALIVE_TIMEOUT;
+        assert_eq!(silence, Duration::from_secs(50));
+        assert_eq!(
+            silence,
+            HEALTH_CHECKS.after + HEALTH_CHECK_MISSES * HEALTH_CHECKS.timeout
+        );
+    }
+
+    /// nginx can accept a whole upload in one DATA frame. Once started,
+    /// even a keep-alive PING cannot be sent until that frame is complete.
+    /// Read actual frames after the settings exchange, including the JSON
+    /// field and both ways of supplying a file.
+    #[tokio::test]
+    async fn a_large_peer_frame_limit_still_leaves_room_for_pings_during_upload() {
+        use axum::body::Bytes;
+        use axum::http::{Response, header::CONTENT_LENGTH};
+
+        let listener = loopback_listener().await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let text = "a".repeat(48_000);
+        let bytes = Bytes::from(vec![42; 80_000]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        std::fs::write(&path, &bytes).unwrap();
+        let inputs = [
+            InferenceInput::new(
+                json!({"text": text}),
+                Some(InferenceFile::Bytes(bytes.clone())),
+            ),
+            InferenceInput::new(Value::Null, Some(InferenceFile::Path(path))),
+        ];
+        let upload = async {
+            let client = h2_client_builder(reqwest::Client::builder().no_proxy())
+                .build()
+                .unwrap();
+            // Wait for the peer's SETTINGS before offering any upload data.
+            client.get(&url).send().await.unwrap();
+            let form = build_predict_form(&inputs).await.unwrap();
+            client.post(&url).multipart(form).send().await.unwrap();
+        };
+        let peer = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::Builder::new()
+                .max_frame_size(0xff_ffff)
+                .initial_window_size(1 << 20)
+                .initial_connection_window_size(1 << 20)
+                .handshake::<_, Bytes>(socket)
+                .await
+                .unwrap();
+            let (_, mut probe) = connection.accept().await.unwrap().unwrap();
+            probe.send_response(Response::new(()), true).unwrap();
+            let (request, mut reply) = connection.accept().await.unwrap().unwrap();
+            let pump = tokio::spawn(async move {
+                let _ = connection.accept().await;
+            });
+            let length: usize = request.headers()[CONTENT_LENGTH]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let boundary =
+                extract_boundary(request.headers()[CONTENT_TYPE].to_str().unwrap()).unwrap();
+            let mut body = request.into_body();
+            let mut received = Vec::new();
+            while let Some(frame) = body.data().await {
+                let frame = frame.unwrap();
+                assert!(
+                    frame.len() <= 16 * 1024,
+                    "uninterruptible DATA frame of {} bytes",
+                    frame.len()
+                );
+                received.extend_from_slice(&frame);
+            }
+            assert_eq!(received.len(), length);
+            assert!(find_subslice(&received, text.as_bytes()).is_some());
+            assert_eq!(
+                parse_multipart_outputs(&received, &boundary).unwrap(),
+                [bytes.to_vec(), bytes.to_vec()]
+            );
+            reply.send_response(Response::new(()), true).unwrap();
+            pump.abort_handle()
+        };
+        let (_, pump) =
+            tokio::time::timeout(SOCKET_TEST_LIMIT, async { tokio::join!(upload, peer) })
+                .await
+                .expect("the HTTP/2 upload completes");
+        pump.abort();
     }
 
     /// A peer that stops answering mid-request is found by the keep-alive
@@ -2715,6 +3012,12 @@ pub(crate) mod tests {
         assert!(failure.warrants_resubmission());
     }
 
+    /// Health checks no request in a test waits long enough to start.
+    const NO_HEALTH_CHECKS: HealthCheckTiming = HealthCheckTiming {
+        after: Duration::from_secs(24 * 3600),
+        timeout: Duration::from_secs(10),
+    };
+
     const SHORT_HEALTH_CHECKS: HealthCheckTiming = HealthCheckTiming {
         after: Duration::from_millis(200),
         timeout: Duration::from_secs(1),
@@ -2738,10 +3041,16 @@ pub(crate) mod tests {
         client
     }
 
+    const SOCKET_TEST_LIMIT: Duration = Duration::from_secs(30);
+
     async fn checks_ended(client: &InferenceApiClient) {
-        while client.endpoint.health_checks.lock().running {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(SOCKET_TEST_LIMIT, async {
+            while client.endpoint.health_checks.lock().running {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("checking stopped");
     }
 
     async fn predict_one(client: InferenceApiClient) -> Result<PredictResponse> {
@@ -2750,38 +3059,196 @@ pub(crate) mod tests {
             .await
     }
 
-    /// A busy server that answers its health check is waited for however long
-    /// its answer takes, on both transports, even when every other check
-    /// misses: one miss is not a freeze, and an answer starts the count over.
-    /// The server allows one stream per connection, so a check that shared
-    /// the predict's connection would wait behind it.
+    /// One real socket check on each cleartext transport. The server allows
+    /// one stream per connection, so a check sharing the predict's connection
+    /// would wait behind it. The paused-clock test below covers verdict timing.
     #[tokio::test]
     async fn a_busy_server_that_answers_its_health_check_is_never_cut_off() {
-        for transport in [Transport::H2c, Transport::Http11] {
+        for (transport, expected) in [
+            (Transport::H2c, axum::http::Version::HTTP_2),
+            (Transport::Http11, axum::http::Version::HTTP_11),
+        ] {
             let probe = ConcurrencyProbe::new();
             let url = spawn_blocking_stub(Arc::clone(&probe), 1).await;
             let client = health_checked_client(&url, transport).await;
             let request = tokio::spawn(predict_one(client.clone()));
             let mut verdict = client.endpoint.health_checks.verdict.subscribe();
-            let started = Instant::now();
-            // Each value is set just after a check, for the next one to read.
-            for health in [502, 200, 502, 200] {
-                let seen = verdict.borrow_and_update().checks;
-                let now = *verdict.wait_for(|now| now.checks > seen).await.unwrap();
-                assert!(now.frozen_since.is_none(), "{transport:?}: {now:?}");
-                probe
-                    .health
-                    .send_replace(Some(StatusCode::from_u16(health).unwrap()));
-            }
-            assert!(
-                started.elapsed() >= 3 * SHORT_HEALTH_CHECKS.timeout,
-                "spaced"
+            let now = *tokio::time::timeout(SOCKET_TEST_LIMIT, verdict.wait_for(|v| v.checks > 0))
+                .await
+                .expect("the first check completed")
+                .unwrap();
+            assert!(now.frozen_since.is_none(), "{transport:?}: {now:?}");
+            assert_eq!(
+                probe.health_versions.lock().unwrap().first(),
+                Some(&expected)
             );
             assert!(!request.is_finished(), "{transport:?}: still waiting");
             probe.release(true);
             request.await.unwrap().expect("answered");
             assert_eq!(client.endpoint.health_checks.lock().stalled, 0);
         }
+    }
+
+    /// Drive the same checker task with an immediate sequence of answers.
+    /// No sleeps on wall time or network round trips influence the verdict.
+    fn scripted_checks(
+        client: &InferenceApiClient,
+        answers: Vec<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let client = client.clone();
+        let running = RunningChecks {
+            endpoint: Arc::clone(&client.endpoint),
+            armed: true,
+        };
+        let mut state = client.endpoint.health_checks.lock();
+        assert!(!state.running);
+        state.running = true;
+        state.stalled = 1;
+        drop(state);
+        tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            client
+                .run_health_checks(running, || {
+                    std::future::ready(match answers.next().expect("unexpected extra check") {
+                        true => Ok(()),
+                        false => Err("test miss".to_owned()),
+                    })
+                })
+                .await;
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn freeze_requires_consecutive_misses_and_polls_preserve_the_first_verdict() {
+        let client =
+            InferenceApiClient::new_with_metadata_cache("http://check-spacing", false).unwrap();
+        let checks = &client.endpoint.health_checks;
+        let mut verdict = checks.verdict.subscribe();
+        let started = tokio::time::Instant::now();
+        let task = scripted_checks(&client, vec![false, true, false, false, false, true]);
+        for check in 1..=4 {
+            let next = *verdict.wait_for(|v| v.checks >= check).await.unwrap();
+            assert_eq!(next.checks, check);
+            assert_eq!(next.frozen_since.is_some(), check == 4);
+            assert_eq!(
+                started.elapsed(),
+                (check as u32 - 1) * HEALTH_CHECKS.timeout
+            );
+        }
+        let since = verdict.borrow().frozen_since.unwrap();
+        for _ in 0..100 {
+            assert_eq!(client.frozen_after_recheck().await, Some(since));
+            assert!(!client.start_health_checks());
+        }
+        tokio::time::advance(HEALTH_CHECKS.timeout / 2).await;
+        tokio::task::yield_now().await;
+        assert_eq!(verdict.borrow().checks, 4);
+        let again = *verdict.wait_for(|v| v.checks >= 5).await.unwrap();
+        assert_eq!(again.frozen_since, Some(since));
+        assert_eq!(started.elapsed(), 4 * HEALTH_CHECKS.timeout);
+        let recovered = *verdict.wait_for(|v| v.checks >= 6).await.unwrap();
+        assert!(recovered.frozen_since.is_none());
+        checks.lock().stalled = 0;
+        task.await.unwrap();
+        assert!(!checks.lock().running);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_last_miss_is_confirmed_even_after_the_stalled_request_drops() {
+        let client =
+            InferenceApiClient::new_with_metadata_cache("http://check-drop", false).unwrap();
+        let checks = &client.endpoint.health_checks;
+        let mut verdict = checks.verdict.subscribe();
+        let task = scripted_checks(&client, vec![false, false]);
+        let stalled = Stalled(checks);
+        let first = *verdict.wait_for(|v| v.checks > 0).await.unwrap();
+        assert!(first.frozen_since.is_none());
+        drop(stalled);
+        assert_eq!(checks.lock().stalled, 0);
+        task.await.unwrap();
+        let last = *verdict.borrow();
+        assert_eq!(last.checks, 2);
+        assert!(last.frozen_since.is_some());
+        assert!(!checks.lock().running);
+    }
+
+    #[tokio::test]
+    async fn a_missed_recheck_never_polls_the_waiting_send() {
+        let probe = ConcurrencyProbe::new();
+        probe.health.send_replace(Some(StatusCode::BAD_GATEWAY));
+        let url = spawn_blocking_stub(Arc::clone(&probe), 1).await;
+        let client = health_checked_client(&url, Transport::H2c).await;
+        let checks = &client.endpoint.health_checks;
+        let since = chrono::Local::now() - chrono::Duration::minutes(1);
+        checks.verdict.send_modify(|v| v.frozen_since = Some(since));
+        let mut sent = false;
+        let result = client.until_answered(async { sent = true }).await;
+        assert!(result.is_err());
+        assert!(!sent);
+        // Wait for the check even if the request's own deadline fired first.
+        let mut verdict = checks.verdict.subscribe();
+        let after = *tokio::time::timeout(SOCKET_TEST_LIMIT, verdict.wait_for(|v| v.checks > 0))
+            .await
+            .expect("the failed carrier check completed")
+            .unwrap();
+        assert_eq!(after.frozen_since, Some(since));
+        assert_eq!(probe.health_versions.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn successful_requests_prevent_a_false_freeze_behind_a_busy_proxy() {
+        let probe = ConcurrencyProbe::new();
+        probe.health.send_replace(Some(StatusCode::BAD_GATEWAY));
+        let url = spawn_blocking_stub(Arc::clone(&probe), 1).await;
+        let client = health_checked_client(&url, Transport::Http11).await;
+        let mut verdict = client.endpoint.health_checks.verdict.subscribe();
+        let request = tokio::spawn(predict_one(client.clone()));
+        for _ in 0..3 {
+            let seen = verdict.borrow_and_update().checks;
+            let next = *verdict.wait_for(|v| v.checks > seen).await.unwrap();
+            assert!(
+                next.frozen_since.is_none(),
+                "regular requests are succeeding"
+            );
+            client.get_cached_models().await.unwrap();
+        }
+        probe.release(true);
+        request.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_response_body_is_interrupted_when_health_stalls_too() {
+        let url = format!("http://{}", spawn_raw_peer(RawPeer::HeadersOnly).await);
+        let client = health_checked_client(&url, Transport::Http11).await;
+        let err = tokio::time::timeout(SOCKET_TEST_LIMIT, predict_one(client))
+            .await
+            .expect("stalled body was abandoned")
+            .unwrap_err();
+        assert!(err.downcast_ref::<PeerFrozen>().is_some());
+        assert_eq!(
+            inference_failure(&err).unwrap().transport_phase(),
+            Some(TransportPhase::Body)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_checker_cannot_leave_the_endpoint_permanently_busy() {
+        let url = format!("http://{}", spawn_raw_peer(RawPeer::Silent).await);
+        let client = health_checked_client(&url, Transport::Http11).await;
+        client.endpoint.health_checks.lock().running = true;
+        let running = RunningChecks {
+            endpoint: Arc::clone(&client.endpoint),
+            armed: true,
+        };
+        let worker = client.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .run_health_checks(running, || worker.health_check())
+                .await
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(client.start_health_checks());
     }
 
     /// Behind a TLS front that accepts only h2, or only HTTP/1.1, the checks
@@ -2806,7 +3273,14 @@ pub(crate) mod tests {
             }
             assert!(!request.is_finished(), "{transport:?}: still waiting");
             probe.health.send_replace(None);
-            let err = tokio::time::timeout(4 * SHORT_HEALTH_CHECKS.timeout, request)
+            tokio::time::timeout(
+                SOCKET_TEST_LIMIT,
+                verdict.wait_for(|v| v.frozen_since.is_some()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{transport:?}: never declared frozen"))
+            .unwrap();
+            let err = tokio::time::timeout(SOCKET_TEST_LIMIT, request)
                 .await
                 .unwrap_or_else(|_| panic!("{transport:?}: declared frozen"))
                 .unwrap()
@@ -2838,7 +3312,7 @@ pub(crate) mod tests {
             let now = *verdict.wait_for(|now| now.checks > 0).await.unwrap();
             assert!(now.frozen_since.is_none(), "{transport:?}: answered");
             freeze.send_replace(true);
-            tokio::time::timeout(4 * SHORT_HEALTH_CHECKS.timeout, request)
+            tokio::time::timeout(SOCKET_TEST_LIMIT, request)
                 .await
                 .unwrap_or_else(|_| panic!("{transport:?}: declared frozen"))
                 .unwrap()
@@ -2846,8 +3320,8 @@ pub(crate) mod tests {
             checks_ended(&client).await;
 
             freeze.send_replace(false);
-            let deadline = Instant::now() + 3 * SHORT_HEALTH_CHECKS.timeout;
-            while client.recheck_if_frozen().is_some() {
+            let deadline = Instant::now() + SOCKET_TEST_LIMIT;
+            while client.frozen_after_recheck().await.is_some() {
                 assert!(Instant::now() < deadline, "{transport:?}: found again");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2879,7 +3353,7 @@ pub(crate) mod tests {
             (Transport::Http11, Freeze::Relay),
         ];
         fn within<F: Future>(future: F) -> tokio::time::Timeout<F> {
-            tokio::time::timeout(3 * SHORT_HEALTH_CHECKS.timeout, future)
+            tokio::time::timeout(SOCKET_TEST_LIMIT, future)
         }
         let ((), log) = logs_during(async {
             for (transport, freeze) in cases {
@@ -2969,11 +3443,11 @@ pub(crate) mod tests {
     /// awaited to its end.
     #[tokio::test(start_paused = true)]
     async fn a_stalled_request_is_reported_and_never_cut_off() {
-        let every = Duration::from_secs(60);
+        let every = STALL_WARN_AFTER;
         let mut waited = Vec::new();
         let answer = await_warning_while_stalled(
             async {
-                tokio::time::sleep(Duration::from_secs(500)).await;
+                tokio::time::sleep(Duration::from_secs(2000)).await;
                 7
             },
             every,
@@ -2981,14 +3455,14 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(answer, 7);
-        assert_eq!(waited, vec![60, 120, 240, 480]);
+        assert_eq!(waited, vec![480, 960, 1920]);
         let mut calls = 0;
         await_warning_while_stalled(async {}, every, |_| calls += 1).await;
         assert_eq!(calls, 0);
     }
 
     /// What this thread logs at INFO and above while `body` runs.
-    async fn logs_during<F: std::future::Future>(body: F) -> (F::Output, String) {
+    pub(crate) async fn logs_during<F: std::future::Future>(body: F) -> (F::Output, String) {
         #[derive(Clone)]
         struct Sink(Arc<StdMutex<Vec<u8>>>);
         impl std::io::Write for Sink {
@@ -3061,6 +3535,8 @@ pub(crate) mod tests {
         Http11,
         Drop,
         Silent,
+        /// Sends a response head then stalls forever, even on health checks.
+        HeadersOnly,
         /// Answers the first request keep-alive and then reads the second
         /// and closes: the keep-alive race a proxy loses, deterministically.
         CloseOnReuse,
@@ -3072,7 +3548,7 @@ pub(crate) mod tests {
     async fn spawn_raw_peer(kind: RawPeer) -> SocketAddr {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let mut held = Vec::new();
@@ -3080,6 +3556,14 @@ pub(crate) mod tests {
                 match kind {
                     RawPeer::Drop => drop(socket),
                     RawPeer::Silent => held.push(socket),
+                    RawPeer::HeadersOnly => {
+                        let mut scratch = [0u8; 4096];
+                        let _ = socket.read(&mut scratch).await;
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n")
+                            .await;
+                        held.push(socket);
+                    }
                     RawPeer::CloseOnReuse => {
                         let mut scratch = [0u8; 4096];
                         let _ = socket.read(&mut scratch).await;
@@ -3119,20 +3603,6 @@ pub(crate) mod tests {
         addr
     }
 
-    /// A port nothing in this process can be listening on. Binding and
-    /// dropping an *ephemeral* port is not sound: it goes straight back to
-    /// the pool this binary's other tests bind from, so the "closed" port is
-    /// occasionally a neighbour's stub. Port 1 is below `ip_local_port_range`
-    /// and cannot be bound without privileges.
-    async fn closed_port() -> SocketAddr {
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        assert!(
-            tokio::net::TcpStream::connect(addr).await.is_err(),
-            "premise: {addr} refuses connections; something here is listening"
-        );
-        addr
-    }
-
     /// A proxy's 502, 503 and 504 are misses; any other status, and a check
     /// that cannot be made, are not.
     #[tokio::test]
@@ -3147,7 +3617,8 @@ pub(crate) mod tests {
             let missed = client.health_check().await.is_err();
             assert_eq!(missed, (502..=504).contains(&status), "{status}");
         }
-        let url = format!("http://{}", closed_port().await);
+        let (_held, closed) = closed_port();
+        let url = format!("http://{closed}");
         let client = InferenceApiClient::new_with_metadata_cache(url, false).unwrap();
         assert_eq!(client.health_check().await, Ok(()), "refused");
     }
@@ -3242,7 +3713,7 @@ pub(crate) mod tests {
         };
 
         // This binary's own server, answering a bare h2 preface.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             crate::serve_with_stream_limit(listener, Router::new(), std::future::pending()).await
@@ -3259,7 +3730,7 @@ pub(crate) mod tests {
         );
 
         // This binary's own inference client, whose preface comes first.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let peer = listener.local_addr().unwrap();
         let client =
             InferenceApiClient::new_with_metadata_cache(format!("http://{peer}"), false).unwrap();
@@ -3301,7 +3772,7 @@ pub(crate) mod tests {
                 }),
             )
             .route("/api/inference/metadata", get(|| async { Json(json!({})) }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             crate::serve_with_stream_limit(listener, app, std::future::pending()).await
@@ -3429,7 +3900,7 @@ pub(crate) mod tests {
     async fn spawn_slow_peer() -> (SocketAddr, Arc<AtomicUsize>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&seen);
@@ -3521,7 +3992,7 @@ pub(crate) mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             crate::serve_with_stream_limit(listener, app, std::future::pending()).await
@@ -3550,6 +4021,7 @@ pub(crate) mod tests {
         assert!(is_tls_endpoint("HTTPS://mixed-case"));
         assert!(!is_tls_endpoint("http://cleartext"));
         assert!(!is_tls_endpoint("https:/"));
+        assert!(!is_tls_endpoint("https:/é"));
 
         let addr = spawn_raw_peer(RawPeer::Http11).await;
         let url = format!("http://{addr}/cache");
@@ -3569,8 +4041,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The gate admits at most [`INFERENCE_MAX_CONCURRENT_REQUESTS`] requests
-    /// in **both** transports, asserted on the permit itself.
+    /// Both transports go through their concurrency gate.
     #[tokio::test]
     async fn both_transports_take_a_concurrency_permit() {
         for transport in [Transport::H2c, Transport::Http11] {
@@ -3586,12 +4057,13 @@ pub(crate) mod tests {
                 expires: None,
             });
 
-            let gate = match transport {
-                Transport::H2c => Arc::clone(&runtime.h2_gate),
-                Transport::Http11 => Arc::clone(&runtime.h1_gate),
-            };
+            let active_gate = runtime.gate(Some(transport));
+            let gate = &active_gate.permits;
             let before = gate.available_permits();
-            assert_eq!(before, INFERENCE_MAX_CONCURRENT_REQUESTS);
+            assert_eq!(
+                before,
+                INFERENCE_MAX_CONCURRENT_REQUESTS.min(active_gate.ceiling)
+            );
             let (resolved, _clients, lease) = client.active().await;
             assert_eq!(resolved, transport);
             assert!(
@@ -3612,8 +4084,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// The h2c gate follows the endpoint's published figure between its floor
-    /// and its ceiling, the HTTP/1.1 gate never moves, and a shrink lands even
+    #[test]
+    fn http1_growth_stays_within_the_descriptor_budget() {
+        for (limit, expected) in [(0, 1), (512, 128), (1024, 384), (u64::MAX, 4096)] {
+            let gate = RequestGate::new(http1_request_capacity(limit));
+            gate.set_in_flight_target(1_632);
+            assert_eq!(gate.snapshot(), (expected.min(1_632), 0));
+            gate.set_in_flight_target(u64::MAX);
+            assert_eq!(gate.snapshot(), (expected, 0));
+            let permit = Arc::clone(&gate.permits).try_acquire_owned().unwrap();
+            gate.set_in_flight_target(1);
+            assert_eq!(gate.snapshot(), (expected.min(256), 1));
+            gate.release(permit);
+            assert_eq!(gate.snapshot(), (expected.min(256), 0));
+        }
+    }
+
+    /// The gate follows the endpoint's published figure between its floor
+    /// and its ceiling, and a shrink lands even
     /// while every permit is out: `forget_permits` can only take what is
     /// available, so the deficit is repaid on the release path.
     #[tokio::test]
@@ -3625,7 +4113,7 @@ pub(crate) mod tests {
             transport: Transport::H2c,
             expires: None,
         });
-        let permits = || runtime.h2_gate.available_permits();
+        let permits = || runtime.h2_gate.permits.available_permits();
         assert_eq!(permits(), INFERENCE_MAX_CONCURRENT_REQUESTS);
 
         // Growth up to the ceiling and no further, then back to the floor —
@@ -3633,14 +4121,18 @@ pub(crate) mod tests {
         // figure can never throttle one.
         client.observe_desired_in_flight(1_632);
         assert_eq!(permits(), 1_632);
+        assert_eq!(
+            runtime.gate_snapshot(Some(Transport::Http11)),
+            (1_632.min(runtime.h1_gate.ceiling), 0)
+        );
         client.observe_desired_in_flight(u64::MAX);
         assert_eq!(permits(), INFERENCE_MAX_CONCURRENT_STREAMS);
         client.observe_desired_in_flight(1);
         assert_eq!(permits(), INFERENCE_MAX_CONCURRENT_REQUESTS);
         assert_eq!(
-            runtime.h1_gate.available_permits(),
-            INFERENCE_MAX_CONCURRENT_REQUESTS,
-            "HTTP/1.1 is a different semaphore and never moves"
+            runtime.h1_gate.permits.available_permits(),
+            INFERENCE_MAX_CONCURRENT_REQUESTS.min(runtime.h1_gate.ceiling),
+            "HTTP/1.1 follows the same demand subject to its socket budget"
         );
 
         // Saturate: every permit held by an in-flight request.
@@ -3707,7 +4199,7 @@ pub(crate) mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             crate::serve_with_stream_limit(listener, app, std::future::pending()).await
@@ -3797,7 +4289,7 @@ pub(crate) mod tests {
     /// peer, which `reqwest` reports as it reports an h2-preface refusal.
     #[tokio::test]
     async fn an_unreachable_endpoint_is_not_remembered_as_http11() {
-        let closed = closed_port().await;
+        let (_held, closed) = closed_port();
         let dropping = spawn_raw_peer(RawPeer::Drop).await;
         for (addr, label) in [(closed, "a closed port"), (dropping, "a peer that drops")] {
             let client =
@@ -3825,7 +4317,7 @@ pub(crate) mod tests {
     /// classification *is* a reading of `reqwest`'s error.
     #[tokio::test]
     async fn each_phase_of_a_transport_failure_is_classified_by_where_it_stopped() {
-        let closed = closed_port().await;
+        let (_held, closed) = closed_port();
         for (addr, timeout, phase, class, label) in [
             (
                 closed,
@@ -3875,7 +4367,7 @@ pub(crate) mod tests {
     /// retry budget, without disturbing the transport memo.
     #[tokio::test]
     async fn a_predict_that_never_reaches_its_peer_is_typed_and_requeueable() {
-        let closed = closed_port().await;
+        let (_held, closed) = closed_port();
         let client =
             InferenceApiClient::new_with_metadata_cache(format!("http://{closed}"), false).unwrap();
 
@@ -3933,7 +4425,7 @@ pub(crate) mod tests {
                     axum::body::Body::from_stream(head.chain(lost))
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             crate::serve_with_stream_limit(listener, app, std::future::pending()).await
@@ -4014,7 +4506,7 @@ pub(crate) mod tests {
                 "/broken/api/inference/external-inputs",
                 get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -4059,7 +4551,7 @@ pub(crate) mod tests {
                 "/api/inference/load/{group}/{id}",
                 axum::routing::put(sink(&captured, json!({"status": "loaded"}))),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -4205,7 +4697,7 @@ pub(crate) mod tests {
     }
 
     async fn predict_stub(app: Router, transport: Transport) -> InferenceApiClient {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback_listener().await;
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(crate::serve_with_stream_limit(
             listener,
@@ -4237,7 +4729,7 @@ pub(crate) mod tests {
             let client = predict_stub(app, transport).await;
             let inputs = [InferenceInput::new(
                 json!({"text":"long"}),
-                Some(InferenceFile::Bytes(vec![b'a'; PAYLOAD])),
+                Some(InferenceFile::Bytes(vec![b'a'; PAYLOAD].into())),
             )];
             let (_, log) = logs_during(async {
                 for attempt in 1..=2 {

@@ -658,6 +658,8 @@ async fn connect_db(
     let readonly_mode = readonly_mode();
     let write_lock = write_lock && !readonly_mode;
     let user_data_wl = user_data_wl && attach_user_data && !readonly_mode;
+    // An index write that does not write user data does not attach it.
+    let attach_user_data = attach_user_data && (!write_lock || user_data_wl);
     let conn = open_db(paths, write_lock, user_data_wl, attach_user_data).await;
     match conn {
         Ok(_) => log_open_success(paths, attach_user_data, write_lock, user_data_wl),
@@ -688,15 +690,19 @@ fn opened_files(
 }
 
 /// Logs why a database in `paths` cannot be written: another user owns it or
-/// its filesystem is read-only. Logged once per database file and kind of
-/// open (read or write) of that file until an open of the same kind succeeds.
+/// its filesystem is read-only, looking at the files the open writes first.
+/// Logged once per database file and kind of open (read or write) of that
+/// file until an open of the same kind succeeds.
 fn log_open_problem(
     paths: &DbPaths,
     attach_user_data: bool,
     write_index: bool,
     write_user_data: bool,
 ) {
-    let mut files = opened_files(paths, attach_user_data, write_index, write_user_data);
+    let files = || opened_files(paths, attach_user_data, write_index, write_user_data);
+    let mut files = files()
+        .filter(|(_, write)| *write)
+        .chain(files().filter(|(_, write)| !*write));
     let Some((key, reason)) = files.find_map(|(file, write)| {
         let name = file.file_name()?.to_str()?;
         let reason = crate::ownership::database_problem(file.parent()?, name)?;
@@ -927,7 +933,7 @@ async fn open_db(
         conn
     };
 
-    if attach_user_data && (!write_lock || user_data_wl) {
+    if attach_user_data {
         let user_data_path = user_data_attach_path(&paths.user_db_file, !user_data_wl);
         sqlx::query("ATTACH DATABASE ? AS user_data")
             .bind(user_data_path)
@@ -965,15 +971,15 @@ async fn open_db(
         })?;
         let db = handle.as_raw_handle().as_ptr();
         let schemas = [
-            (c"main", write_lock),
-            (c"storage", write_lock),
-            (c"user_data", user_data_wl),
+            (c"main", &paths.index_db_file, write_lock),
+            (c"storage", &paths.storage_db_file, write_lock),
+            (c"user_data", &paths.user_db_file, user_data_wl),
         ];
-        for (schema, written) in schemas {
+        for (schema, file, written) in schemas {
             // SAFETY: `db` is the open connection, locked by `handle`, and
             // `schema` is NUL-terminated.
             if written && unsafe { libsqlite3_sys::sqlite3_db_readonly(db, schema.as_ptr()) } == 1 {
-                tracing::error!(?schema, "database opened read-only");
+                tracing::error!(db = %file.display(), "database opened read-only");
                 return Err(ApiError::internal("Failed to open database"));
             }
         }
@@ -1073,7 +1079,8 @@ mod tests {
     /// A database that cannot be opened fails a request at once, and each
     /// file another user owns is logged once per kind of open of that file
     /// until an open of the same kind succeeds, naming the folder and its
-    /// owner. A cached read pool for it is dropped.
+    /// owner, the files an open writes before those it only reads. A cached
+    /// read pool for it is dropped.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_database_that_cannot_be_opened_fails_at_once_and_names_the_owner() {
@@ -1142,14 +1149,17 @@ mod tests {
         make_openable(&link, false);
         failed.push(open().await.is_err());
         assert_eq!(reasons.lock().unwrap().len(), 2);
+        // A user-data write logs the index it reads under its own key.
+        let user_write = || open_user_data_write("foreign_owned", "foreign_user");
+        failed.push(user_write().await.is_err());
         make_openable(&link, true);
         assert!(open().await.is_ok());
         make_openable(&link, false);
         failed.push(open().await.is_err());
+        assert_eq!(reasons.lock().unwrap().len(), 4);
         let user_db = env.path().join("user_data/foreign_user.db");
         make_openable(&link, true);
         fs::write(&user_db, "").unwrap();
-        let user_write = || open_user_data_write("foreign_owned", "foreign_user");
         assert!(user_write().await.is_ok());
         make_openable(&link, false);
         failed.push(open().await.is_err());
@@ -1170,7 +1180,17 @@ mod tests {
                 .is_ok()
         );
         failed.extend([user_read().await.is_err(), user_write().await.is_err()]);
+        // A successful user-data write re-arms its file's write key.
+        fs::remove_file(&user_db).unwrap();
+        fs::write(&user_db, "").unwrap();
+        assert!(user_write().await.is_ok());
+        fs::remove_file(&user_db).unwrap();
+        symlink(foreign, &user_db).unwrap();
+        failed.push(user_write().await.is_err());
         make_openable(&link, false);
+        // Both the index and the user-data file are foreign: the file the
+        // open writes is named, and it is already logged.
+        failed.push(user_write().await.is_err());
         failed.push(read().await.is_err());
         make_openable(&read_link, true);
         drop(read().await.unwrap());
@@ -1196,7 +1216,10 @@ mod tests {
         assert!(failed.iter().all(|failed| *failed) && dropped, "{failed:?}");
         let [read, write, user, pool] = [&read_link, &link, &user_db, &pool_link]
             .map(|link| Some(owned_by_another_user(link, owner, foreign)));
-        let expected = [&read, &write, &write, &user, &user, &read, &pool].map(Clone::clone);
+        let expected = [
+            &read, &write, &write, &write, &user, &user, &user, &read, &pool,
+        ]
+        .map(Clone::clone);
         assert_eq!(*reasons.lock().unwrap(), expected);
     }
 

@@ -127,17 +127,7 @@ pub(crate) async fn migrate_all_databases_on_disk() -> Result<()> {
     let user_data_db_dir = data_dir.join("user_data");
 
     if index_db_dir.is_dir() {
-        for entry in fs::read_dir(&index_db_dir)
-            .with_context(|| format!("failed to read index db dir {}", index_db_dir.display()))?
-        {
-            let entry = entry.context("failed to read index db dir entry")?;
-            let file_type = entry
-                .file_type()
-                .context("failed to read index db dir entry file type")?;
-            if !file_type.is_dir() {
-                continue;
-            }
-            let db_dir = entry.path();
+        for db_dir in index_folders(&index_db_dir)? {
             let index_db_file = db_dir.join("index.db");
             if index_db_file.is_file() {
                 migrate_path(
@@ -191,6 +181,21 @@ pub(crate) async fn migrate_all_databases_on_disk() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The folders in `index/`, a symlink to a folder included: the startup
+/// ownership check lists a linked index folder, so it is migrated too.
+fn index_folders(index_db_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(index_db_dir)
+        .with_context(|| format!("failed to read index db dir {}", index_db_dir.display()))?
+    {
+        let path = entry.context("failed to read index db dir entry")?.path();
+        if path.is_dir() {
+            folders.push(path);
+        }
+    }
+    Ok(folders)
 }
 
 fn db_default_names() -> (String, String) {
@@ -708,6 +713,24 @@ mod tests {
             .await
             .unwrap();
         conn.close().await.unwrap();
+    }
+
+    /// The startup sweep takes every folder in `index/`, a linked one
+    /// included, and nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_sweep_takes_linked_index_folders_too() {
+        let root = tempfile::tempdir().unwrap();
+        let (index, elsewhere) = (root.path().join("index"), root.path().join("elsewhere"));
+        fs::create_dir_all(index.join("real")).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(index.join("notes.txt"), b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, index.join("linked")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("gone"), index.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(index.join("notes.txt"), index.join("file")).unwrap();
+        let mut folders = index_folders(&index).unwrap();
+        folders.sort();
+        assert_eq!(folders, [index.join("linked"), index.join("real")]);
     }
 
     async fn sqlx_migration_count(path: &Path) -> i64 {

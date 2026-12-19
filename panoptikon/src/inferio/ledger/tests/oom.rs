@@ -89,6 +89,47 @@ fn death_cap(ledger: &Arc<VramLedger>) -> Option<u64> {
     ledger.health()[0].workers[0].death_cap_units
 }
 
+/// An opening above the seed can encounter a death before it establishes
+/// a working size. A later trial may ask beyond the death cap, but its OOM
+/// must not count as a successful retry or remove the cap.
+#[test]
+fn an_oom_in_a_trial_at_the_death_cap_ends_the_trial_and_keeps_the_cap() {
+    let ledger = ledger(16_384, no_margin());
+    let load = || {
+        let handle = loaded(Some(1_000), Some(0));
+        let cost = CostDimension {
+            opening_units: Some(64),
+            ..item_cost(4)
+        };
+        let model = ledger.register_worker("g/a", cost, &handle, None).unwrap();
+        push_memory(&handle, 15_000, 0);
+        (handle, model)
+    };
+    let (handle, first) = load();
+    for size in [4, 8, 16] {
+        assert_eq!(window_at_the_rate(&handle, &first, |_| 100.0), size);
+    }
+    let lost = first.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(lost.grant().unit_budget, 32);
+    lost.finish(WindowOutcome::WorkerDied);
+    drop(first);
+
+    let (handle, next) = load();
+    assert_eq!(death_cap(&ledger), Some(16));
+    for _ in 0..2 {
+        assert_eq!(window_at_the_rate(&handle, &next, |_| 100.0), 16);
+    }
+    assert_eq!(ledger.trial_for_test("g/a", GPU).0, Some(32));
+    let trial = next.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(trial.grant().unit_budget, 16);
+    trial.finish(OUT_OF_MEMORY);
+    let (run, wait, _) = ledger.trial_for_test("g/a", GPU);
+    assert_eq!((run, wait), (None, RETEST_WINDOWS));
+    assert_eq!(death_cap(&ledger), Some(16));
+    let retry = next.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(retry.grant().unit_budget, 8, "one deflation below the cap");
+}
+
 #[test]
 fn a_retry_after_a_kill_needs_two_full_clean_windows_before_growing_again() {
     let ledger = cpu_ledger(no_margin());
@@ -115,6 +156,103 @@ fn a_retry_after_a_kill_needs_two_full_clean_windows_before_growing_again() {
     assert_eq!(measured_window(&handle, &admission, 4), 4);
     assert_eq!(death_cap(&ledger), None);
     assert_eq!(measured_window(&handle, &admission, 8), 8);
+}
+
+/// Only a full retry under normal pressure can show the death cap's batch is
+/// safe. Under memory pressure the retry at the cap runs half of it, and
+/// counts as no confirmation.
+#[test]
+fn a_retry_under_memory_pressure_runs_half_the_death_cap() {
+    let ledger = cpu_ledger(no_margin());
+    let (_, first) = cpu_replica(&ledger);
+    let lost = first.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(lost.grant().unit_budget, 4);
+    lost.finish(WindowOutcome::WorkerDied);
+    drop(first);
+
+    let (handle, admission) = cpu_replica(&ledger);
+    for _ in 0..RETEST_WINDOWS {
+        assert_eq!(measured_window(&handle, &admission, 2), 2);
+    }
+    assert_eq!(measured_window(&handle, &admission, 4), 4);
+    assert_eq!(death_cap(&ledger), Some(4));
+    ledger.set_memory_pressure_for_test(mps::MemoryPressure::Warning);
+    assert_eq!(measured_window(&handle, &admission, 2), 2);
+    assert_eq!(death_cap(&ledger), Some(4));
+}
+
+#[test]
+fn a_kill_in_a_short_batch_uses_its_announced_size_even_without_a_ram_booking() {
+    use crate::inferio::worker::BatchAttempt;
+
+    let ledger = ledger(100_000, no_margin());
+    let handle = loaded(Some(1_000), Some(0));
+    let admission = register_item_worker(&ledger, "g/short", 64, &handle).unwrap();
+    push_memory(&handle, 60_000, 0);
+    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(token.grant().unit_budget, 64);
+    assert_eq!(token.grant().ram_mb, 0);
+    handle.lock().unwrap().failed_batch = Some(BatchAttempt {
+        units: 16,
+        items: 16,
+    });
+    assert!(token.finish(WindowOutcome::WorkerDied).is_none());
+    let health = &ledger.health()[0].workers[0];
+    assert_eq!(health.death_cap_units, Some(8));
+    assert_eq!(health.deflation, 0, "the private GPU was not out of memory");
+    let next = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert!(next.grant().unit_budget <= 8);
+}
+
+#[test]
+fn one_item_is_the_floor_even_when_it_costs_many_units() {
+    use crate::inferio::worker::BatchAttempt;
+
+    for unit in [CostUnit::Token, CostUnit::Pixel, CostUnit::AudioSecond] {
+        let ledger = ledger(10_000, no_margin());
+        let handle = loaded(Some(9_900), Some(0));
+        let cost = CostDimension {
+            unit,
+            aggregation: Some(CostAggregation::Sum),
+            ..item_cost(512)
+        };
+        let admission = ledger
+            .register_worker("g/big", cost, &handle, None)
+            .unwrap();
+        push_memory(&handle, 0, 0);
+        ledger.ingest_all_for_test();
+        for strike in 1..=OOM_WINDOWS_AT_FLOOR {
+            let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+            handle.lock().unwrap().failed_batch = Some(BatchAttempt {
+                units: 256,
+                items: 1,
+            });
+            let verdict = token.finish(WindowOutcome::Responded {
+                oom: Some(ErrorFrameOom::Marker),
+            });
+            assert_eq!(
+                verdict.is_some(),
+                strike == OOM_WINDOWS_AT_FLOOR,
+                "{unit:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unbooked_private_gpu_still_stops_after_three_possible_host_kills() {
+    let ledger = ledger(100_000, no_margin());
+    for strike in 1..=OOM_WINDOWS_AT_FLOOR {
+        let handle = loaded(Some(1_000), Some(0));
+        let admission = register_item_worker(&ledger, "g/a", 1, &handle).unwrap();
+        push_memory(&handle, 60_000, 0);
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert_eq!(token.grant().ram_mb, 0);
+        let verdict = token.finish(WindowOutcome::WorkerDied);
+        assert_eq!(verdict.is_some(), strike == OOM_WINDOWS_AT_FLOOR);
+        assert_eq!(ledger.health()[0].workers[0].deflation, 0);
+    }
+    assert!(ledger.was_condemned("g/a", GPU));
 }
 
 /// A repeated kill at 32 units doubles the wait for the next retry.
@@ -505,20 +643,28 @@ fn repeated_deaths_count_across_sizes_but_device_errors_stay_local() {
 /// The cap does not stand in for the verdict on a model that cannot run one
 /// item: a death and two out-of-memory windows at one item, with no room for
 /// one, still condemn the replica.
-#[test]
-fn a_capped_model_is_still_condemned_at_the_one_item_floor() {
-    let ledger = cpu_ledger(no_margin());
+#[tokio::test(start_paused = true)]
+async fn a_capped_model_is_still_condemned_at_the_one_item_floor() {
+    let ledger = cpu_ledger(VramBudget::default());
     let handle = loaded_cpu(Some(CPU_RAM_MB));
     let admission = ledger
         .register_worker("g/a", item_cost(4), &handle, None)
         .expect("admitted");
     push_memory_with_total(&handle, 0, 0, Some(CPU_RAM_MB), "ram");
     ledger.ingest_all_for_test();
+    // At zero the host guard never dispatches, so the wait itself
+    // cannot count as a death or a failed single-item attempt.
+    let blocked = admission.request_grant(1, None, 1, 0).unwrap();
+    assert!(blocked.wait_for_room(|| false).await.is_err());
+    assert_eq!(death_cap(&ledger), None);
+    // One MiB above the host floor allows an unpriced single input.
+    // That is still well below its estimated one-item appetite.
+    push_memory_with_total(&handle, CPU_RAM_MB / 10 + 1, 0, Some(CPU_RAM_MB), "ram");
+    ledger.ingest_all_for_test();
+    assert_eq!(ledger.headroom_mb(cpu::DEVICE_KEY), 1);
     let window = |outcome| {
-        let token = admission
-            .request_grant(u64::MAX, None, 1, 0)
-            .expect("granted");
-        assert_eq!(token.grant().unit_budget, 1, "no room: one item");
+        let token = admission.request_grant(1, None, 1, 0).expect("granted");
+        assert_eq!((token.grant().unit_budget, token.grant().mb), (1, 1));
         token.finish(outcome)
     };
     let oom = WindowOutcome::Responded {
@@ -1705,10 +1851,21 @@ fn an_out_of_memory_window_the_room_did_not_size_leaves_the_pool_margin() {
     let died = room_window(&handle, &admission, WindowOutcome::WorkerDied);
     assert_eq!((died, steps()), ((100, 1_000, true), 0), "a death");
 
+    // The host-kill retry limit now applies even without a separate
+    // host booking. Tighten the room below it to test an aborted
+    // device-sized window independently of that limit.
+    room(&ledger, &handle, 25);
     let token = admission
         .request_grant(u64::MAX, None, 1, 0)
         .expect("granted");
-    assert!(token.grant().squeezed);
+    assert_eq!(
+        (
+            token.grant().unit_budget,
+            token.grant().mb,
+            token.grant().squeezed
+        ),
+        (2, 20, true)
+    );
     handle
         .lock()
         .unwrap()
@@ -1859,5 +2016,135 @@ fn out_of_memory_windows_raise_the_pool_margin_three_times_at_most() {
         (margin(1) - POOL_MARGIN_MAX_CUDA).abs() < 1e-9,
         "{}",
         margin(1)
+    );
+    assert_eq!(margin_steps(&ledger, "g/wide", GPU), 1);
+    // A clamped raise must not log a change, burn a step, or leave
+    // extra steps to apply to later, lower ratios.
+    assert_eq!(room_window(&wide, &admission, OUT_OF_MEMORY).0, 50);
+    assert_eq!(margin_steps(&ledger, "g/wide", GPU), 1);
+}
+
+/// Only a device shortfall attributable to this model's own batch
+/// warrants raising its price. A late claim consumes the same room.
+#[test]
+fn a_new_external_or_internal_claim_does_not_raise_the_victims_margin() {
+    for other_worker in [false, true] {
+        let (ledger, handle, admission) = at_the_rooms_limit();
+        let other = other_worker.then(|| fitted_replica(&ledger, "g/b"));
+        room(&ledger, &handle, if other_worker { 1_100 } else { 1_000 });
+        let _held = other
+            .as_ref()
+            .map(|(_, neighbour)| neighbour.request_grant(10, None, 1, 0).unwrap());
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert_eq!((token.grant().unit_budget, token.grant().mb), (100, 1000));
+        match &other {
+            Some((neighbour, _)) => push_memory(neighbour, 400, 700),
+            None => push_memory(&handle, 400, 0),
+        }
+        token.finish(OUT_OF_MEMORY);
+        assert_eq!(margin_steps(&ledger, "g/a", GPU), 0);
+    }
+}
+
+/// A full growth trial just inside the room can fail for exactly the
+/// same reason as one cut to it. An equally large short queue can't
+/// tell us that a growth trial would run at this size.
+#[test]
+fn a_full_step_close_to_the_room_limit_can_raise_the_margin() {
+    for queue in [Some(500), None] {
+        let (ledger, handle, admission) = at_the_rooms_limit();
+        let size = queue.unwrap_or(512);
+        room(&ledger, &handle, size * 10 + 60);
+        let token = admission
+            .request_grant(queue.unwrap_or(u64::MAX), None, 1, 0)
+            .unwrap();
+        assert_eq!(token.grant().unit_budget, size);
+        assert!(!token.grant().squeezed);
+        token.finish(OUT_OF_MEMORY);
+        assert_eq!(
+            margin_steps(&ledger, "g/a", GPU),
+            u32::from(queue.is_none())
+        );
+    }
+}
+
+/// A real store and a new process's empty pool history. Once the new
+/// process measures its allocator ratio, it must still avoid the failed
+/// size near the room's edge.
+#[test]
+fn a_restarted_replica_avoids_a_recent_room_sized_oom() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || {
+        CalibrationStore::with_debounce(
+            StorePaths {
+                shipped_dirs: Vec::new(),
+                local_path: root.path().join("inferio/calibration.toml"),
+            },
+            StoreEnv {
+                platform: "linux".to_owned(),
+                backend: "cuda".to_owned(),
+                generator: "panoptikon test".to_owned(),
+            },
+            Duration::ZERO,
+        )
+    };
+    let start = |store: Arc<CalibrationStore>| {
+        VramLedger::for_test_with(&[(GPU, "TEST 9000", 200_000)], no_margin(), Some(store))
+    };
+    {
+        let store = open();
+        let ledger = start(store.clone());
+        let (handle, admission) = fitted_replica(&ledger, "g/a");
+        room(&ledger, &handle, 1000);
+        assert_eq!(room_window(&handle, &admission, OUT_OF_MEMORY).0, 100);
+        assert_eq!(room_window(&handle, &admission, CLEAN).0, 90);
+        store.flush();
+    }
+    let store = open();
+    let seed = store.lookup(&item_query("g/a")).unwrap();
+    assert!(seed.local);
+    assert_eq!(seed.device_margins[GPU].failed_units, 100);
+    // A card of the same architecture can use this model's fit without
+    // inheriting the other card's recent failure.
+    let other_gpu = "GPU-bbbb";
+    let other = VramLedger::for_test_with(
+        &[(other_gpu, "TEST 9000", 200_000)],
+        no_margin(),
+        Some(store.clone()),
+    );
+    let peer = loaded_on(other_gpu, Some(1000), Some(0));
+    let _admission = register_item_worker(&other, "g/a", 4, &peer).unwrap();
+    assert!(
+        other.lock().calibration[&("g/a".to_owned(), other_gpu.to_owned())]
+            .device_margin
+            .is_none()
+    );
+
+    let ledger = start(store.clone());
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    room(&ledger, &handle, 1000);
+    let mut budgets = Vec::new();
+    for _ in 0..10 {
+        budgets.push(room_window(&handle, &admission, CLEAN).0);
+    }
+    assert!(budgets.iter().any(|units| *units >= 75), "{budgets:?}");
+    assert!(budgets.iter().all(|units| *units <= 90), "{budgets:?}");
+
+    // A clean larger window in genuinely greater room retires the
+    // correction. An aborted grant alone is not proof of recovery.
+    room(&ledger, &handle, 2000);
+    ledger.set_knee_for_test("g/a", GPU, 128);
+    let aborted = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert!(aborted.grant().unit_budget >= 100);
+    drop(aborted);
+    let floor = || store.lookup(&item_query("g/a")).unwrap().device_margins[GPU].floor();
+    assert_eq!(floor(), Some(1.1));
+    assert!(room_window(&handle, &admission, CLEAN).0 >= 100);
+    store.flush();
+    assert_eq!(floor(), None);
+    assert_eq!(
+        open().lookup(&item_query("g/a")).unwrap().device_margins[GPU].floor(),
+        None
     );
 }

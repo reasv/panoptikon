@@ -38,10 +38,8 @@ pub(super) fn admitted_units(
     (bounded >> entry.deflation.min(63)).max(1)
 }
 
-/// The ring's observations that may be compared with each other now, as
-/// `(units, units/sec)` in ring order: those taken in the conditions that
-/// prevail ([`ThroughputSample::conditions`]), warm-up left out.
-pub(super) fn comparable(samples: &VecDeque<ThroughputSample>) -> Vec<(u64, f64)> {
+/// The ring's observations under the prevailing conditions, warm-up left out.
+fn matching(samples: &VecDeque<ThroughputSample>) -> impl Iterator<Item = &ThroughputSample> {
     // The conditions of most of the last two windows' batches; the newest
     // of them on a tie.
     let recent: Vec<_> = samples
@@ -52,12 +50,15 @@ pub(super) fn comparable(samples: &VecDeque<ThroughputSample>) -> Vec<(u64, f64)
         .map(ThroughputSample::conditions)
         .collect();
     let count = |conditions| recent.iter().filter(|other| **other == conditions).count();
-    let Some(conditions) = recent.iter().copied().rev().max_by_key(|c| count(*c)) else {
-        return Vec::new();
-    };
+    let conditions = recent.iter().copied().rev().max_by_key(|c| count(*c));
     samples
         .iter()
-        .filter(|sample| sample.decides() && sample.conditions() == conditions)
+        .filter(move |sample| sample.decides() && Some(sample.conditions()) == conditions)
+}
+
+/// Comparable observations as `(units, units/sec)` in ring order.
+pub(super) fn comparable(samples: &VecDeque<ThroughputSample>) -> Vec<(u64, f64)> {
+    matching(samples)
         .map(|sample| (sample.units, sample.units_per_sec))
         .collect()
 }
@@ -144,6 +145,11 @@ pub(super) fn relative_mad(values: &mut [f64]) -> Option<f64> {
     Some(mad / centre)
 }
 
+/// The median of `rates` and their count, for the trial lines.
+fn summary(rates: &[f64]) -> (Option<f64>, usize) {
+    (median(&mut rates.to_vec()), rates.len())
+}
+
 pub(super) fn median(values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -191,6 +197,70 @@ pub(super) fn faster(lo: &[f64], hi: &[f64], factor: f64, band: f64) -> Option<b
 fn share(base: f64, from: u64, to: u64) -> f64 {
     let doublings = (to.max(1) as f64 / from.max(1) as f64).log2().abs();
     base.powf(doublings.min(1.0))
+}
+
+/// A sustained change of speed can make many consecutive batches at the
+/// next size look faster. Before leaving a settled size, check two separate
+/// visits to the fastest size, each bracketed by the working size. Both
+/// visits must beat their adjacent controls by the existing plateau band.
+/// `Err` asks for the missing side. Stored rates have no live grant.
+pub(super) fn repeated_gain(
+    samples: &VecDeque<ThroughputSample>,
+    working: u64,
+    best: u64,
+) -> Result<bool, u64> {
+    let mut visits: Vec<(u64, Vec<f64>)> = Vec::new();
+    let mut after = 0;
+    let mut through = 0;
+    for sample in matching(samples) {
+        let Some(window) = sample.window else {
+            continue;
+        };
+        let size = window.budget;
+        let below = if size == working {
+            working / 2
+        } else if size == best && !visits.is_empty() {
+            working
+        } else {
+            continue;
+        };
+        if window.grant <= after || !is_size(sample.units, size, below) {
+            continue;
+        }
+        // A partial batch cannot change sides within one grant. When
+        // replicas overlap, wait for a grant issued after the other side
+        // settled. Count a contiguous stretch at one size as one visit.
+        if visits.last().is_none_or(|(last, _)| *last != size) {
+            if window.grant <= through {
+                continue;
+            }
+            if visits.len() == 5 {
+                break;
+            }
+            after = through;
+            visits.push((size, Vec::new()));
+        }
+        through = through.max(window.through);
+        if let Some((_, rates)) = visits.last_mut() {
+            rates.push(sample.units_per_sec);
+        }
+    }
+    if visits.len() < 5 {
+        return Err(if visits.len().is_multiple_of(2) {
+            working
+        } else {
+            best
+        });
+    }
+    let rates: Vec<_> = visits
+        .iter_mut()
+        .filter_map(|(_, rates)| median(rates))
+        .collect();
+    let [a, b, c, d, e] = rates.as_slice() else {
+        return Ok(false);
+    };
+    let factor = share(1.0 / KNEE_RATIO, working, best);
+    Ok(*b > factor * a.max(*c) && *d > factor * c.max(*e))
 }
 
 /// What a settled trial window leaves to do.
@@ -347,10 +417,10 @@ impl VramLedger {
     /// So paging another program began while our batches ran inside the pool
     /// they held, or below the bound, leaves the bound.
     ///
-    /// Otherwise a clean window that ran full doubles the cap: above normal up
-    /// to that bound, at normal until it reaches the batch size admitted,
-    /// where it lifts. The bound lasts as long as the cap, so a warning that
-    /// returns first grows back to the same bound.
+    /// A clean full window at the cap doubles it. At warning, once
+    /// paging stops, recovery ends at the earlier bound. At normal it
+    /// continues up to the admitted size and the cap lifts. A return to
+    /// warning before that point still respects the earlier bound.
     pub(super) fn note_pressure_size_locked(
         state: &mut LedgerState,
         worker: WorkerId,
@@ -406,7 +476,8 @@ impl VramLedger {
                 halved_at: halves.then(Instant::now).or(halved_at),
             })
         } else if let Some(cap) = cap {
-            let grown = if ran_full && !negative {
+            // Filling a smaller grant only proves that smaller size.
+            let grown = if ran_full && !negative && charge.unit_budget >= cap.units {
                 cap.units.saturating_mul(2)
             } else {
                 cap.units
@@ -451,12 +522,27 @@ impl VramLedger {
             return;
         };
         let pays = entry.can_repay_trial(charge.requests);
+        // A trial asks for twice the working size first, in windows as many
+        // requests deeper: the work left must repay those, or the trial
+        // could not run one and would sit in every later job that short.
+        let deeper = |working: u64| {
+            let requests = u128::from(working.saturating_mul(2)) * charge.requests as u128
+                / u128::from(charge.size_asked.max(1));
+            entry.can_repay_trial(usize::try_from(requests).unwrap_or(usize::MAX))
+        };
         let band = self.budgets.for_gpu(&entry.gpu).knee_dispersion_in_force();
         let deflated = entry.deflation > 0;
         // Neither the cold item cap nor a step toward a larger opening
-        // target establishes a working size.
+        // target establishes a working size. A shape ceiling or death cap
+        // below that target holds the replica, and the size it holds it at
+        // is its working size; not a larger one, run before this window
+        // set the ceiling.
+        let held = Self::batch_ceiling_locked(state, entry)
+            .map_or(charge.size_asked, |ceiling| charge.size_asked.min(ceiling));
         let working_up = (entry.has_ram_side() || entry.opening_units > entry.seed_units)
-            && (charge.item_cap.is_some() || charge.unit_budget < charge.size_asked);
+            && (charge.item_cap.is_some() || charge.unit_budget != held);
+        // Unlike the trial cadence, the shape ceiling is not stored.
+        let shape_held = shape_ceiling_for(cal_locked(state, entry), entry);
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         let Some(cal) = state.calibration.get_mut(&key) else {
             return;
@@ -529,8 +615,13 @@ impl VramLedger {
             {
                 cal.room_cut = false;
                 cal.failed_trials = 0;
+                cal.shape_held_trials = 0;
                 cal.retest_after = 0;
-                Trial::start(working, true)
+                // A restart may still be warming its first window. A
+                // measured incumbent needs a recheck when room returns.
+                let opening =
+                    !cal.knee_is_local || rates_at(&samples, working, working / 2).is_empty();
+                Trial::start(working, opening)
             }
             None => {
                 let own = rates_at(&samples, working, working / 2);
@@ -538,7 +629,7 @@ impl VramLedger {
                     return;
                 }
                 cal.retest_after = cal.retest_after.saturating_sub(1);
-                if cal.retest_after > 0 || !pays {
+                if cal.retest_after > 0 || !deeper(working) {
                     return;
                 }
                 Trial::start(working, !cal.knee_is_local)
@@ -561,7 +652,14 @@ impl VramLedger {
                 false => charge.unit_budget,
             };
         }
-        let step = Self::trial_step(cal, &key, &mut trial, &samples, asked_up, band);
+        let checking = std::mem::take(&mut trial.confirming);
+        let step = if checking && charge.size_asked == trial.run && charge.unit_budget != trial.run
+        {
+            // Room or a ceiling took away a side of the comparison.
+            Step::Over
+        } else {
+            Self::trial_step(cal, &key, &mut trial, &samples, asked_up, band)
+        };
         cal.trial = Some(trial);
         match step {
             Step::Run(size) => {
@@ -570,7 +668,17 @@ impl VramLedger {
                 }
             }
             Step::Over => {
-                if Self::end_trial(cal, &key, Over::Judged) {
+                // The shape ceiling held the working size, so only the
+                // smaller size could be measured: the trial lengthens this
+                // run's wait, not the stored one.
+                let smaller_only = shape_held
+                    .is_some_and(|ceiling| ceiling as f64 * SAME_SIZE_RATIO <= working as f64)
+                    && cal.trial.is_some_and(|trial| !trial.moved);
+                let trim = Self::end_trial(cal, &key, Over::Judged);
+                if smaller_only {
+                    cal.shape_held_trials = cal.shape_held_trials.saturating_add(1);
+                }
+                if trim {
                     Self::flag_trial_trims_locked(state, &key);
                 }
             }
@@ -631,6 +739,7 @@ impl VramLedger {
             cal.throughput.push_front(ThroughputSample {
                 units: *units,
                 units_per_sec: *units_per_sec,
+                window: None,
                 occupants: 0,
                 grew_pool: None,
                 warmup: false,
@@ -662,11 +771,34 @@ impl VramLedger {
             Err(next) => return Some(next),
         };
         if earned > working {
+            if !trial.opening {
+                // Placement may keep an intermediate size within the
+                // fastest one's band. Recheck the gain that justified it.
+                let best = sizes[fastest(sizes, band)?].0;
+                match repeated_gain(&cal.throughput, working, best) {
+                    Ok(true) => {}
+                    Err(next) if trial.windows < TRIAL_WINDOWS => {
+                        trial.confirming = true;
+                        return Some(next);
+                    }
+                    _ => return None,
+                }
+            }
+            let rates_of = |units| {
+                let rates = sizes.iter().find(|(size, _)| *size == units);
+                summary(rates.map_or(&[][..], |(_, rates)| rates))
+            };
+            let ((from_rate, from_samples), (rate, samples)) =
+                (rates_of(working), rates_of(earned));
             tracing::debug!(
                 model = %key.0,
                 gpu = %key.1,
                 from_units = working,
                 units = earned,
+                from_rate,
+                from_samples,
+                rate,
+                samples,
                 "a larger batch size measured faster and is kept"
             );
             cal.knee_units = Some(earned);
@@ -743,6 +875,12 @@ impl VramLedger {
                 } else {
                     faster(&lower_rates, top_rates, step, band)
                 };
+                // A full comparison without a gain ends the opening's
+                // fast climb. A later gain, even on this trial's look-ahead,
+                // needs the same check as leaving a settled size.
+                if confirmed && verdict == Some(false) {
+                    trial.opening = false;
+                }
                 match verdict {
                     None if lower_rates.len().min(top_rates.len()) < enough => {
                         return Step::Run(if lower_rates.len() < top_rates.len() {
@@ -757,7 +895,9 @@ impl VramLedger {
             if gains == Some(true) {
                 // What is measured so far may place the working size higher
                 // already.
-                Self::keep_earned(cal, key, trial, &sizes, band, 0);
+                if let Some(size) = Self::keep_earned(cal, key, trial, &sizes, band, 0) {
+                    return Step::Run(size);
+                }
                 working = cal.knee_units.unwrap_or(working);
             }
             // The next doubling: after a gain, and once past a doubling that
@@ -798,24 +938,41 @@ impl VramLedger {
                 return Step::Over;
             }
             let smaller_rates = rates_at(samples, smaller, smaller / 2);
+            // No batch of an item larger than `smaller` is one of that
+            // size: two windows asked for it ran none, so it cannot be run.
+            if smaller_rates.is_empty() && trial.windows >= 2 {
+                return Step::Over;
+            }
             // The fastest size the trial measured, the working size included.
             let own = rates_at(samples, working, smaller);
-            let mut best_rates = rates_at(samples, trial.best.0, trial.best.1);
-            if quiet_rate(&own, band) > quiet_rate(&best_rates, band) {
+            let best = rates_at(samples, trial.best.0, trial.best.1);
+            let best_rates = if quiet_rate(&own, band) > quiet_rate(&best, band) {
                 trial.best = (working, smaller);
-                best_rates = own;
-            }
+                &own
+            } else {
+                &best
+            };
             let within = share(1.0 / KNEE_RATIO, smaller, trial.best.0);
             // The working size is left only on a clear difference.
             let confirmed = smaller_rates.len().min(best_rates.len()) >= CONFIRM_SAMPLES;
             let errors = if confirmed { HOLD_ERRORS } else { CLEAR_ERRORS };
-            match clearly_faster(&smaller_rates, &best_rates, within, band, errors) {
+            match clearly_faster(&smaller_rates, best_rates, within, band, errors) {
                 Some(false) => {
+                    let (from_rate, from_samples) = summary(&own);
+                    let (rate, smaller_samples) = summary(&smaller_rates);
+                    let (best_rate, best_samples) = summary(best_rates);
                     tracing::debug!(
                         model = %key.0,
                         gpu = %key.1,
                         from_units = working,
                         units = smaller,
+                        from_rate,
+                        from_samples,
+                        rate,
+                        samples = smaller_samples,
+                        best_units = trial.best.0,
+                        best_rate,
+                        best_samples,
                         "a smaller batch size measured as fast and is kept"
                     );
                     working = smaller;
@@ -850,10 +1007,26 @@ impl VramLedger {
             return false;
         };
         let working = cal.knee_units.unwrap_or(0);
+        // What the trial measured at the working size and at its fastest
+        // size, before the other sizes are dropped.
+        let samples = comparable(&cal.throughput);
+        let measured = ladder(&samples, working.max(1), trial.largest);
+        let (rate, rate_samples) = summary(&measured[0].1);
+        let (best_units, (best_rate, best_samples)) = measured
+            .iter()
+            .map(|(size, rates)| (*size, summary(rates)))
+            .filter(|(_, (rate, _))| rate.is_some())
+            .max_by(|a, b| {
+                a.1.0
+                    .partial_cmp(&b.1.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or((working, (rate, rate_samples)));
         if over == Over::PutOff {
             cal.retest_after = RETEST_WINDOWS;
         } else if over == Over::Judged && trial.moved {
             cal.failed_trials = 0;
+            cal.shape_held_trials = 0;
             cal.retest_after = RETEST_WINDOWS;
         } else {
             cal.retest_after = RETEST_WINDOWS << cal.failed_trials.min(RETEST_MAX_DOUBLINGS);
@@ -871,6 +1044,11 @@ impl VramLedger {
             units = working,
             moved = trial.moved,
             largest_units = trial.largest,
+            rate,
+            rate_samples,
+            best_units,
+            best_rate,
+            best_samples,
             retest_after_windows = cal.retest_after,
             "a batch size trial is over"
         );

@@ -2,6 +2,7 @@
 //! condemning a replica that cannot run one item.
 
 use super::*;
+use crate::inferio::worker::BatchAttempt;
 
 /// How the host read an out-of-memory condition from an error frame (which
 /// carries no `oom_class`). Host failures are priced separately on discrete GPUs.
@@ -83,9 +84,9 @@ impl VramLedger {
     /// one that failed while macOS was paging, which leaves every window that
     /// little room.
     ///
-    /// A worker that died running one unit counts whatever room the ledger
-    /// saw, where a death may be a host RAM kill ([`death_may_be_ram`]): the
-    /// batch cannot shrink further. The count passes to the next replica.
+    /// A memory kill while running one item counts whatever room the ledger
+    /// saw, even when paging. A separate count of consecutive fatal exits
+    /// bounds restart loops at any size. Both survive a worker reload.
     ///
     /// Confirmed host failures at one item also count regardless of VRAM.
     /// Both use a temporary refusal. Only device failures establish a GPU
@@ -97,24 +98,47 @@ impl VramLedger {
         state: &mut LedgerState,
         worker: WorkerId,
         charge: Option<GrantCharge>,
+        attempted: Option<BatchAttempt>,
         event: FloorEvent,
     ) -> Option<UnrunnableReplica> {
         let entry = state.workers.get(&worker)?;
-        let one_unit = self.one_unit_appetite_mb_locked(state, entry);
+        let one_unit = attempted
+            .filter(|batch| batch.items == 1)
+            .and_then(|batch| Self::grant_price_locked(state, entry).map(|p| p.cost(batch.units)))
+            .unwrap_or_else(|| self.one_unit_appetite_mb_locked(state, entry));
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         // Confirmed single-item host failures cannot be solved by freeing
         // VRAM. Use the same expiring refusal as a possible host OOM kill.
         let fatal = matches!(event, FloorEvent::Death | FloorEvent::Crash);
         let temporary = fatal || matches!(event, FloorEvent::HostSingle);
         let at_floor = matches!(event, FloorEvent::HostSingle)
-            || matches!(event, FloorEvent::Device | FloorEvent::Death)
-                && charge
-                    .filter(|charge| !charge.pressure.paging())
-                    .is_some_and(|charge| {
-                        charge.unit_budget <= 1
-                            && ((charge.room as f64) < one_unit
-                                || (temporary && death_may_be_ram(state, &key.1, &charge)))
-                    });
+            || charge.is_some_and(|charge| {
+                let one_item = attempted.map_or(
+                    charge.item_cap == Some(1) || charge.unit_budget <= 1,
+                    |batch| batch.items == 1,
+                );
+                one_item
+                    && (matches!(event, FloorEvent::Death)
+                        || (matches!(event, FloorEvent::Device)
+                            && !charge.pressure.paging()
+                            && (charge.room as f64) < one_unit))
+            });
+        // A neighbour's reservation or retained pool may be exactly
+        // what was missing. A refusal based on the whole GPU would then
+        // survive even after the neighbour unloaded. Allow one further
+        // run of floor strikes for a requested release to land and bound
+        // the refusal if contention persists.
+        let contended = at_floor
+            && matches!(event, FloorEvent::Device)
+            && charge.is_some_and(|charge| {
+                let peers = state
+                    .workers
+                    .iter()
+                    .filter(|(id, _)| **id != worker)
+                    .map(|(_, peer)| peer.charge_on(&entry.gpu))
+                    .fold(0_u64, u64::saturating_add);
+                charge.peak_occupants > 0 || charge.room.saturating_add(peers) as f64 >= one_unit
+            });
         let entry = state.workers.get_mut(&worker)?;
         if matches!(event, FloorEvent::Clean) {
             entry.oom_at_floor = 0;
@@ -141,18 +165,26 @@ impl VramLedger {
                 state.calibration.entry(key).or_default().floor_strikes = entry.oom_at_floor;
             }
         }
-        if strikes < OOM_WINDOWS_AT_FLOOR {
+        let threshold = if contended {
+            2 * OOM_WINDOWS_AT_FLOOR
+        } else {
+            OOM_WINDOWS_AT_FLOOR
+        };
+        if strikes < threshold {
             return None;
         }
         let inference_id = entry.inference_id.clone();
         let gpu = entry.gpu.clone();
         let base_mb = entry.base_mb.unwrap_or(0);
-        // A death says nothing about what the model needs: no working set.
-        if temporary {
-            state
-                .death_verdicts
-                .insert((inference_id.clone(), gpu.clone()), Instant::now());
+        // A death or temporary contention says nothing about what the
+        // model needs on this device when the competing claim is gone.
+        if temporary || contended {
+            state.death_verdicts.insert(
+                (inference_id.clone(), gpu.clone()),
+                (Instant::now(), strikes),
+            );
             return Some(UnrunnableReplica {
+                windows: strikes,
                 inference_id,
                 room_mb: self.limit_locked(state, &gpu),
                 gpu,
@@ -170,6 +202,7 @@ impl VramLedger {
             .remembered_working_sets
             .insert((inference_id.clone(), gpu.clone()), needs_mb);
         Some(UnrunnableReplica {
+            windows: strikes,
             inference_id,
             room_mb: self.limit_locked(state, &gpu),
             gpu,
@@ -214,6 +247,7 @@ impl VramLedger {
     /// model here. Not while macOS is paging, which leaves any batch too
     /// little room.
     pub(super) fn raise_pool_margin_locked(
+        &self,
         state: &mut LedgerState,
         worker: WorkerId,
         charge: GrantCharge,
@@ -221,16 +255,50 @@ impl VramLedger {
         if !charge.room_bound || charge.unit_budget <= 1 || charge.pressure.paging() {
             return;
         }
+        // The failed grant has already been removed. Add back this
+        // worker's own pool just as admission did. If a new external
+        // allocation or a neighbour's overrun has consumed the booked
+        // room, the failure does not establish that our price was low.
+        Self::refresh_pools_locked(state);
         let Some(entry) = state.workers.get(&worker) else {
             return;
         };
+        if entry.gpu != cpu::DEVICE_KEY {
+            let margin = self.effective_margin_locked(state, entry);
+            let room = self.overdraft_with_margin_locked(state, &entry.gpu, margin)
+                + i128::from(entry.free_pool_mb());
+            if room < i128::from(charge.mb) {
+                tracing::debug!(
+                    model = %entry.inference_id,
+                    gpu = %entry.gpu,
+                    booked_mb = charge.mb,
+                    room_now_mb = %room,
+                    "keeping the pool margin after a competing allocation"
+                );
+                return;
+            }
+        }
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         let before = Self::pool_margin_locked(state, entry);
+        let maximum = headroom::pool_margins(state, &entry.gpu).1;
+        if before >= maximum {
+            return;
+        }
+        let private_gpu = entry.gpu != cpu::DEVICE_KEY
+            && !state.metal_allocator
+            && Self::host_ram_mb_locked(state, &entry.gpu).is_none();
         let cal = state.calibration.entry(key.clone()).or_default();
         if cal.oom_margin_steps >= OOM_MARGIN_MAX_STEPS {
             return;
         }
         cal.oom_margin_steps += 1;
+        if private_gpu {
+            cal.device_margin = Some(DeviceMargin::changed(
+                cal.device_margin,
+                charge.unit_budget,
+                (before * OOM_MARGIN_STEP).min(maximum),
+            ));
+        }
         let after = state
             .workers
             .get(&worker)
@@ -243,14 +311,16 @@ impl VramLedger {
             pool_margin_before = before,
             pool_margin = after,
             "a window sized by this device's room ran out of memory; raised \
-             this model's pool margin here until the server restarts"
+             this model's pool margin on this device"
         );
     }
 
     /// A replica whose process died holding a granted window (`charge`).
     ///
-    /// Cap at half the budget even when the queue limited the batch.
-    /// Full clean windows earn a retry under the normal live memory limits.
+    /// Halve the batch the packer actually started. For an older worker or a
+    /// kill during decoding only the grant is known. A host allocation can
+    /// fail even before its first RAM estimate was booked. Full clean windows
+    /// earn a retry under the normal live memory limits.
     ///
     /// On a unified-memory device the death is also a negative: the replica
     /// is deflated and its (model, GPU) anchor halved, for this run only.
@@ -259,13 +329,19 @@ impl VramLedger {
         state: &mut LedgerState,
         worker: WorkerId,
         charge: Option<GrantCharge>,
+        attempted: Option<BatchAttempt>,
     ) -> Option<DeathNegative> {
         let charge = charge?;
         let entry = state.workers.get(&worker)?;
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         let unified_ram_mb = state.gpus.get(&key.1)?.unified_ram_mb;
-        if death_may_be_ram(state, &key.1, &charge) {
-            let cap = (charge.unit_budget / 2).max(1);
+        {
+            let units = attempted.map_or(charge.unit_budget, |batch| batch.units);
+            let cap = if attempted.is_some_and(|batch| batch.items == 1) {
+                units.min(charge.unit_budget)
+            } else {
+                (units / 2).max(1)
+            };
             let cal = state.calibration.entry(key.clone()).or_default();
             let cap = cal.death_cap_units.map_or(cap, |held| held.min(cap));
             cal.death_cap_units = Some(cap);
@@ -275,7 +351,7 @@ impl VramLedger {
             tracing::warn!(
                 model = %key.0,
                 gpu = %key.1,
-                died_at_units = charge.unit_budget,
+                died_at_units = units,
                 batch_cap_units = cap,
                 retest_after = cal.death_retest_after,
                 "possible memory kill, limiting batches until full windows run cleanly"
@@ -306,21 +382,12 @@ impl VramLedger {
     }
 }
 
-/// Whether a death holding `charge` on `gpu` may be the kernel killing the
-/// worker for host RAM: on a unified-memory device, or with host RAM booked.
-fn death_may_be_ram(state: &LedgerState, gpu: &str, charge: &GrantCharge) -> bool {
-    charge.ram_mb > 0
-        || state
-            .gpus
-            .get(gpu)
-            .is_some_and(|gpu| gpu.unified_ram_mb.is_some())
-}
-
-/// A replica that ran out of memory, or died, [`OOM_WINDOWS_AT_FLOOR`] windows
-/// running at one item. [`GrantToken::finish`] hands it to the dispatcher, which fails
-/// the model.
+/// Repeated deaths or one-item allocation failures. Contention doubles the
+/// usual [`OOM_WINDOWS_AT_FLOOR`] threshold. [`GrantToken::finish`] hands
+/// this verdict to the dispatcher, which fails the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnrunnableReplica {
+    pub(super) windows: u32,
     pub inference_id: String,
     pub gpu: String,
     /// The measured base; `0` when the load reported none.
@@ -331,7 +398,7 @@ pub struct UnrunnableReplica {
     /// The GPU's limit with the reserve deducted, which a window is priced
     /// against; the refusal room and `needs_mb` leave the margin reserve out.
     pub room_mb: u64,
-    /// The last strike was a worker death or a host allocation failure.
+    /// The last strike was a death, a host failure or a contended device failure.
     /// `needs_mb` is 0 and the refusal lapses after this duration.
     pub refusal_duration: Option<Duration>,
 }
@@ -344,7 +411,7 @@ impl std::fmt::Display for UnrunnableReplica {
                 "the worker of model {} failed {} times in a row \
                  on device {}; it is not loaded there again for {} s",
                 self.inference_id,
-                OOM_WINDOWS_AT_FLOOR,
+                self.windows,
                 self.gpu,
                 duration.as_secs()
             );
@@ -356,12 +423,7 @@ impl std::fmt::Display for UnrunnableReplica {
              its base is {} MiB of the {} MiB this GPU lends a window after \
              its reserve, and one item on top of it did not fit; the next \
              load of it here is refused until this GPU has room for {} MiB",
-            self.inference_id,
-            self.gpu,
-            OOM_WINDOWS_AT_FLOOR,
-            self.base_mb,
-            self.room_mb,
-            self.needs_mb
+            self.inference_id, self.gpu, self.windows, self.base_mb, self.room_mb, self.needs_mb
         )
     }
 }

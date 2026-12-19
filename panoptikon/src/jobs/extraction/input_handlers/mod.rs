@@ -111,7 +111,10 @@ mod tests {
     #[tokio::test]
     async fn over_budget_single_input_is_a_resource_verdict() {
         let input = |bytes: usize| {
-            InferenceInput::new(json!({}), Some(InferenceFile::Bytes(vec![0u8; bytes])))
+            InferenceInput::new(
+                json!({}),
+                Some(InferenceFile::Bytes(vec![0u8; bytes].into())),
+            )
         };
         assert!(check_frame_budget(&[input(1024)], 4096).await.is_ok());
 

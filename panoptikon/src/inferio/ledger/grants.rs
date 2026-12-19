@@ -13,6 +13,33 @@ pub struct WindowUnits {
     pub largest: u64,
 }
 
+/// A window can wait only in its dispatcher task, outside the ledger
+/// lock. While it waits, other replicas must be able to finish and give
+/// back all the memory it needs.
+#[derive(Clone, Copy)]
+struct WindowRequest {
+    window_units: WindowUnits,
+    user_cap_items: Option<u32>,
+    window_requests: usize,
+    queued_behind: usize,
+    byte_bound: bool,
+}
+
+#[derive(Clone, Copy)]
+enum WaitFor {
+    HostRam,
+    Device,
+}
+
+impl WaitFor {
+    fn message(self) -> &'static str {
+        match self {
+            Self::HostRam => "Not enough host RAM to run one input. Free some memory and retry.",
+            Self::Device => "Waiting for another batch on this device to finish.",
+        }
+    }
+}
+
 /// The settle line's `clamped` field: `none`, or each clamp reason in
 /// first-seen order joined by `+` (a clamp naming no reason is `memory`).
 pub(super) fn clamp_log_field(clamps: &[Option<String>]) -> String {
@@ -84,6 +111,74 @@ impl VramLedger {
         queued_behind: usize,
         byte_bound: bool,
     ) -> Option<GrantToken> {
+        self.try_grant(
+            worker,
+            WindowRequest {
+                window_units,
+                user_cap_items,
+                window_requests,
+                queued_behind,
+                byte_bound,
+            },
+            false,
+        )
+    }
+
+    /// Whether a squeezed grant asks idle neighbours for their pools. A
+    /// replica memory held at its working size asks for twice that size in
+    /// every window ([`Self::size_locked`]), and a grant of at least the
+    /// working size is short only of that doubling: it asks only when the
+    /// pools that would be released, with its share, pay for the window it
+    /// asked for. Any other squeeze asks.
+    fn trims_pay_for_squeeze_locked(
+        state: &LedgerState,
+        worker: WorkerId,
+        size_asked: u64,
+        wanted: u64,
+        share_mb: u64,
+        unit_budget: u64,
+    ) -> bool {
+        let Some(entry) = state.workers.get(&worker) else {
+            return true;
+        };
+        let doubling = cal_locked(state, entry)
+            .filter(|cal| cal.room_cut && cal.trial.is_none())
+            .and_then(|cal| cal.knee_units)
+            .is_some_and(|working| size_asked > working && unit_budget >= working);
+        let Some(price) = Self::grant_price_locked(state, entry).filter(|_| doubling) else {
+            return true;
+        };
+        // The pools `flag_trims_locked` would ask an idle neighbour for.
+        let releasable: u64 = state
+            .workers
+            .iter()
+            .filter(|(id, peer)| {
+                **id != worker
+                    && peer.gpu == entry.gpu
+                    && peer.idle_for(IDLE_BEFORE_TRIM)
+                    && peer.reusable_pool_mb() >= TRIM_SLACK_MB
+                    && peer
+                        .last_trim_at
+                        .is_none_or(|at| at.elapsed() >= TRIM_DEBOUNCE)
+            })
+            .map(|(_, peer)| peer.reusable_pool_mb())
+            .sum();
+        share_mb.saturating_add(releasable) >= price.cost_mb(wanted)
+    }
+
+    fn try_grant(
+        self: &Arc<Self>,
+        worker: WorkerId,
+        request: WindowRequest,
+        allow_device_floor: bool,
+    ) -> Option<GrantToken> {
+        let WindowRequest {
+            window_units,
+            user_cap_items,
+            window_requests,
+            queued_behind,
+            byte_bound,
+        } = request;
         // Before the pressure reading, so settle counts paging from it on.
         let granted_at = Instant::now();
         let pressure = self.memory_pressure();
@@ -98,7 +193,7 @@ impl VramLedger {
         };
         // The worker's last reading may predate a RAM-domain peer's growth
         // that its own grant has since settled, or macOS paging.
-        if shares_ram || pressure.paging() {
+        if gpu == cpu::DEVICE_KEY || shares_ram || pressure.paging() {
             self.refresh_host_ram_now(&gpu);
         }
         self.maybe_refresh_external(worker);
@@ -125,14 +220,21 @@ impl VramLedger {
             let capped = Self::budget_locked(&state, entry, pressure);
             let item_cap = Self::item_cap_locked(&state, entry)
                 .map(|cap| user_cap_items.map_or(cap, |user| cap.min(user)));
-            // Even after cold start, a user limit reduces what each
-            // count-priced batch can consume. Keep it out of the cold
-            // start signal used to learn per-item RAM cost.
+            // The window can contain several batches. A capped batch
+            // cannot exceed that many copies of its largest item, even
+            // when smaller items are padded up to that size.
             let content = match item_cap.or(user_cap_items) {
-                Some(cap) if entry.aggregation == CostAggregation::Count => {
-                    window_units.total.min(u64::from(cap))
+                Some(cap) => {
+                    let largest = if entry.aggregation == CostAggregation::Count {
+                        1
+                    } else {
+                        window_units.largest
+                    };
+                    window_units
+                        .total
+                        .min(largest.saturating_mul(u64::from(cap)))
                 }
-                _ => window_units.total,
+                None => window_units.total,
             };
             let size_asked = Self::size_locked(&state, entry, pressure);
             // A pending trial and a speculative doubling when room
@@ -183,7 +285,9 @@ impl VramLedger {
             ram_mb,
             ram_bound,
             ram_cost,
+            ram_blocked,
             fixed_mb,
+            fixed_allocated_mb,
             max_input_units,
         ) = {
             let entry = state.workers.get(&worker)?;
@@ -193,7 +297,9 @@ impl VramLedger {
             // Memory, not the batch size, ratchet or queue, held this window back.
             let squeezed = if let Some(price) = price {
                 // Post-fit the unit budget is what the share affords.
-                let affordable = price.units(share.mb).max(1);
+                // Keep the liveness floor out of the affordability test.
+                // Even a queue of one can need a neighbour to trim.
+                let affordable = price.units(share.mb);
                 let squeezed = affordable < wanted;
                 units = units.min(affordable).max(1);
                 squeezed
@@ -214,8 +320,7 @@ impl VramLedger {
                 };
                 let within = share
                     .mb
-                    .saturating_add(entry.growth_in_use_mb())
-                    .max(entry.pool_growth_mb().saturating_sub(deficit));
+                    .max(entry.reusable_pool_mb().saturating_sub(deficit));
                 let price = Self::pre_fit_price_locked(&state, entry);
                 let covered = price.units(within, units);
                 let cut = covered < units
@@ -224,24 +329,19 @@ impl VramLedger {
                         || pressure.paging()
                         || Self::neighbour_reserved_locked(&state, worker));
                 if cut {
-                    units = Self::cut_size_locked(&state, entry, covered);
+                    units = Self::cut_size_locked(&state, entry, covered.max(1));
                 }
                 pre_fit = Some(price);
-                // Otherwise squeezed means held at the floor while the floors
-                // do not all fit.
-                cut || (share.mb <= share.floor && headroom < share.floor_sum)
+                // If even the floors do not fit, a larger appetite can
+                // win more than its floor but still lack its batch price.
+                cut || (headroom < share.floor_sum && (share.mb <= share.floor || covered < wanted))
             };
             // Host RAM caps a GPU replica's batch as the edge of a full card
             // would; the GPU side above is unchanged.
             let ram = self.ram_ceiling_locked(&state, entry);
-            // One measured size limits the packing target to twice that
-            // size. It cannot stop one longer input from running, so keep
-            // the actual room for the reservation below.
-            let ram_limit = ram.map(|ram| match ram.cost {
-                Some(cost) if !cost.fitted => ram.units.min(cost.fitted_reach()),
-                _ => ram.units,
-            });
-            let ram_bound = ram_limit.is_some_and(|limit| limit < units);
+            let ram_limit = ram.as_ref().map(RamCeiling::packing_limit);
+            let ram_blocked = ram.as_ref().is_some_and(|ram| ram.units == 0);
+            let ram_bound = ram_blocked || ram_limit.is_some_and(|limit| limit < units);
             units = units.min(ram_limit.unwrap_or(units));
             // A trial's look-ahead is run in full or not at all.
             if units < wanted
@@ -277,27 +377,42 @@ impl VramLedger {
                 largest = (bytes + 32).next_multiple_of(64).min(cap);
             }
             let booked = units.max(largest);
+            let content_limited = content < capped && units == wanted && !squeezed && !ram_bound;
             let mb = if let Some(price) = price {
                 price.cost_mb(booked)
-            } else if let Some(cost) = pre_fit.and_then(|p| p.measured_cost_mb(booked)) {
-                cost.saturating_sub(entry.growth_in_use_mb())
+            } else if let Some(cost) =
+                pre_fit.and_then(|p| p.measured_cost_mb(booked, content_limited))
+            {
+                cost
             } else {
                 share.mb
             };
             let ram_mb = ram
-                .and_then(|ram| ram.cost.map(|cost| cost.booking_mb(booked.min(ram.units))))
+                .as_ref()
+                .filter(|_| !ram_blocked)
+                .and_then(|ram| {
+                    ram.cost
+                        .as_ref()
+                        .map(|cost| cost.booking_mb(booked.min(ram.units)))
+                })
                 .unwrap_or(0);
+            // A single input bypasses the packing target. Refuse it only
+            // if even the full room cannot cover its measured cost.
+            let host_limit = ram
+                .as_ref()
+                .filter(|ram| ram.cost.is_some() && entry.unit != CostUnit::Item)
+                .map(|ram| ram.units);
             let ram_cost = ram.and_then(|ram| ram.cost);
-            // A single item bypasses the packing target. On Metal it
-            // can push the host into swap without ever raising an OOM.
-            // Use the entire room, not the smaller fair share or target.
             let max_input_units = price
                 .filter(|_| {
                     state.metal_allocator
                         && gpu != cpu::DEVICE_KEY
                         && matches!(entry.unit, CostUnit::Pixel | CostUnit::Token)
                 })
-                .map(|price| price.units(share.room));
+                .map(|price| price.units(share.room))
+                .into_iter()
+                .chain(host_limit)
+                .min();
             (
                 units,
                 mb,
@@ -312,28 +427,83 @@ impl VramLedger {
                 ram_bound
                     || cal_locked(&state, entry).is_some_and(|cal| cal.host_backoff.is_some()),
                 ram_cost,
-                price.map_or(0, |price| price.fixed_mb as u64),
+                ram_blocked,
+                price.map_or(0, |price| price.fixed_mb()),
+                price.map_or(0, |price| price.fixed_allocated_mb),
                 max_input_units,
             )
         };
         // At least one unit, or the queue stalls; the MB side has no floor.
         unit_budget = unit_budget.max(1);
         mb = mb.min(share.mb);
+        let underfunded = squeezed
+            && unit_budget == 1
+            && state.workers.get(&worker).is_some_and(|entry| {
+                (share.room as f64) < self.one_unit_appetite_mb_locked(&state, entry)
+            });
+        let cpu_blocked = gpu == cpu::DEVICE_KEY
+            && (share.room == 0
+                || state
+                    .workers
+                    .get(&worker)
+                    .and_then(|entry| Self::grant_price_locked(&state, entry))
+                    .is_some_and(|price| price.units(share.room) == 0));
+        let wait_for = if ram_blocked || cpu_blocked {
+            Some(WaitFor::HostRam)
+        } else if !allow_device_floor
+            && gpu != cpu::DEVICE_KEY
+            && underfunded
+            && state.workers.iter().any(|(id, peer)| {
+                *id != worker && peer.gpu == gpu && peer.grants_mb() > peer.reusable_pool_mb()
+            })
+        {
+            // A neighbour has reserved some of this window's price,
+            // but has not yet taken that much memory. Let it settle
+            // before running an underfunded single item alongside it.
+            Some(WaitFor::Device)
+        } else {
+            None
+        };
         if squeezed {
-            // Starved (memory-blind, no headroom): the largest free pool on
-            // the GPU is asked to trim too, busy or not.
-            let starved = mb == 0 && headroom == 0;
-            let busy_holder = starved.then(|| Self::largest_free_pool_locked(&state, &gpu, worker));
-            Self::flag_trims_locked(&mut state, &gpu, worker, starved, busy_holder.flatten());
+            // A nonzero grant may still be too small to run even one
+            // unit. Give a busy neighbour a chance to release its excess
+            // pool as soon as the current window returns.
+            let pinned = mb == 0 && headroom == 0;
+            let starved = pinned || underfunded;
+            if starved
+                || Self::trims_pay_for_squeeze_locked(
+                    &state,
+                    worker,
+                    size_asked,
+                    wanted,
+                    share.mb,
+                    unit_budget,
+                )
+            {
+                let busy_holder =
+                    starved.then(|| Self::largest_free_pool_locked(&state, &gpu, worker));
+                Self::flag_trims_locked(&mut state, &gpu, worker, pinned, busy_holder.flatten());
+            }
         }
-        // The room itself, through the fitted price, set this batch's size.
-        let room_bound = squeezed
-            && share.mb == share.room
+        // A fitted window priced at the room's edge. Include a full
+        // step just inside the edge when a single margin correction
+        // would have cut it. A short queue, cap or smaller fair share
+        // says nothing about the price of that growth step.
+        let room_bound = share.mb == share.room
+            && !ram_bound
+            && window_units.largest <= unit_budget
             && state
                 .workers
                 .get(&worker)
                 .and_then(|entry| Self::grant_price_locked(&state, entry))
-                .is_some_and(|price| unit_budget == price.units(share.mb).max(1));
+                .is_some_and(|price| {
+                    (squeezed && unit_budget == price.units(share.mb).max(1))
+                        || (!queue_bound
+                            && item_cap.is_none()
+                            && user_cap_items.is_none()
+                            && unit_budget == wanted
+                            && price.cost(unit_budget) * OOM_MARGIN_STEP > share.room as f64)
+                });
         // What the booking may take out of free host RAM: the replica reuses
         // the growth it already holds.
         let held = state.workers.get(&worker).map_or(0, |entry| {
@@ -343,44 +513,47 @@ impl VramLedger {
         // Apply the resident credit to the fixed cost first. Only the
         // remaining part of that cost needs fresh RAM at batch size one.
         let ram_fixed_mb = ram_cost
-            .map_or(0, |cost| cost.fixed_mb.ceil() as u64)
+            .as_ref()
+            .map_or(0, |cost| cost.fixed_cost_mb().ceil() as u64)
             .saturating_sub(held)
             .min(ram_new_mb);
         let grant_id = state.next_id();
-        state
-            .workers
-            .get_mut(&worker)
-            .expect("presence checked above")
-            .grants
-            .insert(
-                grant_id,
-                GrantCharge {
-                    mb,
-                    room: share.room,
-                    requests: window_requests,
-                    unit_budget,
-                    size_asked,
-                    units_asked,
-                    granted_at,
-                    squeezed,
-                    memory_cut: unit_budget < wanted,
-                    room_bound,
-                    peak_occupants: 0,
-                    queue_bound,
-                    user_bound: aggregation == CostAggregation::Count
-                        && unit_budget < capped
-                        && user_cap_items.map(u64::from) == Some(unit_budget),
-                    byte_bound,
-                    ram_mb,
-                    ram_bound,
-                    pressure,
-                    item_cap,
-                },
-            );
+        if wait_for.is_none() {
+            state
+                .workers
+                .get_mut(&worker)
+                .expect("presence checked above")
+                .grants
+                .insert(
+                    grant_id,
+                    GrantCharge {
+                        mb,
+                        room: share.room,
+                        requests: window_requests,
+                        unit_budget,
+                        size_asked,
+                        units_asked,
+                        granted_at,
+                        squeezed,
+                        memory_cut: unit_budget < wanted,
+                        room_bound,
+                        peak_occupants: 0,
+                        queue_bound,
+                        user_bound: aggregation == CostAggregation::Count
+                            && unit_budget < capped
+                            && user_cap_items.map(u64::from) == Some(unit_budget),
+                        byte_bound,
+                        ram_mb,
+                        ram_bound,
+                        pressure,
+                        item_cap,
+                    },
+                );
+            Self::note_occupancy_locked(&mut state, &gpu);
+        }
         if let Some(entry) = state.workers.get_mut(&worker) {
             entry.ram_bound = ram_bound;
         }
-        Self::note_occupancy_locked(&mut state, &gpu);
         // Logged after the lock is dropped.
         let side = self.side_locked(&state, &gpu, margin);
         let (external_mb, reserve_mb, reserve_rule) =
@@ -388,7 +561,13 @@ impl VramLedger {
         // The worker's clamp keeps the host RAM reserve free: its device's
         // own when that is host RAM (an APU's from the RAM behind it), else
         // the CPU device's for a RAM booking.
-        let ram_reserve_mb = if Self::host_ram_mb_locked(&state, &gpu).is_some() {
+        let host_memory = Self::host_ram_mb_locked(&state, &gpu).is_some();
+        let device_reserve_mb = if host_memory || gpu == cpu::DEVICE_KEY || state.metal_allocator {
+            0
+        } else {
+            reserve_mb
+        };
+        let ram_reserve_mb = if host_memory {
             self.shared_side_locked(&state, &gpu, margin).reserve
         } else if ram_new_mb > 0 {
             let external = self.external_locked(&state, cpu::DEVICE_KEY).unwrap_or(0);
@@ -398,14 +577,20 @@ impl VramLedger {
         } else {
             0
         };
-        let issued = state.workers.get(&worker).map(|entry| {
-            (
-                entry.inference_id.clone(),
-                Self::knee_locked(&state, entry).unwrap_or(0),
-                entry.deflation,
-                Self::pricing_fit_locked(&state, entry).is_none(),
-            )
-        });
+        let issued = state
+            .workers
+            .get(&worker)
+            .filter(|_| wait_for.is_none())
+            .map(|entry| {
+                (
+                    entry.inference_id.clone(),
+                    Self::knee_locked(&state, entry).unwrap_or(0),
+                    entry.deflation,
+                    Self::pricing_fit_locked(&state, entry).is_none(),
+                    Self::pool_margin_locked(&state, entry),
+                    cal_locked(&state, entry).map_or(0, |cal| cal.oom_margin_steps),
+                )
+            });
         // Once per model, device and pressure episode, when the grant is below
         // what the ramp and the queue ask without the pressure cap.
         let asked = units_asked.min(content);
@@ -415,7 +600,9 @@ impl VramLedger {
                 state.paging_cut_warned.insert((model.clone(), gpu.clone()))
             });
         drop(state);
-        if let Some((model, working_units, deflation, pre_fit)) = issued {
+        if let Some((model, working_units, deflation, pre_fit, pool_margin, oom_margin_steps)) =
+            issued
+        {
             let canvas = canvas_log_field(canvas_pixels);
             tracing::debug!(
                 model = %model,
@@ -431,18 +618,20 @@ impl VramLedger {
                 reserve_rule,
                 ram_reserve_mb,
                 pre_fit,
+                pool_margin,
+                oom_margin_steps,
                 working_units,
                 deflation,
                 squeezed,
                 window_requests,
                 ram_mb,
+                ram_new_mb,
                 ram_bound,
                 memory_pressure = ?pressure,
                 item_cap = ?item_cap,
                 "issued a memory grant"
             );
-            if ram_bound && item_cap.is_none() && RAM_BOUND_LOG.admit_for(&format!("{model} {gpu}"))
-            {
+            if ram_bound && RAM_BOUND_LOG.admit_for(&format!("{model} {gpu}")) {
                 tracing::info!(
                     model = %model,
                     gpu = %gpu,
@@ -467,6 +656,7 @@ impl VramLedger {
             ledger: Arc::clone(self),
             worker,
             grant_id,
+            waiting: wait_for.map(|reason| (request, reason)),
             grant: Grant {
                 unit_budget,
                 max_input_units,
@@ -478,6 +668,8 @@ impl VramLedger {
                 max_tokens,
                 squeezed: squeezed || ram_bound,
                 fixed_mb: fixed_mb.min(mb),
+                fixed_allocated_mb,
+                device_reserve_mb,
                 ram_mb: ram_new_mb,
                 ram_fixed_mb,
                 ram_reserve_mb,
@@ -568,7 +760,7 @@ impl VramLedger {
                 base_mb = verdict.base_mb,
                 room_mb = verdict.room_mb,
                 temporary = verdict.refusal_duration.is_some(),
-                windows = OOM_WINDOWS_AT_FLOOR,
+                windows = verdict.windows,
                 "this model cannot run a single item on this GPU; failing it \
                  instead of dispatching to it again"
             );
@@ -601,15 +793,38 @@ impl VramLedger {
         });
         if let Some(charge) = charge {
             entry.pending_requests = entry.pending_requests.saturating_sub(charge.requests);
-            if matches!(outcome, WindowOutcome::Responded { .. }) {
-                entry.requests_since_dry = entry
-                    .requests_since_dry
-                    .saturating_add(charge.requests as u64);
-            }
         }
-        let granted_units = charge;
-        // The trim path's idle clock starts at settle, on every outcome.
+        // The idle clock starts at settle, even if every input was refused.
         entry.last_grant_settled_at = Some(Instant::now());
+        if entry.calibration_retired {
+            // Its claim and demand are released. A later load now prices
+            // this model in different units, so none of this window's
+            // measurements, outcomes or trial decisions can be applied.
+            return Settled::default();
+        }
+        let outcome = if outcome == WindowOutcome::AllTransient {
+            // A model can return transient slots after real work. The
+            // worker measures those batches even when they are unpriced.
+            // A refusal before predict releases only the booking and demand.
+            if entry
+                .telemetry
+                .lock()
+                .is_ok_and(|telemetry| telemetry.recorded_measurements() == entry.fit_watermark)
+            {
+                return Settled::default();
+            }
+            WindowOutcome::Responded { oom: None }
+        } else {
+            outcome
+        };
+        if let Some(charge) = charge
+            && matches!(outcome, WindowOutcome::Responded { .. })
+        {
+            entry.requests_since_dry = entry
+                .requests_since_dry
+                .saturating_add(charge.requests as u64);
+        }
+        let granted_units = charge.map(|charge| (grant_id, charge));
         // A window has run since, so another idle release is worth asking.
         entry.idle_release_gave_nothing = false;
         // Anything but a clean response may not have applied the fit
@@ -635,7 +850,17 @@ impl VramLedger {
             _ => None,
         };
         let entry = &state.workers[&worker];
-        let host_frame = frame_oom == Some(ErrorFrameOom::HostRam)
+        let attempted = if matches!(outcome, WindowOutcome::WorkerDied) || frame_oom.is_some() {
+            entry
+                .telemetry
+                .lock()
+                .ok()
+                .and_then(|telemetry| telemetry.failed_batch)
+        } else {
+            None
+        };
+        let host_oom = frame_oom == Some(ErrorFrameOom::HostRam);
+        let host_frame = host_oom
             && state
                 .gpus
                 .get(&entry.gpu)
@@ -688,7 +913,7 @@ impl VramLedger {
         }
         let died = matches!(outcome, WindowOutcome::WorkerDied);
         let death = died
-            .then(|| Self::note_death_locked(&mut state, worker, charge))
+            .then(|| Self::note_death_locked(&mut state, worker, charge, attempted))
             .flatten();
         if !matches!(
             outcome,
@@ -706,7 +931,7 @@ impl VramLedger {
         if let Some(charge) =
             charge.filter(|_| responded_negative && (frame_oom.is_some() || ingested.oom))
         {
-            Self::raise_pool_margin_locked(&mut state, worker, charge);
+            self.raise_pool_margin_locked(&mut state, worker, charge);
         }
         // A one-item OOM or spill to system RAM, with less room than one item
         // costs; see [`OOM_WINDOWS_AT_FLOOR`].
@@ -714,10 +939,14 @@ impl VramLedger {
             &mut state,
             worker,
             charge,
+            attempted,
             match outcome {
                 WindowOutcome::WorkerDied => oom::FloorEvent::Death,
                 WindowOutcome::WorkerCrashed => oom::FloorEvent::Crash,
                 WindowOutcome::Aborted => oom::FloorEvent::Other,
+                _ if host_oom && attempted.is_some_and(|batch| batch.items == 1) => {
+                    oom::FloorEvent::HostSingle
+                }
                 _ if frame_oom.is_some() || ingested.oom || ingested.spill => {
                     oom::FloorEvent::Device
                 }
@@ -731,7 +960,9 @@ impl VramLedger {
                 _ => oom::FloorEvent::Clean,
             },
         );
-        Self::refit_locked(&mut state, worker);
+        let uncapped =
+            charge.is_some_and(|grant| grant.item_cap.is_none()) && ingested.fit_samples > 0;
+        Self::refit_locked(&mut state, worker, uncapped);
         // No store, no write policy: it would move `cal.persisted` for nothing.
         let update = self
             .profiles
@@ -745,6 +976,7 @@ impl VramLedger {
             outcome: match outcome {
                 WindowOutcome::Responded { .. } if responded_negative || host_failure => "negative",
                 WindowOutcome::Responded { .. } => "clean",
+                WindowOutcome::AllTransient => unreachable!("checked against measurements above"),
                 WindowOutcome::Aborted => "aborted",
                 WindowOutcome::WorkerDied => "worker_died",
                 WindowOutcome::WorkerCrashed => "worker_crashed",
@@ -809,8 +1041,8 @@ pub(super) fn canvas_log_field(canvas_pixels: Option<u32>) -> String {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grant {
     pub unit_budget: u64,
-    /// Fitted upper bound for an indivisible Metal input, independent
-    /// of the packing target. Zero means no input fits.
+    /// Upper bound for an indivisible input on Metal or a worker
+    /// booking host RAM, independent of the packing target.
     pub max_input_units: Option<u64>,
     pub mb: u64,
     pub unit: CostUnit,
@@ -829,6 +1061,12 @@ pub struct Grant {
     pub squeezed: bool,
     /// The part of `mb` a batch costs whatever its size; 0 pre-fit.
     pub fixed_mb: u64,
+    /// The fixed GPU allocation before the pool margin. Converts the
+    /// worker's live tensor holdings to the driver's units in `fixed_mb`.
+    pub fixed_allocated_mb: u64,
+    /// Free VRAM to keep on a discrete GPU. A CPU, APU or Mac GPU
+    /// applies its `ram_reserve_mb` instead.
+    pub device_reserve_mb: u64,
     /// Host RAM a GPU replica's window may add to its resident set: its
     /// booking on the CPU device less the growth it already holds; 0 if none.
     pub ram_mb: u64,
@@ -852,6 +1090,8 @@ pub struct GrantToken {
     ledger: Arc<VramLedger>,
     worker: WorkerId,
     grant_id: u64,
+    /// No grant recorded while waiting. The window still signals demand.
+    waiting: Option<(WindowRequest, WaitFor)>,
     grant: Grant,
     settled: bool,
 }
@@ -859,6 +1099,40 @@ pub struct GrantToken {
 impl GrantToken {
     pub fn grant(&self) -> &Grant {
         &self.grant
+    }
+
+    /// Give an already running peer a chance to release its reservation.
+    /// Host RAM remains a hard gate. A device reservation can outlive
+    /// this wait, so the final device retry keeps the ordinary one-item
+    /// floor. Only the worker can tell whether that item really fits.
+    pub(in crate::inferio) async fn wait_for_room(
+        mut self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, &'static str> {
+        let mut delays = [10, 25, 50, 100, 200].into_iter();
+        while let Some(delay) = delays.next() {
+            let Some((request, reason)) = self.waiting else {
+                return Ok(self);
+            };
+            if cancelled() {
+                return Err(reason.message());
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if cancelled() {
+                return Err(reason.message());
+            }
+            let next = self
+                .ledger
+                .try_grant(self.worker, request, delays.len() == 0)
+                .ok_or_else(|| reason.message())?;
+            // The replacement owns this same pending demand.
+            self.settled = true;
+            self = next;
+        }
+        match &self.waiting {
+            None => Ok(self),
+            Some((_, reason)) => Err(reason.message()),
+        }
     }
 
     /// Make the grant `ms` older, as if its window had been out that long.
@@ -878,6 +1152,9 @@ impl GrantToken {
     /// Release the grant and record the window's outcome. `Some` when this
     /// replica cannot run even one item.
     pub fn finish(mut self, outcome: WindowOutcome) -> Option<UnrunnableReplica> {
+        if self.waiting.is_some() {
+            return None;
+        }
         self.settled = true;
         self.ledger.settle(self.worker, self.grant_id, outcome)
     }
@@ -896,7 +1173,19 @@ impl GrantToken {
 
 impl Drop for GrantToken {
     fn drop(&mut self) {
-        if !self.settled {
+        if self.settled {
+            return;
+        }
+        if let Some((waiting, _)) = &self.waiting {
+            // No batch ran. Do not train the ramp, advance a retry or
+            // mark a fit as sent on a cancelled or timed-out request.
+            if let Some(entry) = self.ledger.lock().workers.get_mut(&self.worker) {
+                entry.pending_requests = entry
+                    .pending_requests
+                    .saturating_sub(waiting.window_requests);
+                entry.fit_version_sent = 0;
+            }
+        } else {
             let _ = self
                 .ledger
                 .settle(self.worker, self.grant_id, WindowOutcome::Aborted);

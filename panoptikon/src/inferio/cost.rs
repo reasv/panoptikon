@@ -2,11 +2,11 @@
 //!
 //! Calibration learns `memory ≈ base + slope × units`; the unit is declared
 //! per model in the registry as `metadata.cost` (`unit`, `aggregation`,
-//! `epoch`, `seed_units`, `opening_units`, `canvas_pixels`, `max_tokens`).
+//! `epoch`, `seed_units`, `opening_units`, `canvas_pixels`, `tile_grid`, `max_tokens`).
 //!
 //! - An inference id's `metadata.cost` overlays its group's key by key
 //!   (unlike `Registry::merge_metadata`). The scale-bound keys (`seed_units`,
-//!   `opening_units`, `canvas_pixels`, `max_tokens`) are not inherited across a
+//!   `opening_units`, `canvas_pixels`, `tile_grid`, `max_tokens`) are not inherited across a
 //!   unit change.
 //! - A missing or unparseable declaration yields `(item, count)` with a
 //!   conservative seed and `degraded = true`, never an error.
@@ -76,6 +76,51 @@ impl CostUnit {
     }
 }
 
+/// A processor that selects a grid of square tiles from the input's
+/// aspect ratio and area, as in Nemotron VL's `dynamic_preprocess`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TileGrid {
+    pub size: u32,
+    pub max_tiles: u32,
+    pub thumbnail: bool,
+}
+
+impl TileGrid {
+    /// Also bounds the number of grids scored for each input.
+    fn canvas(self) -> Option<u32> {
+        if self.size == 0 || !(1..=64).contains(&self.max_tiles) {
+            return None;
+        }
+        let count = self.max_tiles + u32::from(self.thumbnail && self.max_tiles > 1);
+        self.size.checked_mul(self.size)?.checked_mul(count)
+    }
+
+    /// Score exactly as the processor and worker do. Prefer the smaller
+    /// grid on a tie, including 1×1 for a small square. A thumbnail is
+    /// another full tile only when the image was split.
+    pub(super) fn pixels(self, width: u32, height: u32) -> u64 {
+        let area = f64::from(width) * f64::from(height);
+        let aspect = f64::from(width) / f64::from(height);
+        let tile = u64::from(self.size).pow(2);
+        let mut best = 1;
+        let mut score = -1.0;
+        for cols in 1..=self.max_tiles {
+            for rows in 1..=self.max_tiles / cols {
+                let count = cols * rows;
+                let target = f64::from(cols) / f64::from(rows);
+                let coverage = (f64::from(count) * tile as f64 / area).min(0.6);
+                let value = coverage * (target / aspect).min(aspect / target);
+                if value > score || (value == score && count < best) {
+                    best = count;
+                    score = value;
+                }
+            }
+        }
+        tile * u64::from(best + u32::from(self.thumbnail && best > 1))
+    }
+}
+
 /// How per-input units combine into batch units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CostAggregation {
@@ -83,6 +128,8 @@ pub enum CostAggregation {
     Count,
     /// Batch units = Σ per-item units (e.g. total decoded pixels).
     Sum,
+    /// Sum the pixels in the tiles the processor produces per image.
+    TiledSum(TileGrid),
     /// Batch units = largest item's units × count (padded batches).
     MaxTimesCount,
 }
@@ -100,7 +147,7 @@ impl CostAggregation {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Count => "count",
-            Self::Sum => "sum",
+            Self::Sum | Self::TiledSum(_) => "sum",
             Self::MaxTimesCount => "max-times-count",
         }
     }
@@ -263,7 +310,31 @@ impl CostDimension {
             }
         };
         let seed_units = batch_units("seed_units").or_else(|| unit.fallback_seed());
-        let canvas_pixels = canvas_from_tables(id_cost, group_cost, unit, full_inference_id);
+        let mut canvas_pixels = canvas_from_tables(id_cost, group_cost, unit, full_inference_id);
+        let mut aggregation = aggregation;
+        if unit == CostUnit::Pixel
+            && aggregation == CostAggregation::Sum
+            && let Some(value) = id_cost
+                .and_then(|table| table.get("tile_grid"))
+                .or_else(|| {
+                    group_cost
+                        .filter(|_| group_unit(group_cost) == unit)?
+                        .get("tile_grid")
+                })
+        {
+            if let Ok(grid) = serde_json::from_value::<TileGrid>(value.clone())
+                && let Some(canvas) = grid.canvas()
+                && canvas_pixels.is_none_or(|declared| declared == canvas)
+            {
+                aggregation = CostAggregation::TiledSum(grid);
+                canvas_pixels = Some(canvas);
+            } else {
+                tracing::warn!(
+                    inference_id = %full_inference_id,
+                    "invalid metadata.cost.tile_grid or mismatched canvas_pixels; using ordinary pixel pricing"
+                );
+            }
+        }
         let max_tokens = max_tokens_from_tables(id_cost, group_cost, unit, full_inference_id);
 
         Self {
@@ -786,6 +857,74 @@ metadata.cost.aggregation = "sum"
             config_dirs: vec![dir],
         })
         .expect("built-in registry loads")
+    }
+
+    #[test]
+    fn shipped_nemotron_prices_the_processors_tiles_in_epoch_three() {
+        let cost = CostDimension::resolve(&shipped_registry(), "clip/nemotron-embed-vl-1b-v2");
+        let Some(CostAggregation::TiledSum(grid)) = cost.aggregation else {
+            panic!("expected tiled sum, got {cost:?}");
+        };
+        assert_eq!(cost.unit, CostUnit::Pixel);
+        assert_eq!(cost.epoch, 3);
+        assert_eq!(cost.canvas_pixels, Some(7 * 512 * 512));
+        // Same cases as the worker, from dynamic_preprocess. A small
+        // image may grow to a full grid. Equal aspect scores prefer
+        // fewer tiles once both candidates cover 60% of the image.
+        for (width, height, count) in [
+            (256, 256, 1),
+            (512, 512, 1),
+            (640, 480, 7),
+            (300, 150, 3),
+            (150, 300, 3),
+            (128, 384, 4),
+            (1024, 1024, 5),
+            (6000, 500, 7),
+        ] {
+            assert_eq!(
+                grid.pixels(width, height),
+                count * 512 * 512,
+                "{width}×{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_grids_are_bounded_and_inherit_only_with_pixel_sum() {
+        let (registry, _dir) = registry_from(
+            r#"
+[group.clip]
+config.impl_class = "clip"
+[group.clip.metadata.cost]
+unit = "pixel"
+aggregation = "sum"
+tile_grid = { size = 512, max_tiles = 6, thumbnail = true }
+[group.clip.inference_ids.plain]
+[group.clip.inference_ids.changed]
+metadata.cost.tile_grid = { size = 128, max_tiles = 3, thumbnail = false }
+[group.clip.inference_ids.bad]
+metadata.cost.tile_grid = { size = 128, max_tiles = 65, thumbnail = true }
+[group.clip.inference_ids.huge]
+metadata.cost.tile_grid = { size = 65536, max_tiles = 1, thumbnail = true }
+[group.clip.inference_ids.mismatch]
+metadata.cost.canvas_pixels = 200
+[group.clip.inference_ids.text]
+metadata.cost.unit = "token"
+[group.clip.inference_ids.padded]
+metadata.cost.aggregation = "max-times-count"
+"#,
+        );
+        let resolve = |id| CostDimension::resolve(&registry, id);
+        assert_eq!(resolve("clip/plain").canvas_pixels, Some(7 * 512 * 512));
+        assert_eq!(resolve("clip/changed").canvas_pixels, Some(3 * 128 * 128));
+        for id in ["clip/bad", "clip/huge", "clip/mismatch", "clip/text"] {
+            assert_eq!(resolve(id).aggregation, Some(CostAggregation::Sum), "{id}");
+        }
+        assert_eq!(resolve("clip/mismatch").canvas_pixels, Some(200));
+        assert_eq!(
+            resolve("clip/padded").aggregation,
+            Some(CostAggregation::MaxTimesCount)
+        );
     }
 
     fn input_handler(metadata: &JsonMap<String, JsonValue>) -> Option<&str> {

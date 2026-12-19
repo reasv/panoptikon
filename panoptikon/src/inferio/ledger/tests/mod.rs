@@ -3,7 +3,7 @@ use super::*;
 use crate::inferio::calibration::{CalibrationStore, StoreEnv, StorePaths};
 use crate::inferio::worker::{ClampReport, OomClass};
 use crate::inferio::worker::{LoadReport, MemorySample, Timestamped, WorkerTelemetry};
-use crate::test_utils::install_ask_every_event;
+use crate::test_utils::{captured_logs, install_ask_every_event};
 
 use super::external_memory::{free_source_is_authoritative, refresh_due};
 use super::grants::{canvas_log_field, clamp_log_field};
@@ -249,6 +249,8 @@ fn seeded_anchor(anchor: u64, local: bool) -> ProfileSeed {
         knee_trials: Default::default(),
         knee_rates: Vec::new(),
         ram: Default::default(),
+        intercept_mb: 0.0,
+        device_margins: Default::default(),
         local,
         fit_is_local: local,
         exact_torch: true,
@@ -334,49 +336,6 @@ fn nvidia(index: u32, uuid: &str, name: &str, total_mb: u64) -> crate::inferio::
         unified_ram_mb: None,
         vram_carveout_mb: None,
     }
-}
-
-/// Collects `(level, message)` for everything logged on this thread. The
-/// crate has no other way to assert a *level*, and the escalation to WARN
-/// is the whole point of `escalate_first_unpriced`.
-#[derive(Clone, Default)]
-struct CapturedLogs(Arc<StdMutex<Vec<(tracing::Level, String)>>>);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let mut message = String::new();
-        event.record(&mut MessageField(&mut message));
-        self.0
-            .lock()
-            .unwrap()
-            .push((*event.metadata().level(), message));
-    }
-}
-
-struct MessageField<'a>(&'a mut String);
-
-impl tracing::field::Visit for MessageField<'_> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            *self.0 = format!("{value:?}");
-        }
-    }
-}
-
-/// Run `body` with the capture installed on **this thread only**
-/// (`with_default`), so tests running in parallel cannot see each other's
-/// events, and return what it logged.
-fn captured_logs(body: impl FnOnce()) -> Vec<(tracing::Level, String)> {
-    use tracing_subscriber::layer::SubscriberExt;
-    install_ask_every_event();
-    let logs = CapturedLogs::default();
-    let subscriber = tracing_subscriber::registry().with(logs.clone());
-    tracing::subscriber::with_default(subscriber, body);
-    logs.0.lock().unwrap().clone()
 }
 
 /// `(max_units_measured, persistable_anchor)` for one (model, GPU): the
@@ -544,6 +503,7 @@ fn rate(units: u64, units_per_sec: f64, count: usize) -> Vec<ThroughputSample> {
         ThroughputSample {
             units,
             units_per_sec,
+            window: None,
             occupants: 0,
             grew_pool: Some(false),
             warmup: false,
@@ -586,6 +546,7 @@ fn recorded(series: &[Recorded]) -> VecDeque<ThroughputSample> {
         .map(|(units, rate_, window)| ThroughputSample {
             units: *units,
             units_per_sec: *rate_,
+            window: None,
             occupants: 0,
             grew_pool: Some(false),
             warmup: *window == 0,
@@ -607,6 +568,8 @@ fn priced_ledger(total_mb: u64) -> Arc<VramLedger> {
             knee_trials: Default::default(),
             knee_rates: Vec::new(),
             ram: Default::default(),
+            intercept_mb: 0.0,
+            device_margins: Default::default(),
             local: false,
             fit_is_local: false,
             exact_torch: true,

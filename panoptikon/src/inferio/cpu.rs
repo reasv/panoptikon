@@ -4,7 +4,8 @@
 //! is what the OS could deliver now (`MemAvailable − SReclaimable`,
 //! `min(ullAvailPhys, ullAvailPageFile)`, macOS `mps::available_bytes`),
 //! matching the worker's `"ram"` reading. On Linux both are bounded by the
-//! cgroup memory limit, since `/proc/meminfo` is not namespaced. See
+//! cgroup memory limit, since `/proc/meminfo` is not namespaced. Under
+//! strict overcommit the remaining commit also bounds free memory. See
 //! docs/unified-memory-admission.md "Backend C: CPU".
 
 use std::path::PathBuf;
@@ -116,6 +117,26 @@ fn file_lru_mb(path: &std::path::Path, keys: [&str; 2]) -> u64 {
 
 const MIB: u64 = 1024 * 1024;
 
+/// A discrete GPU worker's current resident set, in the same units as
+/// its own reported RSS. On unsupported hosts or after a worker exits the
+/// caller keeps the last reported level.
+pub(super) fn process_rss_mb(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = PathBuf::from(format!("/proc/{pid}/status"));
+        super::rocm::meminfo_mb(&status, "VmRSS")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sys::process_rss_mb(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// This host's physical RAM in MiB, or `None` when it could not be read.
 pub(super) fn probe(roots: &MemRoots) -> Option<u64> {
     ram_total_mb(roots).filter(|mb| *mb > 0)
@@ -185,13 +206,26 @@ fn ram_total_mb(roots: &MemRoots) -> Option<u64> {
 /// The Linux reading shared by the CPU and ROCm backends. Reading a
 /// sysfs fixture on another OS must use its matching meminfo and cgroup.
 pub(super) fn linux_ram_available_mb(roots: &MemRoots) -> Option<u64> {
-    let available = super::rocm::ram_deliverable_mb(&roots.meminfo)?;
+    let mut available = super::rocm::ram_deliverable_mb(&roots.meminfo)?;
+    // In strict overcommit mode a private mapping must fit the remaining
+    // system commit even when physical RAM is plentiful. In modes 0 and 1
+    // Committed_AS can legitimately exceed CommitLimit.
+    let mode = roots
+        .meminfo
+        .with_file_name("sys")
+        .join("vm/overcommit_memory");
+    if std::fs::read_to_string(mode).is_ok_and(|value| value.trim() == "2")
+        && let Some(limit) = super::rocm::meminfo_mb(&roots.meminfo, "CommitLimit")
+        && let Some(committed) = super::rocm::meminfo_mb(&roots.meminfo, "Committed_AS")
+    {
+        available = available.min(limit.saturating_sub(committed));
+    }
     Some(cgroup_bounds_mb(roots).map_or(available, |(_, room)| available.min(room)))
 }
 
 /// RAM the OS could deliver now, in MiB, as the worker's `"ram"` reading
 /// counts it. On Linux that is [`super::rocm::ram_deliverable_mb`], bounded
-/// by the cgroup limit.
+/// by cgroups and any strict commit limit.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub(super) fn ram_available_mb(roots: &MemRoots) -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -239,6 +273,36 @@ mod sys {
             .filter(|mb| *mb > 0)
     }
 
+    /// Read WorkingSetSize like psutil's rss. PrivateUsage measures
+    /// committed bytes, which can far exceed the resident working set.
+    pub(super) fn process_rss_mb(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::{
+                ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+                Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+            },
+        };
+
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?,
+            ..Default::default()
+        };
+        // SAFETY: this opens a non-inheritable handle with query access only.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: the initialized structure and its size describe the whole
+        // output buffer. This call owns the handle and closes it once.
+        let ok = unsafe {
+            let ok = K32GetProcessMemoryInfo(handle, ptr::from_mut(&mut counters), counters.cb);
+            CloseHandle(handle);
+            ok
+        };
+        (ok != 0).then_some(counters.WorkingSetSize as u64 / MIB)
+    }
+
     pub(super) fn available_mb() -> Option<u64> {
         status().map(|status| available_bytes(&status) / MIB)
     }
@@ -271,6 +335,15 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Worker-side and server-side sampling both require the resident
+    /// working set. A missing process must not look like a memory release.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn a_live_process_has_an_rss_and_a_missing_process_has_no_reading() {
+        assert!(process_rss_mb(std::process::id()).is_some_and(|rss| rss > 0));
+        assert_eq!(process_rss_mb(u32::MAX), None);
+    }
 
     /// A 64 GiB machine as its kernel counts it: a percent or so short of the
     /// sticker capacity, because firmware took its reservations before the
@@ -402,6 +475,45 @@ mod tests {
         )
         .expect("write meminfo");
         assert_eq!(ram_available_mb(&limited), Some(10 * 1024));
+    }
+
+    /// Linux in strict overcommit mode can deny a private allocation long
+    /// before the physical or cgroup limit is reached. Other modes and
+    /// incomplete procfs readings retain the normal physical bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_overcommit_limits_available_ram_by_remaining_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots_with(
+            dir.path(),
+            "strict",
+            &[
+                ("memory.max", "8589934592"),
+                ("memory.current", "1073741824"),
+            ],
+        );
+        let mode = roots
+            .meminfo
+            .with_file_name("sys")
+            .join("vm/overcommit_memory");
+        std::fs::create_dir_all(mode.parent().unwrap()).unwrap();
+        let set_commit = |rows: &str| {
+            std::fs::write(&roots.meminfo, format!("MemAvailable: 10485760 kB\n{rows}")).unwrap();
+        };
+        set_commit("CommitLimit: 12582912 kB\nCommitted_AS: 10485760 kB\n");
+        assert_eq!(ram_available_mb(&roots), Some(7 * 1024));
+        for value in ["0", "1", "unknown"] {
+            std::fs::write(&mode, value).unwrap();
+            assert_eq!(ram_available_mb(&roots), Some(7 * 1024));
+        }
+        std::fs::write(&mode, "2\n").unwrap();
+        assert_eq!(ram_available_mb(&roots), Some(2 * 1024));
+        set_commit("CommitLimit: 12582912 kB\nCommitted_AS: 14680064 kB\n");
+        assert_eq!(ram_available_mb(&roots), Some(0));
+        set_commit("CommitLimit: 12582912 kB\nCommitted_AS: 1024 kB\n");
+        assert_eq!(ram_available_mb(&roots), Some(7 * 1024));
+        set_commit("CommitLimit: 12582912 kB\n");
+        assert_eq!(ram_available_mb(&roots), Some(7 * 1024));
     }
 
     /// Fixture roots for one cgroup layout: `files` is written under a

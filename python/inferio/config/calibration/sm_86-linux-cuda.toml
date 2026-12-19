@@ -1405,49 +1405,6 @@ generator = "calibration-protocol baselines.py"
 max_units_measured = 356
 
 [[profile]]
-inference_id = "clip/nemotron-embed-vl-1b-v2"
-epoch = 2
-arch = "sm_86"
-gpu = "NVIDIA GeForce RTX 3090"
-platform = "linux"
-backend = "cuda"
-torch = "2.7.1+cu128"
-dtype = "bf16"
-unit = "pixel"
-aggregation = "sum"
-base_mb = 3494
-base_method = "nvml"
-dtype_method = "selected"
-slope_mb_per_unit = 0.00015888214111328124
-samples = 11
-residual_mb = 0.20000000000027285
-measured_at = "2026-09-07T05:07:24.325240047Z"
-generator = "panoptikon 0.1.8"
-max_units_measured = 42991616
-
-[[profile]]
-inference_id = "clip/nemotron-embed-vl-1b-v2"
-epoch = 2
-arch = "sm_86"
-gpu = "NVIDIA GeForce RTX 3090"
-platform = "windows"
-backend = "cuda"
-torch = "2.7.1+cu128"
-dtype = "bf16"
-unit = "pixel"
-aggregation = "sum"
-base_mb = 3494
-base_method = "nvml"
-base_platform = "linux"
-dtype_method = "selected"
-slope_mb_per_unit = 0.00015888214111328124
-samples = 11
-residual_mb = 0.20000000000027285
-measured_at = "2026-09-07T05:07:24.325240047Z"
-generator = "calibration-protocol baselines.py"
-max_units_measured = 42991616
-
-[[profile]]
 inference_id = "clip/open-clip-vit-h-nsfw-finetune"
 epoch = 1
 arch = "sm_86"

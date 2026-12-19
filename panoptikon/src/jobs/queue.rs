@@ -440,6 +440,9 @@ pub(crate) struct JobRunnerState {
 struct RunningJob {
     queue_id: i64,
     abort: tokio::task::AbortHandle,
+    /// The watcher has observed the actual result and finished cancellation
+    /// cleanup. True only when the abort beat normal completion.
+    cancelled: oneshot::Receiver<bool>,
 }
 
 impl Actor for JobQueueActor {
@@ -1254,12 +1257,12 @@ fn maybe_unload_batch_model(state: &mut JobQueueState) {
     tokio::spawn(unload_batch_model(
         setter,
         extraction::batch_load_generation(),
+        false,
     ));
 }
 
-/// Shutdown variant: waits, briefly. A task detached while the runtime tears
-/// down is usually never polled, and the inference workers outlive the process
-/// by long enough for the unload to matter (desktop quit).
+/// Wait briefly for remote unloads. The local manager stops its own workers
+/// directly as part of shutdown, without a round trip to a closed listener.
 async fn unload_batch_model_on_shutdown(state: &mut JobQueueState) {
     const SHUTDOWN_UNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
     let Some(setter) = take_batch_unload(state) else {
@@ -1271,12 +1274,12 @@ async fn unload_batch_model_on_shutdown(state: &mut JobQueueState) {
     let generation = extraction::batch_load_generation();
     let _ = tokio::time::timeout(
         SHUTDOWN_UNLOAD_TIMEOUT,
-        unload_batch_model(setter, generation),
+        unload_batch_model(setter, generation, true),
     )
     .await;
 }
 
-async fn unload_batch_model(setter: String, generation: u64) {
+async fn unload_batch_model(setter: String, generation: u64, shutting_down: bool) {
     // Absent when no inference endpoints were ever configured; then there is
     // nothing loaded and nothing to unload.
     let Some(context) = crate::jobs::inference_pool::try_job_inference_context() else {
@@ -1289,9 +1292,14 @@ async fn unload_batch_model(setter: String, generation: u64) {
         tracing::debug!(setter = %setter, "skipping a stale batch model unload");
         return;
     }
+    let skip_local = if shutting_down {
+        context.local_base_url.as_deref()
+    } else {
+        None
+    };
     let _ = context
         .pool
-        .unload_model_all(&setter, extraction::CACHE_KEY)
+        .unload_model_all(&setter, extraction::CACHE_KEY, skip_local)
         .await;
 }
 
@@ -1340,7 +1348,9 @@ impl Actor for JobRunnerActor {
                     return Ok(());
                 }
                 let queue_id = job.queue_id;
-                let inner = tokio::spawn(execute_job(job));
+                let cleanup = extraction::ExtractionCleanup::default();
+                let inner = tokio::spawn(execute_job(job, cleanup.clone()));
+                let (finished, cancelled) = oneshot::channel();
                 let abort = inner.abort_handle();
                 // Watcher task: observes the job no matter how it ends
                 // (return, panic, or abort) and reports through the runner,
@@ -1350,7 +1360,16 @@ impl Actor for JobRunnerActor {
                 let job_ended = state.job_ended;
                 let busy = state.activity.enter();
                 tokio::spawn(async move {
-                    let result = match inner.await {
+                    let joined = inner.await;
+                    if joined.is_err() {
+                        cleanup.interrupted().await;
+                    } else {
+                        // Retire this job's crash marker before the queue can
+                        // start another job and install its own.
+                        drop(cleanup);
+                    }
+                    let _ = finished.send(matches!(&joined, Err(err) if err.is_cancelled()));
+                    let result = match joined {
                         Ok(Ok(success)) => JobRunResult {
                             success: true,
                             error: None,
@@ -1364,20 +1383,30 @@ impl Actor for JobRunnerActor {
                         }
                         Err(join_err) => JobRunResult::failed(format!("Job panicked: {join_err}")),
                     };
-                    let _ = tokio::task::spawn_blocking(job_ended).await;
                     drop(busy);
+                    let _ = tokio::task::spawn_blocking(job_ended).await;
                     let _ =
                         runner.send_message(JobRunnerMessage::JobCompleted { queue_id, result });
                 });
-                state.running = Some(RunningJob { queue_id, abort });
+                state.running = Some(RunningJob {
+                    queue_id,
+                    abort,
+                    cancelled,
+                });
                 let _ = reply.send(Ok(()));
             }
             JobRunnerMessage::CancelRunning { reply } => {
                 if let Some(running) = state.running.take() {
                     running.abort.abort();
-                    // The watcher still delivers JobCompleted for the aborted
-                    // task; by then this id is stale and gets ignored.
-                    let _ = reply.send(Ok(Some(running.queue_id)));
+                    // The queue can start another job as soon as we reply.
+                    // A finished job keeps its actual outcome even if its
+                    // JobCompleted message has not reached this actor yet.
+                    let id = running
+                        .cancelled
+                        .await
+                        .unwrap_or(false)
+                        .then_some(running.queue_id);
+                    let _ = reply.send(Ok(id));
                 } else {
                     let _ = reply.send(Ok(None));
                 }
@@ -1506,7 +1535,10 @@ async fn extraction_stub(job: &Job) -> Option<Result<JobSuccess, String>> {
     }))
 }
 
-async fn execute_job(job: Job) -> Result<JobSuccess, String> {
+async fn execute_job(
+    job: Job,
+    cleanup: extraction::ExtractionCleanup,
+) -> Result<JobSuccess, String> {
     match job.job_type {
         JobType::FolderRescan => {
             let guard = continuous_scan::pause_for_job_guarded(&job.index_db)
@@ -1538,7 +1570,7 @@ async fn execute_job(job: Job) -> Result<JobSuccess, String> {
             if let Some(stubbed) = Box::pin(extraction_stub(&job)).await {
                 return stubbed;
             }
-            let outcome = extraction::run_extraction_job(job.clone())
+            let outcome = extraction::run_extraction_job(job.clone(), cleanup)
                 .await
                 .map_err(|err| err.to_string())?;
             let quant = vector_quants::finishing_phase(&job.index_db).await;
@@ -1787,7 +1819,7 @@ async fn ensure_job_queue() -> ApiResult<ActorRef<JobQueueMessage>> {
                 JobQueueArgs {
                     runner_name: Some("job-runner".to_string()),
                     // What the job freed goes back to the OS.
-                    job_ended: crate::heap::return_freed_memory,
+                    job_ended: crate::heap::trim_after_job,
                     activity: &crate::heap::ACTIVITY,
                 },
             )
@@ -3495,6 +3527,50 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(activity.busy(), 0);
+        queue.stop(None);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_cancel_cannot_replace_the_actual_result() {
+        // Hold the runner's end hook after the job returned, before it
+        // notifies the actor. A cancellation in this window lost the race.
+        static ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static RELEASE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+            std::sync::Mutex::new(None);
+        let (send, receive) = std::sync::mpsc::channel();
+        *RELEASE.lock().unwrap() = Some(receive);
+        let (queue, handle) = spawn_test_queue_with(
+            || {
+                if let Some(release) = RELEASE.lock().unwrap().take() {
+                    ENDED.notify_one();
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+            },
+            Box::leak(Box::default()),
+        )
+        .await;
+        let job = enqueue_on(&queue, sleep_job(&unique_db("late-cancel"), 1)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), ENDED.notified())
+            .await
+            .unwrap();
+        let cancelled = cancel_running_on(&queue, true).await;
+        send.send(()).unwrap();
+        assert_eq!(cancelled, None);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let status = status_on(&queue).await;
+                if let Some(outcome) = status.outcomes.iter().find(|o| o.queue_id == job.queue_id) {
+                    assert_eq!(outcome.status, JobOutcomeStatus::Completed);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         queue.stop(None);
         handle.await.unwrap();
     }

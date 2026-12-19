@@ -57,18 +57,45 @@ impl HostComputeCaps {
     }
 }
 
-/// Inject `unavailable: true` + `unavailable_reason` into every inference
-/// id whose `accelerators` metadata (backends it loads on: `cuda`, `rocm`,
-/// `mps`, `cpu`) leaves out `backend`, the one this host runs models on, or
-/// whose numeric `min_compute_capability` this host provably fails. Unknown
-/// hosts and satisfied floors leave the body untouched. Both are read from
-/// per-id metadata only (where the shipped registry sets them), not group
-/// metadata.
+fn supports(allowed: &[JsonValue], backend: &str) -> bool {
+    allowed.iter().any(|name| name.as_str() == Some(backend))
+}
+
+/// A model can opt into CPU fallback on a backend its engine cannot use.
+/// An id overrides its group. An absent list keeps the default placement.
+pub(super) fn prefers_cpu(
+    registry: &super::registry::Registry,
+    inference_id: &str,
+    backend: &str,
+) -> bool {
+    let Some((group, id)) = inference_id.split_once('/') else {
+        return false;
+    };
+    let Some(group) = registry.groups.get(group) else {
+        return false;
+    };
+    group
+        .inference_ids
+        .get(id)
+        .and_then(|entry| {
+            entry
+                .metadata
+                .get("accelerators")
+                .or_else(|| group.group_metadata.get("accelerators"))
+        })
+        .and_then(JsonValue::as_array)
+        .is_some_and(|allowed| !supports(allowed, backend) && supports(allowed, "cpu"))
+}
+
+/// Mark a model unavailable if neither this host's backend nor CPU is
+/// listed in its `accelerators` (id first, then group), or if it provably
+/// misses the id's numeric `min_compute_capability` on the default backend.
 pub fn overlay_metadata(root: &mut JsonValue, caps: &HostComputeCaps, backend: &str) {
     let Some(groups) = root.as_object_mut() else {
         return;
     };
     for group in groups.values_mut() {
+        let group_accelerators = group.pointer("/group_metadata/accelerators").cloned();
         let Some(ids) = group
             .get_mut("inference_ids")
             .and_then(JsonValue::as_object_mut)
@@ -79,11 +106,15 @@ pub fn overlay_metadata(root: &mut JsonValue, caps: &HostComputeCaps, backend: &
             let Some(obj) = meta.as_object_mut() else {
                 continue;
             };
-            if let Some(accelerators) = obj.get("accelerators").and_then(JsonValue::as_array)
-                && !accelerators
-                    .iter()
-                    .any(|name| name.as_str() == Some(backend))
+            if let Some(accelerators) = obj
+                .get("accelerators")
+                .or(group_accelerators.as_ref())
+                .and_then(JsonValue::as_array)
+                && !supports(accelerators, backend)
             {
+                if supports(accelerators, "cpu") {
+                    continue;
+                }
                 let names: Vec<&str> = accelerators.iter().filter_map(JsonValue::as_str).collect();
                 let reason = format!(
                     "Runs only on {} (this host runs models on {backend})",
@@ -250,18 +281,15 @@ mod tests {
     /// the child answered, so the probe stands with that stream empty.
     #[test]
     fn a_panicking_drain_thread_costs_only_its_own_stream() {
+        const PANIC: &str = "the drain thread died";
         struct PanicsOnRead;
         impl Read for PanicsOnRead {
             fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                panic!("the drain thread died");
+                std::panic::panic_any(PANIC);
             }
         }
         // The panic is the point; keep it off the test log.
-        let hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let handle = drain(Some(PanicsOnRead));
-        let read = drained(handle);
-        std::panic::set_hook(hook);
+        let read = crate::test_utils::quiet_panics(PANIC, || drained(drain(Some(PanicsOnRead))));
         assert!(read.is_empty(), "the stream is empty, and the probe stands");
     }
 
@@ -421,5 +449,50 @@ mod tests {
         let mut body = template.clone();
         overlay_metadata(&mut body, &HostComputeCaps::from_caps(vec![(6, 1)]), "cuda");
         assert_eq!(body, template);
+    }
+
+    #[test]
+    fn shipped_whisper_uses_cpu_off_cuda_and_respects_model_overrides() {
+        use crate::inferio::registry::{Registry, RegistryConfig};
+
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../python/inferio/config");
+        let custom = tempfile::tempdir().unwrap();
+        std::fs::write(
+            custom.path().join("override.toml"),
+            r#"
+allow_override = true
+[group.whisper.inference_ids.tiny]
+config.impl_class = "custom_speech"
+metadata.accelerators = ["rocm"]
+"#,
+        )
+        .unwrap();
+        let registry = Registry::load(&RegistryConfig {
+            config_dirs: vec![shipped, custom.path().to_owned()],
+        })
+        .unwrap();
+        assert_eq!(
+            registry.spawn_spec("whisper/tiny").unwrap().impl_class,
+            "custom_speech"
+        );
+        for backend in ["cuda", "rocm", "mps", "cpu"] {
+            let mut body = registry.metadata_json();
+            overlay_metadata(&mut body, &HostComputeCaps::unknown(), backend);
+            let ids = &body["whisper"]["inference_ids"];
+            assert!(ids["large-v3"].get("unavailable").is_none());
+            assert_eq!(
+                prefers_cpu(&registry, "whisper/large-v3", backend),
+                matches!(backend, "rocm" | "mps")
+            );
+            assert!(!prefers_cpu(&registry, "whisper/tiny", backend));
+            assert_eq!(ids["tiny"].get("unavailable").is_some(), backend != "rocm");
+            assert!(!prefers_cpu(&registry, "doctr/dots_ocr", backend));
+            assert_eq!(
+                body["doctr"]["inference_ids"]["dots_ocr"]
+                    .get("unavailable")
+                    .is_some(),
+                matches!(backend, "mps" | "cpu")
+            );
+        }
     }
 }

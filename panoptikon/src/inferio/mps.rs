@@ -229,10 +229,10 @@ impl Swapouts {
         self.last = Some((count, at));
     }
 
-    /// The pressure at sysctl `level` and `now`, paging if the counter rose
-    /// within [`PAGING_WINDOW`] before `now`. A rise after `since` read at
-    /// the warning level or above makes it at least `Paging`, whatever the
-    /// level is now.
+    /// At warning, a rise within [`PAGING_WINDOW`] counts as paging.
+    /// For an outstanding grant the server also remembers a rise after
+    /// `since` observed at warning or above, even if pressure subsides.
+    /// The worker checks for rises during a batch at the current level.
     fn pressure(&self, level: u32, now: Instant, since: Option<Instant>) -> MemoryPressure {
         let recent = self
             .rose_after
@@ -329,7 +329,8 @@ fn available_bytes(facts: &MemoryFacts) -> u64 {
 }
 
 /// RAM the OS could deliver now, in MiB ([`available_bytes`]); `None` off
-/// macOS. The worker computes the same figure under the `"mps"` label.
+/// macOS. The worker uses the same counters under the `"mps"` label and
+/// its own batch interval to detect paging.
 pub(super) fn ram_available_mb() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {

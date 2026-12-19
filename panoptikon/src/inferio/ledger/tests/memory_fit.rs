@@ -95,6 +95,42 @@ fn a_tiny_pool_growth_teaches_no_margin() {
     assert!((fit - POOL_MARGIN_DEFAULT).abs() < 1e-9, "{fit}");
 }
 
+/// Emptying the cache can free inactive blocks left by load. Regrowing
+/// the same batch then costs as much as it would in a fresh pool.
+#[test]
+fn a_pool_released_below_the_load_baseline_measures_the_full_growth() {
+    for (reserved_at_load, before) in [(100, 100), (500, 100), (100, 250)] {
+        let ledger = ledger(10_000, no_margin());
+        let handle = loaded(Some(1000), Some(reserved_at_load));
+        handle
+            .lock()
+            .unwrap()
+            .load
+            .as_mut()
+            .unwrap()
+            .value
+            .allocated_at_load_mb = Some(100);
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+        push_memory(&handle, 8000, before);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                reserved_before_mb: Some(before),
+                peak_reserved_mb: Some(700),
+                ..measurement(4, 100, 500)
+            }]);
+        clean_window(&admission);
+        let state = ledger.lock();
+        let entry = &state.workers[&admission.worker_id()];
+        assert_eq!(
+            VramLedger::pool_margin_locked(&state, entry),
+            1.5,
+            "baseline {reserved_at_load}, before {before}"
+        );
+    }
+}
+
 /// The margin is the reserved/allocated ratio of the pool-growing batch
 /// with the **most** units — the regime grants are issued in — clamped to
 /// [`POOL_MARGIN_MIN`]..[`pool_margins`], here CUDA's.
@@ -512,7 +548,7 @@ fn a_negative_intercept_is_not_priced() {
 /// each batch is charged whole.
 #[test]
 fn the_cpu_device_charges_the_fixed_part_only_when_it_is_not_resident() {
-    for (kept_mb, fixed_mb) in [(800, 0), (500, 375), (0, 1000)] {
+    for (kept_mb, fixed_mb) in [(800, 0), (500, 375), (0, 1000), (920, 0)] {
         let ledger = cpu_ledger(no_margin());
         let handle = loaded_cpu(Some(CPU_RAM_MB));
         let admission = ledger
@@ -527,6 +563,7 @@ fn the_cpu_device_charges_the_fixed_part_only_when_it_is_not_resident() {
             let allocated = 800 + 82 * units;
             let batch = BatchMeasurement {
                 rss_after_mb: Some(kept_mb),
+                allocated_before_mb: Some(kept_mb),
                 peak_reserved_mb: Some(allocated * 5 / 4),
                 ..measurement(units, 0, allocated)
             };
@@ -538,8 +575,104 @@ fn the_cpu_device_charges_the_fixed_part_only_when_it_is_not_resident() {
         let grant = *token.grant();
         assert_eq!(
             (grant.unit_budget, grant.mb, grant.fixed_mb),
-            (64, fixed_mb + 64 * 82 * 5 / 4, fixed_mb),
+            (64, (800 + 64 * 82 - kept_mb) * 5 / 4, fixed_mb),
             "{kept_mb} MiB kept"
         );
     }
+}
+
+/// Process RSS can grow for reasons unrelated to this model's fit.
+/// Do not turn a large new resident set into free transient allocations.
+#[test]
+fn cpu_resident_credit_needs_a_measured_transient_cost() {
+    let ledger = cpu_ledger(no_margin());
+    let handle = loaded_cpu(Some(CPU_RAM_MB));
+    let admission = ledger
+        .register_worker("g/a", item_cost(8), &handle, None)
+        .unwrap();
+    ledger.install_fit_for_test(
+        "g/a",
+        cpu::DEVICE_KEY,
+        FitSnapshot {
+            slope_mb_per_unit: 80.0,
+            intercept_mb: 100.0,
+            residual_mb: 0.0,
+            samples: 8,
+            version: 1,
+        },
+    );
+    let grant = |units| admission.request_grant(units, None, 1, 0).unwrap();
+    push_memory_with_total(&handle, 40_000, 9000, Some(CPU_RAM_MB), "ram");
+    ledger.ingest_all_for_test();
+    let first = grant(8);
+    assert_eq!((first.grant().mb, first.grant().fixed_mb), (800, 0));
+    assert_eq!(first.grant().fixed_allocated_mb, 0);
+    assert_eq!(first.grant().device_reserve_mb, 0);
+    // The full 9000 MiB stayed resident and the batch needed an
+    // extra 320 MiB even so. Smaller batches still have a real price.
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![BatchMeasurement {
+            rss_after_mb: Some(9000),
+            peak_reserved_mb: None,
+            ..measurement(8, 9000, 9320)
+        }]);
+    first.finish(WindowOutcome::Responded { oom: None });
+    for units in [1, 8] {
+        let token = grant(units);
+        assert_eq!((token.grant().mb, token.grant().fixed_mb), (units * 50, 0));
+    }
+    // A changed baseline invalidates the reuse evidence.
+    push_memory_with_total(&handle, 35_000, 14_000, Some(CPU_RAM_MB), "ram");
+    ledger.ingest_all_for_test();
+    assert_eq!(grant(8).grant().mb, 800);
+}
+
+/// A profile without an intercept must not make live tensors look like
+/// allocator slack. A larger call pays for the transient allocation on
+/// top of the retained one even before a local refit is possible.
+#[test]
+fn live_device_growth_floors_a_seeded_fits_intercept() {
+    let ledger = ledger(2750, no_margin());
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    ledger.install_fit_for_test(
+        "g/a",
+        GPU,
+        FitSnapshot {
+            slope_mb_per_unit: 100.0,
+            intercept_mb: 0.0,
+            residual_mb: 0.0,
+            samples: 8,
+            version: 1,
+        },
+    );
+    let token = admission.request_grant(4, None, 1, 0).unwrap();
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![BatchMeasurement {
+            allocated_before_mb: Some(800),
+            peak_allocated_mb: Some(1200),
+            reserved_after_mb: Some(1500),
+            ..measurement(4, 1500, 1500)
+        }]);
+    token.finish(WindowOutcome::Responded { oom: None });
+    ledger.record_free_for_test(GPU, 250);
+    let next = admission.request_grant(4, None, 1, 0).unwrap();
+    assert_eq!((next.grant().mb, next.grant().fixed_mb), (1500, 1000));
+    assert_eq!(next.grant().fixed_allocated_mb, 800);
+}
+
+#[test]
+fn the_discrete_worker_gets_its_grants_device_reserve() {
+    let ledger = ledger(10_000, VramBudget::default());
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    ledger.record_free_for_test(GPU, 9000);
+    let token = admission.request_grant(4, None, 1, 0).unwrap();
+    assert_eq!(token.grant().device_reserve_mb, 300);
+    assert_eq!(token.grant().ram_reserve_mb, 0);
+    assert_eq!(token.grant().fixed_allocated_mb, 0);
 }

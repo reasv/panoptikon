@@ -43,26 +43,31 @@ impl VramLedger {
         requester_pinned: bool,
         busy_holder: Option<WorkerId>,
     ) {
-        if state.pending_trims.len() >= MAX_PENDING_TRIMS {
-            return;
+        let mut candidates = Vec::new();
+        for (id, entry) in &mut state.workers {
+            let targeted = if *id == requester {
+                requester_pinned
+            } else {
+                Some(*id) == busy_holder || entry.idle_for(IDLE_BEFORE_TRIM)
+            };
+            if entry.gpu != gpu
+                || !targeted
+                || entry.reusable_pool_mb() < TRIM_SLACK_MB
+                || entry
+                    .last_trim_at
+                    .is_some_and(|at| at.elapsed() < TRIM_DEBOUNCE)
+            {
+                continue;
+            }
+            // The requester is about to be busy. A trim message to a
+            // busy worker is dropped, so coalesce these in one flag until
+            // the dispatcher has the replica back at a window boundary.
+            if *id == requester || !entry.grants.is_empty() || entry.pending_requests > 0 {
+                entry.squeezed_trim_due = true;
+            } else {
+                candidates.push((*id, entry.inference_id.clone(), entry.pool_growth_mb()));
+            }
         }
-        let candidates: Vec<(WorkerId, String, u64)> = state
-            .workers
-            .iter()
-            .filter(|(id, entry)| {
-                entry.gpu == gpu
-                    && entry.pool_growth_mb() >= TRIM_SLACK_MB
-                    && entry
-                        .last_trim_at
-                        .is_none_or(|at| at.elapsed() >= TRIM_DEBOUNCE)
-                    && if **id == requester {
-                        requester_pinned
-                    } else {
-                        Some(**id) == busy_holder || entry.idle_for(IDLE_BEFORE_TRIM)
-                    }
-            })
-            .map(|(id, entry)| (*id, entry.inference_id.clone(), entry.pool_growth_mb()))
-            .collect();
         Self::queue_trims_locked(
             state,
             gpu,
@@ -220,16 +225,27 @@ impl VramLedger {
     /// Fold a trimmed replica's fresh memory sample into the ledger, since an
     /// idle resident settles no window to report it. Not an ingest: no
     /// measurements are read. The sample is used only if newer than the last.
-    pub(super) fn note_trimmed(&self, worker: WorkerId, reply: TrimReply) {
+    /// Return whether a material drop in the pool was missing from the
+    /// free counter. The driver may still be catching up with the release.
+    pub(super) fn note_trimmed(&self, worker: WorkerId, reply: TrimReply) -> bool {
         let mut state = self.lock();
         let Some(entry) = state.workers.get(&worker) else {
-            return;
+            return false;
         };
         let model = entry.inference_id.clone();
         let gpu = entry.gpu.clone();
         let telemetry = Arc::clone(&entry.telemetry);
         let seen_at = entry.reserved_seen_at;
         let before_mb = entry.reserved_mb;
+        let free = |state: &LedgerState| {
+            state
+                .gpus
+                .get(&gpu)?
+                .free
+                .as_ref()
+                .map(|sample| sample.free_mb)
+        };
+        let free_before = free(&state);
         let memory = {
             let telemetry = match telemetry.lock() {
                 Ok(telemetry) => telemetry,
@@ -276,14 +292,15 @@ impl VramLedger {
         }
         // Latched from the ledger's own before/after pool, so a reply that
         // measured nothing latches too; `settle_locked` clears it.
+        let mut released = 0;
         if let Some(entry) = state.workers.get_mut(&worker) {
+            entry.squeezed_trim_due = false;
             entry.last_trim_at = Some(Instant::now());
-            let fell = matches!(
-                (before_mb, entry.reserved_mb),
-                (Some(before), Some(after)) if after < before
-            );
-            entry.idle_release_gave_nothing = !fell;
-            if !fell {
+            if let (Some(before), Some(after)) = (before_mb, entry.reserved_mb) {
+                released = before.saturating_sub(after);
+            }
+            entry.idle_release_gave_nothing = released == 0;
+            if released == 0 {
                 tracing::debug!(
                     model = %model,
                     gpu = %gpu,
@@ -293,12 +310,17 @@ impl VramLedger {
                 );
             }
         }
+        let free_gain = free_before
+            .zip(free(&state))
+            .map_or(0, |(before, after)| after.saturating_sub(before));
+        released.saturating_sub(free_gain) >= TRIM_SLACK_MB
     }
 
     /// The worker declined the trim with an error; start the debounce.
     pub(super) fn note_trim_declined(&self, worker: WorkerId) {
         let mut state = self.lock();
         if let Some(entry) = state.workers.get_mut(&worker) {
+            entry.squeezed_trim_due = false;
             entry.last_trim_at = Some(Instant::now());
         }
     }

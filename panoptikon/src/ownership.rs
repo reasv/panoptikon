@@ -7,23 +7,47 @@ use std::path::{Path, PathBuf};
 
 /// Fails when another user owns one of [`database_paths`] and the current
 /// user cannot write it. Whether such a server starts depends on what SQLite
-/// left behind; it cannot write either way.
+/// left behind; it cannot write either way. Also fails, naming each, on the
+/// current user's own files there it cannot write (a `chmod 0444`): opening
+/// one gives SQLite a read-only connection that creates its missing `-wal`
+/// and `-shm` with the same mode, and the migration then fails on it after
+/// the databases before it migrated. Check directory access before the
+/// first migration too, including discovery and creation of WAL files.
 pub(crate) fn check_databases(data_folder: &Path, index_db: &str) -> anyhow::Result<()> {
     let data_folder = absolute(data_folder);
     let paths = database_paths(&data_folder, index_db);
     match refusal(&data_folder, &paths, |path| {
         reason(&data_folder, std::slice::from_ref(path), false)
-    }) {
+    })
+    .or_else(|| startup_permissions(&data_folder, &paths))
+    {
         Some(refusal) => Err(anyhow::anyhow!(refusal)),
         None => Ok(()),
     }
 }
 
+/// Additional checks needed only before the writable startup sweep.
+fn startup_permissions(data_folder: &Path, paths: &[PathBuf]) -> Option<String> {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        unix::folder_problem(data_folder, paths, uid, unix::access_with)
+            .or_else(|| unix::own_read_only(paths, uid, unix::access))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (data_folder, paths);
+        None
+    }
+}
+
 /// The first of `paths` with a `problem`, as a message. An index folder
 /// holding a database, or one the current user cannot look into, or a
-/// user-data database file, can instead be moved out of the data folder: the
-/// folder only as root, unless it is a symlink in a writable `index/`; the
-/// file with its `-wal` and `-shm`, unless it is a symlink.
+/// user-data database file, can instead be moved out of the folder the
+/// server scans (`index/` or `user_data/`), so it can stay on the volume: the
+/// folder with an administrator's help if necessary, the file with its
+/// `-wal` and `-shm`. For a symlink, move only the link.
 fn refusal(
     data_folder: &Path,
     paths: &[PathBuf],
@@ -38,27 +62,30 @@ fn refusal(
     let what = if path.parent() == Some(index.as_path())
         && ["index.db", "storage.db"]
             .iter()
-            .any(|db| path.join(db).try_exists().unwrap_or(true))
+            .any(|db| is_file_or_hidden(&path.join(db)))
     {
-        if link && problem(&index).is_none() {
-            "move it"
+        if !link {
+            "ask an administrator to move the folder"
+        } else if problem(&index).is_none() {
+            "move the link"
         } else {
-            "as root, move it"
+            "ask an administrator to move the link"
         }
     } else if path.parent() == Some(user_data.as_path())
         && extension.is_some_and(|extension| extension.eq_ignore_ascii_case("db"))
     {
         if link {
-            "move it"
+            "move the link"
         } else {
             "move it with its -wal and -shm"
         }
     } else {
         return Some(reason);
     };
+    let scanned = path.parent().unwrap_or(data_folder);
     Some(format!(
-        "{reason}; to keep that database as it is, {what} out of '{}'",
-        data_folder.display()
+        "{reason}. To keep that database as it is, {what} out of '{}'",
+        scanned.display()
     ))
 }
 
@@ -82,10 +109,8 @@ fn migration_paths(err: &anyhow::Error) -> Vec<PathBuf> {
 
 /// Adds to `err` the first of `paths` the current user cannot write because
 /// another user owns it or because its filesystem is read-only; `err`
-/// unchanged without one. In the first case the folder whose owner to change
-/// is `tree` (the data folder for a migration), or the target of a symlink
-/// at or below it (`chown_target`); a path outside `tree`, or a `tree` or
-/// folder to change that is `/`, names none.
+/// unchanged without one. For a path in `tree`, identify the location to
+/// check, including the target of a symlink at or below `tree`.
 pub(crate) fn explain(err: anyhow::Error, tree: &Path, paths: &[PathBuf]) -> anyhow::Error {
     #[cfg(unix)]
     {
@@ -144,6 +169,14 @@ pub(crate) fn create_problem(tree: &Path, path: &Path) -> Option<String> {
     reason(&absolute(tree), &paths, true)
 }
 
+/// An atomic replacement creates a temporary file in the same folder and
+/// renames it. It does not open the existing destination for writing.
+pub(crate) fn replace_problem(tree: &Path, path: &Path) -> Option<String> {
+    let path = absolute(path);
+    let folder = path.ancestors().skip(1).find(|folder| folder.is_dir())?;
+    reason(&absolute(tree), &[folder.to_path_buf()], true)
+}
+
 fn create_paths(path: &Path) -> Option<Vec<PathBuf>> {
     let folder = path.ancestors().skip(1).find(|folder| folder.is_dir())?;
     Some(vec![path.to_path_buf(), folder.to_path_buf()])
@@ -154,8 +187,17 @@ fn create_paths(path: &Path) -> Option<Vec<PathBuf>> {
 /// [`push_database`] lists (the folder's parent while the folder does not
 /// exist).
 pub(crate) fn database_problem(folder: &Path, file_name: &str) -> Option<String> {
+    let (tree, paths) = database_problem_paths(folder, file_name)?;
+    reason(tree, &paths, true)
+}
+
+/// The tree and the paths [`database_problem`] checks.
+fn database_problem_paths<'a>(
+    folder: &'a Path,
+    file_name: &str,
+) -> Option<(&'a Path, Vec<PathBuf>)> {
     let mut paths = Vec::new();
-    let tree = if folder.is_dir() {
+    let tree = if folder.is_dir() || is_hidden(folder) {
         paths.push(folder.to_path_buf());
         push_database(&mut paths, folder.join(file_name));
         folder
@@ -163,13 +205,15 @@ pub(crate) fn database_problem(folder: &Path, file_name: &str) -> Option<String>
         paths.extend(folder.parent().map(Path::to_path_buf));
         folder.parent()?
     };
-    reason(tree, &paths, true)
+    Some((tree, paths))
 }
 
 /// Everything the server writes in place for the databases in `data_folder`:
 /// each database with its `-wal` and `-shm`, and the folders it creates files
 /// in. Files it replaces by rename (`config.toml`) and anything else kept
-/// there are not listed. Reads two folder listings, never deeper.
+/// there are not listed. A symlink whose target the current user cannot
+/// look up counts as a database (or a folder holding one). Check the names
+/// inside a real index folder only if search access prevents a file lookup.
 fn database_paths(data_folder: &Path, index_db: &str) -> Vec<PathBuf> {
     let index = data_folder.join("index");
     let user_data = data_folder.join("user_data");
@@ -183,9 +227,18 @@ fn database_paths(data_folder: &Path, index_db: &str) -> Vec<PathBuf> {
         paths.push(index.clone());
     }
     let databases = |folder: &Path| [folder.join("index.db"), folder.join("storage.db")];
-    let others = entries(&index)
-        .into_iter()
-        .filter(|folder| *folder != default && databases(folder).iter().any(|db| db.is_file()));
+    let holds_database = |folder: &Path| {
+        let databases = databases(folder);
+        if databases.iter().any(|db| db.is_file()) {
+            return true;
+        }
+        // Without search access a directory can still be readable.
+        // Only count a real directory if it lists a database name.
+        // An unrelated inaccessible lost+found must not block startup.
+        databases.iter().any(|db| is_hidden(db))
+            && (folder.is_symlink() || entries(folder).any(|file| databases.contains(&file)))
+    };
+    let others = entries(&index).filter(|folder| *folder != default && holds_database(folder));
     for folder in std::iter::once(default.clone()).chain(others) {
         let databases = databases(&folder);
         paths.push(folder);
@@ -196,17 +249,32 @@ fn database_paths(data_folder: &Path, index_db: &str) -> Vec<PathBuf> {
     paths.push(user_data.clone());
     for file in entries(&user_data) {
         let extension = file.extension().and_then(|extension| extension.to_str());
-        if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("db")) && file.is_file()
-        {
+        let database = file.is_file() || file.is_symlink() && is_hidden(&file);
+        if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("db")) && database {
             push_database(&mut paths, file);
         }
     }
     paths
 }
 
-fn entries(folder: &Path) -> Vec<PathBuf> {
+/// Whether looking up `path` is refused: a folder on the way to it, or to a
+/// symlink's target, cannot be searched by the current user.
+fn is_hidden(path: &Path) -> bool {
+    path.metadata()
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// A file, or a path the current user cannot look up ([`is_hidden`]).
+fn is_file_or_hidden(path: &Path) -> bool {
+    path.metadata().map_or_else(
+        |err| err.kind() == std::io::ErrorKind::PermissionDenied,
+        |meta| meta.is_file(),
+    )
+}
+
+fn entries(folder: &Path) -> impl Iterator<Item = PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|entry| entry.path()).collect()
+    entries.map(|entry| entry.path())
 }
 
 /// A database and the two files SQLite keeps beside it. SQLite opens a
@@ -267,10 +335,17 @@ mod unix {
     use std::os::unix::fs::MetadataExt as _;
     use std::path::{Path, PathBuf};
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub(super) enum Access {
         Writable,
-        Denied { owner: u32 },
+        Denied {
+            owner: u32,
+        },
+        /// The path leads through `folder`, which the user cannot search.
+        Hidden {
+            folder: PathBuf,
+            owner: u32,
+        },
         ReadOnly,
     }
 
@@ -288,18 +363,23 @@ mod unix {
                      (uid {uid})",
                     path.display()
                 );
-                let target = chown_target(tree, path);
-                // Outside `tree` there is no folder known to hand over, and
-                // `/` is never one.
+                let target = diagnostic_location(tree, path);
+                // A server root or link can point at a shared or system
+                // directory. Never suggest switching users or taking ownership.
                 if !path.starts_with(tree) || tree.parent().is_none() || target.parent().is_none() {
                     return Some(fact);
                 }
                 Some(format!(
-                    "{fact}; run as uid {owner}, or change the owner of '{}' and \
-                     everything in it to uid {uid}",
+                    "{fact}. Check that '{}' is the intended location and review its permissions",
                     target.display()
                 ))
             }
+            Access::Hidden { folder, owner } if owner != uid => Some(format!(
+                "'{}' leads into '{}', which is owned by uid {owner} and cannot be searched \
+                 by the current user (uid {uid})",
+                path.display(),
+                folder.display()
+            )),
             Access::ReadOnly if read_only_too => {
                 Some(format!("'{}' is on a read-only filesystem", path.display()))
             }
@@ -307,10 +387,71 @@ mod unix {
         })
     }
 
-    /// The folder whose owner, changed with everything in it, reaches `path`:
-    /// `tree`, or the target of the deepest symlink from `tree` down to
-    /// `path`, since a recursive change of owner follows no symlink.
-    fn chown_target(tree: &Path, path: &Path) -> PathBuf {
+    /// The sweep must list both discovery directories. It needs write and
+    /// search access where it creates a database, WAL or shared memory file.
+    /// In particular, `index/` itself only needs write access if the default
+    /// folder is missing. A read-only filesystem keeps its separate handling.
+    pub(super) fn folder_problem(
+        data_folder: &Path,
+        paths: &[PathBuf],
+        uid: u32,
+        access: impl Fn(&Path, libc::c_int) -> Access,
+    ) -> Option<String> {
+        let discovery = [data_folder.join("index"), data_folder.join("user_data")];
+        let scan = discovery.iter().map(|path| (path, libc::R_OK, "read"));
+        let write = paths
+            .iter()
+            .filter(|path| {
+                path.metadata().map_or_else(
+                    |err| err.kind() == std::io::ErrorKind::PermissionDenied,
+                    |meta| meta.is_dir(),
+                )
+            })
+            .map(|path| (path, libc::W_OK, "write"));
+        scan.chain(write).find_map(|(path, mode, action)| {
+            match access(path, mode | libc::X_OK) {
+                Access::Denied { owner } => Some(format!(
+                    "the server (uid {uid}) needs {action} and search access to the database \
+                     folder '{}' (owned by uid {owner}). Check the location and its permissions",
+                    path.display()
+                )),
+                Access::Hidden { folder, owner } => Some(format!(
+                    "the server (uid {uid}) cannot search '{}' (owned by uid {owner}) to reach '{}'",
+                    folder.display(), path.display()
+                )),
+                Access::Writable | Access::ReadOnly => None,
+            }
+        })
+    }
+
+    /// The files among `paths`, not folders, that `uid` owns and cannot write.
+    pub(super) fn own_read_only(
+        paths: &[PathBuf],
+        uid: u32,
+        access: impl Fn(&Path) -> Access,
+    ) -> Option<String> {
+        let files: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                !path.is_dir() && access(path.as_path()) == Access::Denied { owner: uid }
+            })
+            .map(|path| format!("'{}'", path.display()))
+            .collect();
+        let (verb, object) = match files.len() {
+            0 => return None,
+            1 => ("is", "it"),
+            _ => ("are", "them"),
+        };
+        Some(format!(
+            "{} {verb} not writable by the current user (uid {uid}), who owns {object}; make \
+             {object} writable (chmod u+w) and start again",
+            files.join(", ")
+        ))
+    }
+
+    /// Identify the deepest link's target so a misplaced link can be
+    /// corrected. Otherwise name the configured location.
+    fn diagnostic_location(tree: &Path, path: &Path) -> PathBuf {
         let mut ancestors = path.ancestors().take_while(|path| path.starts_with(tree));
         match ancestors.find(|path| path.is_symlink()) {
             Some(link) => std::fs::canonicalize(link).unwrap_or_else(|_| link.to_path_buf()),
@@ -334,29 +475,60 @@ mod unix {
     /// The kernel's answer for a write by the effective user, symlinks
     /// followed. A missing path, like any other answer, counts as writable.
     pub(super) fn access(path: &Path) -> Access {
-        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            return Access::Writable;
-        };
-        // SAFETY: `c_path` is a valid NUL-terminated string for the call.
-        let granted = unsafe {
-            libc::faccessat(
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
-                libc::W_OK,
-                libc::AT_EACCESS,
-            ) == 0
-        };
-        if granted {
-            return Access::Writable;
-        }
-        match std::io::Error::last_os_error().raw_os_error() {
+        access_with(path, libc::W_OK)
+    }
+
+    pub(super) fn access_with(path: &Path, mode: libc::c_int) -> Access {
+        match faccess(path, mode) {
+            None => Access::Writable,
             Some(libc::EROFS) => Access::ReadOnly,
             Some(libc::EACCES) => match path.metadata() {
                 Ok(meta) => Access::Denied { owner: meta.uid() },
-                Err(_) => Access::Writable,
+                Err(_) => match unsearchable_folder(path) {
+                    Some((folder, owner)) => Access::Hidden { folder, owner },
+                    None => Access::Writable,
+                },
             },
-            _ => Access::Writable,
+            Some(_) => Access::Writable,
         }
+    }
+
+    /// `faccessat` for the effective user: `None` when granted, else the
+    /// error number (`None` too for a path with a NUL byte).
+    fn faccess(path: &Path, mode: libc::c_int) -> Option<i32> {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c_path` is a valid NUL-terminated string for the call.
+        let granted =
+            unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, libc::AT_EACCESS) };
+        (granted != 0).then(|| std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    }
+
+    /// The first folder on the way to `path`, symlinks followed, that the
+    /// effective user cannot search, with its owner.
+    pub(super) fn unsearchable_folder(path: &Path) -> Option<(PathBuf, u32)> {
+        let mut path = std::path::absolute(path).ok()?;
+        // As many links as the kernel follows before giving up (ELOOP).
+        for _ in 0..40 {
+            let mut walked = PathBuf::new();
+            let mut components = path.components();
+            let mut next = None;
+            while let Some(component) = components.next() {
+                walked.push(component);
+                let meta = walked.symlink_metadata().ok()?;
+                if meta.is_symlink() {
+                    let target = std::fs::read_link(&walked).ok()?;
+                    let mut resolved = walked.parent().unwrap_or(Path::new("/")).join(target);
+                    resolved.extend(components);
+                    next = Some(resolved);
+                    break;
+                }
+                if meta.is_dir() && faccess(&walked, libc::X_OK) == Some(libc::EACCES) {
+                    return Some((walked, meta.uid()));
+                }
+            }
+            path = next?;
+        }
+        None
     }
 }
 
@@ -367,7 +539,8 @@ pub(crate) mod tests {
     use std::os::unix::fs::MetadataExt as _;
 
     thread_local! {
-        pub(super) static READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// When set, every path reports a read-only filesystem.
+        pub(crate) static READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// When set, every path the current user cannot write is reported as
         /// owned by this uid, as a file another user left behind would be.
         pub(crate) static DENIED_OWNER: std::cell::Cell<Option<u32>> =
@@ -391,7 +564,7 @@ pub(crate) mod tests {
         owned_by(path, owner, unsafe { libc::geteuid() }, tree)
     }
 
-    /// [`not_writable`] for the current user, with no folder to hand over.
+    /// [`not_writable`] for the current user, without a location hint.
     pub(crate) fn not_writable_by_current_user(path: &Path, owner: u32) -> String {
         // SAFETY: geteuid has no preconditions and cannot fail.
         not_writable(path, owner, unsafe { libc::geteuid() })
@@ -405,21 +578,22 @@ pub(crate) mod tests {
         )
     }
 
-    /// [`not_writable`], with `tree` as the folder whose owner to change.
+    /// [`not_writable`], with `tree` as the location to check.
     fn owned_by(path: &Path, owner: u32, uid: u32, tree: &Path) -> String {
         format!(
-            "{}; run as uid {owner}, or change the owner of '{}' and everything in it to uid {uid}",
+            "{}. Check that '{}' is the intended location and review its permissions",
             not_writable(path, owner, uid),
             tree.display()
         )
     }
 
-    /// `plain`, with the advice to `what` out of `data` when there is one.
-    fn refusal_text(plain: String, what: Option<&str>, data: &Path) -> String {
+    /// `plain`, with the advice to `what` out of the folder holding
+    /// `refused` when there is one.
+    fn refusal_text(plain: String, what: Option<&str>, refused: &Path) -> String {
         match what {
             Some(what) => format!(
-                "{plain}; to keep that database as it is, {what} out of '{}'",
-                data.display()
+                "{plain}. To keep that database as it is, {what} out of '{}'",
+                refused.parent().unwrap().display()
             ),
             None => plain,
         }
@@ -531,22 +705,22 @@ pub(crate) mod tests {
     }
 
     /// A user-data database can instead be moved out of the data folder with
-    /// its `-wal` and `-shm`, and a real index database folder as root (it
-    /// cannot be moved without write access on it), also when its contents
+    /// its `-wal` and `-shm`, and a real index database folder with an
+    /// administrator's help, also when its contents
     /// cannot be seen; a file inside it, a `-wal` or `-shm`, and a folder the
     /// server creates databases in cannot.
     #[test]
     fn a_database_its_wal_files_or_its_folder_owned_by_root_refuses() {
         let data = data_folder();
-        let (as_root, with_wal) = (
-            Some("as root, move it"),
+        let (folder, with_wal) = (
+            Some("ask an administrator to move the folder"),
             Some("move it with its -wal and -shm"),
         );
         for (owned, what) in [
-            ("index/default", as_root),
+            ("index/default", folder),
             ("index/default/index.db", None),
             ("index/default/storage.db-shm", None),
-            ("index/second", as_root),
+            ("index/second", folder),
             ("index/second/index.db", None),
             ("user_data", None),
             ("user_data/default.db", with_wal),
@@ -555,7 +729,7 @@ pub(crate) mod tests {
         ] {
             let owned = data.path().join(owned);
             let plain = owned_by(&owned, 0, 1000, data.path());
-            let expected = refusal_text(plain, what, data.path());
+            let expected = refusal_text(plain, what, &owned);
             assert_eq!(refusal_for(data.path(), &[&owned]), Some(expected));
         }
         use std::os::unix::fs::PermissionsExt as _;
@@ -564,7 +738,41 @@ pub(crate) mod tests {
         let refused = refusal_for(data.path(), &[&default]);
         std::fs::set_permissions(&default, std::fs::Permissions::from_mode(0o755)).unwrap();
         let plain = owned_by(&default, 0, 1000, data.path());
-        assert_eq!(refused, Some(refusal_text(plain, as_root, data.path())));
+        assert_eq!(refused, Some(refusal_text(plain, folder, &default)));
+    }
+
+    /// A runtime link can lead outside the server root to a shared folder.
+    /// Keep the owner and resolved target visible without recommending a
+    /// privileged restart or a recursive ownership change, under any uid.
+    #[test]
+    fn a_link_to_a_shared_folder_never_suggests_taking_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let target = shared.path().canonicalize().unwrap();
+        let runtime = root.path().join("runtime");
+        std::os::unix::fs::symlink(&target, &runtime).unwrap();
+        let paths = create_paths(&runtime.join("pysrc/1.0.0")).unwrap();
+        for owner in [0, 1001] {
+            let reason = unix::reason(root.path(), &paths, true, 1000, |path| {
+                if path == runtime {
+                    Access::Denied { owner }
+                } else {
+                    Access::Writable
+                }
+            })
+            .unwrap();
+            assert!(
+                reason.contains(&not_writable(&runtime, owner, 1000)),
+                "{reason}"
+            );
+            assert!(
+                reason.contains(&format!("'{}'", target.display())),
+                "{reason}"
+            );
+            for unsafe_advice in ["run as", "change the owner", "everything in it", "chown"] {
+                assert!(!reason.contains(unsafe_advice), "{reason}");
+            }
+        }
     }
 
     /// The startup check offers moving out a user-data database linked to a
@@ -586,13 +794,13 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let error = check_databases(data.path(), "default").unwrap_err();
         let plain = owned_by_another_user(&link, owner, &target);
-        let expected = refusal_text(plain, Some("move it"), data.path());
+        let expected = refusal_text(plain, Some("move the link"), &link);
         assert_eq!(error.to_string(), expected);
     }
 
     /// An empty data folder root owns (a bind mount Docker created), then
-    /// `index/` without the default database's folder, then an empty default
-    /// folder.
+    /// `index/` without the default database's folder, or a file in place of
+    /// the default folder, then an empty default folder.
     #[test]
     fn a_folder_the_server_must_create_in_refuses() {
         let data = tempfile::tempdir().unwrap();
@@ -610,14 +818,71 @@ pub(crate) mod tests {
         let plain = owned_by(&index, 0, 1000, data);
         assert_eq!(refusal_for(data, &[&index]), Some(plain));
         let default = index.join("default");
-        std::fs::create_dir(&default).unwrap();
+        std::fs::write(&default, b"").unwrap();
         let plain = owned_by(&default, 0, 1000, data);
+        let refused = refusal_for(data, &[&default]);
+        assert_eq!(refused, Some(plain.clone()), "a file in its place");
+        std::fs::remove_file(&default).unwrap();
+        std::fs::create_dir(&default).unwrap();
         assert_eq!(refusal_for(data, &[&default]), Some(plain));
     }
 
-    /// A recursive change of owner of the data folder does not follow the
-    /// link, so the deepest link's target is the folder whose owner to
-    /// change; a link above the data folder is ignored. A linked database
+    /// A user-data database or an index folder linked into a folder the
+    /// current user cannot search is listed and refused, naming that folder
+    /// and its owner without a permissions hint. Each link can be moved
+    /// out. The same link to a missing target is not listed.
+    #[test]
+    fn a_database_linked_into_a_folder_that_cannot_be_searched_refuses() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = data_folder();
+        let data = data.path();
+        let hidden = data.join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        let (user, index) = (data.join("user_data/linked.db"), data.join("index/linked"));
+        std::os::unix::fs::symlink(hidden.join("x/linked.db"), &user).unwrap();
+        std::os::unix::fs::symlink(hidden.join("x/linked"), &index).unwrap();
+        let dangling = data.join("user_data/dangling.db");
+        std::os::unix::fs::symlink(data.join("missing/dangling.db"), &dangling).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let searchable = user.metadata().is_ok();
+        let listed = database_paths(data, "default");
+        let refused = |link: &Path| {
+            let access = |path: &Path| match path == link {
+                true => Access::Hidden {
+                    folder: hidden.clone(),
+                    owner: 0,
+                },
+                false => Access::Writable,
+            };
+            refusal(data, &listed, |path| {
+                unix::reason(data, std::slice::from_ref(path), false, 1000, access)
+            })
+        };
+        let refusals = [refused(&user), refused(&index)];
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if searchable {
+            return;
+        }
+        for path in [&user, &index, &index.join("index.db")] {
+            assert!(listed.contains(path), "{}: {listed:?}", path.display());
+        }
+        assert!(!listed.contains(&dangling), "{listed:?}");
+        for (link, refused) in [&user, &index].into_iter().zip(refusals) {
+            let plain = format!(
+                "'{}' leads into '{}', which is owned by uid 0 and cannot be searched by the \
+                 current user (uid 1000)",
+                link.display(),
+                hidden.display()
+            );
+            assert_eq!(
+                refused,
+                Some(refusal_text(plain, Some("move the link"), link))
+            );
+        }
+    }
+
+    /// The diagnostic names the deepest link's target and ignores a link
+    /// above the data folder. A linked database
     /// folder can be moved out while `index/` is writable, and a linked
     /// database's `-wal` and `-shm` are beside its target, outside the tree.
     #[test]
@@ -643,16 +908,20 @@ pub(crate) mod tests {
             assert!(listed.contains(&data.join(path)), "{listed:?}");
         }
         let [x, y, z] = [x, y, z].map(|folder| folder.canonicalize().unwrap());
-        let (link, as_root) = (Some("move it"), Some("as root, move it"));
+        let link = Some("move the link");
         for (owned, target, what) in [
             ("index/linked", &y, link),
             ("index/linked/index.db-wal", &y, None),
-            ("index/default", &x, as_root),
+            (
+                "index/default",
+                &x,
+                Some("ask an administrator to move the folder"),
+            ),
             ("user_data", &data, None),
             ("user_data/user.db", &z.join("user.db"), link),
         ] {
             let owned = data.join(owned);
-            let expected = refusal_text(owned_by(&owned, 0, 1000, target), what, &data);
+            let expected = refusal_text(owned_by(&owned, 0, 1000, target), what, &owned);
             assert_eq!(refusal_for(&data, &[&owned]), Some(expected));
         }
         for owned in [z.join("user.db-wal"), z.clone()] {
@@ -661,7 +930,11 @@ pub(crate) mod tests {
         }
         let (index, linked) = (data.join("index"), data.join("index/linked"));
         let plain = owned_by(&linked, 0, 1000, &y);
-        let expected = refusal_text(plain, as_root, &data);
+        let expected = refusal_text(
+            plain,
+            Some("ask an administrator to move the link"),
+            &linked,
+        );
         assert_eq!(refusal_for(&data, &[&index, &linked]), Some(expected));
     }
 
@@ -741,8 +1014,7 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink("/", root.join("up")).unwrap();
         std::os::unix::fs::symlink(root.join("conf"), root.join("link")).unwrap();
         let new = root.join("conf/new");
-        // `advice`: `None` for no reason, else whether a folder to hand over
-        // is named.
+        // `advice`: `None` for no reason, else whether a location is named.
         for (tree, path, owned, advice) in [
             (root, "conf/old/a.toml", "conf/old/a.toml", Some(true)),
             (root, "conf/old/b.toml", "conf/old", Some(true)),
@@ -772,6 +1044,166 @@ pub(crate) mod tests {
             let reason = unix::reason(tree, &paths, true, 1000, access);
             assert_eq!(reason, expected, "{path}");
         }
+    }
+
+    /// Simulate a denied access bit under any uid. Only discovery needs a
+    /// directory listing. Creating sidecars needs write and search access in
+    /// the actual database folders, including the target of a linked file.
+    #[test]
+    fn startup_checks_only_the_directory_permissions_the_sweep_needs() {
+        let data = data_folder();
+        let data = data.path();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().canonicalize().unwrap();
+        std::fs::write(target.join("store.db"), b"").unwrap();
+        std::os::unix::fs::symlink(target.join("store.db"), data.join("user_data/link.db"))
+            .unwrap();
+        let paths = database_paths(data, "default");
+        let denied = |folder: &Path, bit| {
+            unix::folder_problem(data, &paths, 1000, |path, mode| {
+                if path == folder && mode & bit != 0 {
+                    Access::Denied { owner: 1000 }
+                } else {
+                    Access::Writable
+                }
+            })
+        };
+        for folder in [data.join("index"), data.join("user_data")] {
+            for bit in [libc::R_OK, libc::X_OK] {
+                let error = denied(&folder, bit).unwrap();
+                assert!(error.contains("read and search"), "{error}");
+                assert!(error.contains(&folder.display().to_string()), "{error}");
+            }
+        }
+        for folder in [
+            data.join("index/default"),
+            data.join("index/second"),
+            data.join("user_data"),
+            target,
+        ] {
+            for bit in [libc::W_OK, libc::X_OK] {
+                let error = denied(&folder, bit).unwrap();
+                assert!(error.contains(&folder.display().to_string()), "{error}");
+                assert!(error.contains("uid 1000"), "{error}");
+            }
+        }
+        for folder in ["index", "index/lost+found", "user_data/archive.db"] {
+            assert_eq!(denied(&data.join(folder), libc::W_OK), None);
+        }
+        assert_eq!(
+            unix::folder_problem(data, &paths, 1000, |_, _| Access::ReadOnly),
+            None
+        );
+    }
+
+    /// Verify the actual filesystem checks as a non-root user. A secondary
+    /// index is still identifiable by name when it can be listed but lacks
+    /// search permission. An unrelated directory with the same mode is fine.
+    #[test]
+    fn startup_refuses_own_read_only_or_unsearchable_database_folders() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let data = data_folder();
+        let data = data.path();
+        for (folder, mode, refuse) in [
+            ("index", 0o555, false),
+            ("index/lost+found", 0o555, false),
+            ("index/lost+found", 0o600, false),
+            ("user_data/archive.db", 0o555, false),
+            ("index/default", 0o555, true),
+            ("index/second", 0o555, true),
+            ("index/second", 0o600, true),
+            ("index", 0o300, true),
+            ("user_data", 0o300, true),
+            ("user_data", 0o555, true),
+        ] {
+            let folder = data.join(folder);
+            let original = folder.metadata().unwrap().permissions();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            let result = check_databases(data, "default");
+            std::fs::set_permissions(&folder, original).unwrap();
+            assert_eq!(result.is_err(), refuse, "{folder:?} {mode:o} {result:?}");
+            if let Err(error) = result {
+                assert!(
+                    error.to_string().contains(&folder.display().to_string()),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    /// The current user's own database files it cannot write refuse the
+    /// start, named together, before anything opens them: no file appears
+    /// and no mode changes. Files the server replaces by rename or never
+    /// writes refuse nothing.
+    #[test]
+    fn the_users_own_read_only_database_files_refuse_the_start() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            return;
+        }
+        fn modes(folder: &Path, found: &mut Vec<(PathBuf, u32)>) {
+            for path in entries(folder) {
+                found.push((path.clone(), path.symlink_metadata().unwrap().mode()));
+                if path.is_dir() {
+                    modes(&path, found);
+                }
+            }
+        }
+        let data = data_folder();
+        let data = data.path();
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(data.join(path), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
+        for path in [
+            "index/default/config.toml",
+            "index/default/index.db.bak",
+            "user_data/notes.txt",
+            "user_data/archive.db",
+        ] {
+            set_mode(Path::new(path), 0o555);
+        }
+        assert!(check_databases(data, "default").is_ok());
+        let files = [
+            "index/default/index.db-wal",
+            "index/second/storage.db",
+            "user_data/other.DB",
+        ]
+        .map(PathBuf::from);
+        files.iter().for_each(|file| set_mode(file, 0o444));
+        let mut before = Vec::new();
+        modes(data, &mut before);
+        before.sort();
+        let error = check_databases(data, "default").unwrap_err().to_string();
+        let named = files
+            .each_ref()
+            .map(|file| format!("'{}'", data.join(file).display()));
+        let expected = format!(
+            "{} are not writable by the current user (uid {uid}), who owns them; make them \
+             writable (chmod u+w) and start again",
+            named.join(", ")
+        );
+        assert_eq!(error, expected);
+        let mut after = Vec::new();
+        modes(data, &mut after);
+        after.sort();
+        assert_eq!(after, before);
+        set_mode(&files[0], 0o644);
+        set_mode(&files[1], 0o644);
+        let error = check_databases(data, "default").unwrap_err().to_string();
+        let expected = format!(
+            "{} is not writable by the current user (uid {uid}), who owns it; make it \
+             writable (chmod u+w) and start again",
+            named[2]
+        );
+        assert_eq!(error, expected);
+        set_mode(Path::new("user_data/archive.db"), 0o755);
     }
 
     /// Every caller but the startup check names a read-only filesystem.
@@ -809,6 +1241,10 @@ pub(crate) mod tests {
         );
     }
 
+    /// The kernel's own answers. The rows for the user's own file and folder
+    /// need a non-root user, and the others a folder another user owns or
+    /// cannot search; each is skipped where the host has none. The messages
+    /// they lead to are covered under any uid by the `*_under_any_uid` tests.
     #[test]
     fn the_kernel_decides_what_is_writable() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -842,6 +1278,247 @@ pub(crate) mod tests {
                 Access::Denied { owner },
                 "symlinks are followed"
             );
+        }
+        // A path through a folder that cannot be searched names that folder,
+        // through links, also a relative one; the user's own such folder is
+        // not a reason.
+        let hidden = own.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        std::os::unix::fs::symlink("hidden/a/b.db", own.path().join("first")).unwrap();
+        std::os::unix::fs::symlink(own.path().join("first"), own.path().join("second")).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let accesses = ["first", "second"].map(|link| unix::access(&own.path().join(link)));
+        let reason = reason(own.path(), &[own.path().join("second")], true);
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if uid != 0 {
+            let folder = hidden.canonicalize().unwrap();
+            let expected = Access::Hidden { folder, owner: uid };
+            assert_eq!(accesses, [expected.clone(), expected]);
+            assert_eq!(reason, None, "own folder");
+        }
+        if let Some((hidden, owner)) = unsearchable_folder_of_another_user() {
+            let link = own.path().join("foreign");
+            std::os::unix::fs::symlink(hidden.join("panoptikon/x.db"), &link).unwrap();
+            let folder = hidden.to_path_buf();
+            assert_eq!(unix::access(&link), Access::Hidden { folder, owner });
+        }
+    }
+
+    /// A folder another user owns that the current user cannot search.
+    fn unsearchable_folder_of_another_user() -> Option<(&'static Path, u32)> {
+        let folder = Path::new("/root");
+        let owner = folder.metadata().ok()?.uid();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let foreign = owner != unsafe { libc::geteuid() };
+        (foreign && std::fs::read_dir(folder).is_err() && folder.join("x").metadata().is_err())
+            .then_some((folder, owner))
+    }
+
+    /// The startup check refuses a user-data database linked into a folder
+    /// another user owns and the current user cannot search, naming both.
+    #[test]
+    fn the_startup_check_names_a_folder_a_linked_database_cannot_be_reached_through() {
+        let Some((hidden, owner)) = unsearchable_folder_of_another_user() else {
+            return;
+        };
+        let data = data_folder();
+        let link = data.path().join("user_data/linked.db");
+        std::os::unix::fs::symlink(hidden.join("panoptikon/linked.db"), &link).unwrap();
+        let error = check_databases(data.path(), "default").unwrap_err();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let plain = format!(
+            "'{}' leads into '{}', which is owned by uid {owner} and cannot be searched by \
+             the current user (uid {uid})",
+            link.display(),
+            hidden.display()
+        );
+        let expected = refusal_text(plain.clone(), Some("move the link"), &link);
+        assert_eq!(error.to_string(), expected);
+        let user_data = data.path().join("user_data");
+        assert_eq!(database_problem(&user_data, "linked.db"), Some(plain));
+    }
+
+    /// `a_database_in_its_own_folder_names_the_folder_or_its_parent` (the
+    /// transcode cache's shape) with injected access: a linked folder or a
+    /// file in it another user owns names the link's target, a missing
+    /// folder names its parent, a folder that cannot be searched is named,
+    /// and the user's own give no reason.
+    #[test]
+    fn a_database_in_its_own_folder_is_explained_under_any_uid() {
+        let own = tempfile::tempdir().unwrap();
+        let (target, link) = (own.path().join("target"), own.path().join("link"));
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let target = target.canonicalize().unwrap();
+        let explained = |folder: &Path, denied: &Path, access: Access| {
+            let (tree, paths) = database_problem_paths(folder, "cache.db").unwrap();
+            unix::reason(tree, &paths, true, 1000, |path| {
+                if path == denied {
+                    access.clone()
+                } else {
+                    Access::Writable
+                }
+            })
+        };
+        let foreign = Access::Denied { owner: 0 };
+        let wal = link.join("cache.db-wal");
+        for (folder, denied, expected) in [
+            (&link, &link, owned_by(&link, 0, 1000, &target)),
+            (&link, &wal, owned_by(&wal, 0, 1000, &target)),
+            (
+                &target.join("no-such-folder"),
+                &target,
+                owned_by(&target, 0, 1000, &target),
+            ),
+        ] {
+            let reason = explained(folder, denied, foreign.clone());
+            assert_eq!(reason, Some(expected), "{}", denied.display());
+        }
+        let hidden = Access::Hidden {
+            folder: target.clone(),
+            owner: 0,
+        };
+        let expected = format!(
+            "'{}' leads into '{}', which is owned by uid 0 and cannot be searched by the \
+             current user (uid 1000)",
+            link.display(),
+            target.display()
+        );
+        assert_eq!(explained(&link, &link, hidden), Some(expected));
+        for own in [
+            Access::Denied { owner: 1000 },
+            Access::Hidden {
+                folder: target.clone(),
+                owner: 1000,
+            },
+        ] {
+            assert_eq!(explained(&link, &link, own), None);
+        }
+    }
+
+    /// The user's own files with injected access: the startup check names
+    /// every own database file it cannot write, but no folder, no other
+    /// user's file and no read-only filesystem; no other caller names them.
+    #[test]
+    fn only_the_startup_check_names_the_users_own_read_only_files_under_any_uid() {
+        let data = data_folder();
+        let data = data.path();
+        let paths = database_paths(data, "default");
+        let [db, wal, folder, foreign, read_only] = [
+            "index/default/index.db",
+            "user_data/default.db-wal",
+            "index/second",
+            "index/second/storage.db",
+            "index/default/storage.db",
+        ]
+        .map(|path| data.join(path));
+        let access = |path: &Path| {
+            if path == db || path == wal || path == folder {
+                Access::Denied { owner: 1000 }
+            } else if path == foreign {
+                Access::Denied { owner: 0 }
+            } else if path == read_only {
+                Access::ReadOnly
+            } else {
+                Access::Writable
+            }
+        };
+        let expected = format!(
+            "'{}', '{}' are not writable by the current user (uid 1000), who owns them; \
+             make them writable (chmod u+w) and start again",
+            db.display(),
+            wal.display()
+        );
+        assert_eq!(unix::own_read_only(&paths, 1000, access), Some(expected));
+        assert_eq!(
+            unix::own_read_only(&paths, 1000, |_| Access::Writable),
+            None
+        );
+        let own = |path: &Path| match path == db {
+            true => Access::Denied { owner: 1000 },
+            false => Access::Writable,
+        };
+        assert_eq!(unix::reason(data, &paths, true, 1000, own), None);
+        let explained = unix::explain(anyhow::anyhow!("open failed"), data, &paths, 1000, own);
+        assert_eq!(format!("{explained:#}"), "open failed");
+    }
+
+    /// `the_startup_check_names_a_folder_a_linked_database_cannot_be_reached_through`
+    /// with injected access: a linked user-data database whose way leads
+    /// through a folder another user owns and the current user cannot search
+    /// refuses, naming that folder, with the advice to move the link out.
+    #[test]
+    fn a_link_into_a_folder_that_cannot_be_searched_refuses_under_any_uid() {
+        let data = data_folder();
+        let data = data.path();
+        let hidden = data.join("elsewhere");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("linked.db"), b"").unwrap();
+        let link = data.join("user_data/linked.db");
+        std::os::unix::fs::symlink(hidden.join("linked.db"), &link).unwrap();
+        let paths = database_paths(data, "default");
+        assert!(paths.contains(&link), "{paths:?}");
+        let access = |path: &Path| match path == link {
+            true => Access::Hidden {
+                folder: hidden.clone(),
+                owner: 0,
+            },
+            false => Access::Writable,
+        };
+        let refused = refusal(data, &paths, |path| {
+            unix::reason(data, std::slice::from_ref(path), false, 1000, access)
+        });
+        let plain = format!(
+            "'{}' leads into '{}', which is owned by uid 0 and cannot be searched by the \
+             current user (uid 1000)",
+            link.display(),
+            hidden.display()
+        );
+        assert_eq!(
+            refused,
+            Some(refusal_text(plain, Some("move the link"), &link))
+        );
+    }
+
+    /// The ownership half of `main`'s
+    /// `startup_refuses_or_explains_a_database_folder_another_user_owns` with
+    /// injected access: the default database's folder, linked to a folder
+    /// another user owns, refuses the start and names the link's target as
+    /// the location to check. A failed migration is explained by it only
+    /// when it failed on a database in it.
+    #[test]
+    fn a_linked_default_folder_another_user_owns_refuses_under_any_uid() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path();
+        let target = data.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir_all(data.join("index")).unwrap();
+        std::fs::create_dir(data.join("user_data")).unwrap();
+        let default = data.join("index/default");
+        std::os::unix::fs::symlink(&target, &default).unwrap();
+        let target = target.canonicalize().unwrap();
+        let access = |path: &Path| match path == default {
+            true => Access::Denied { owner: 0 },
+            false => Access::Writable,
+        };
+        let expected = owned_by(&default, 0, 1000, &target);
+        let paths = database_paths(data, "default");
+        let refused = refusal(data, &paths, |path| {
+            unix::reason(data, std::slice::from_ref(path), false, 1000, access)
+        });
+        assert_eq!(refused, Some(expected.clone()));
+        for (db, explained) in [
+            ("index/second/index.db", false),
+            ("index/default/index.db", true),
+        ] {
+            let failed = FailedDatabase(data.join(db));
+            let err = anyhow::anyhow!("migration failed").context(failed);
+            let paths = migration_paths(&err);
+            let error = unix::explain(err, data, &paths, 1000, access);
+            let error = format!("{error:#}");
+            assert_eq!(error.starts_with(&expected), explained, "{error}");
+            assert!(error.ends_with(": migration failed"), "{error}");
         }
     }
 }

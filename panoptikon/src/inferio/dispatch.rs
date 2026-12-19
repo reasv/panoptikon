@@ -42,6 +42,23 @@ use super::worker::{
 
 /// Payload-byte ceiling for one window, leaving room under [`MAX_FRAME_BYTES`].
 pub(crate) const MAX_WINDOW_BYTES: usize = MAX_FRAME_BYTES / 2;
+
+/// Share one host limit between the sender, the dispatcher and its estimate
+/// of the queue depth. Four such windows fit the process-wide body budget.
+pub(crate) fn max_window_bytes() -> usize {
+    static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        window_bytes_for(super::cpu::probe(&super::cpu::MemRoots::default()))
+    });
+    *LIMIT
+}
+
+fn window_bytes_for(total_mb: Option<u64>) -> usize {
+    const MIB: usize = 1024 * 1024;
+    total_mb.map_or(MAX_WINDOW_BYTES, |mb| {
+        (mb / 32).clamp(1, (MAX_WINDOW_BYTES / MIB) as u64) as usize * MIB
+    })
+}
+
 const _: () = assert!(
     MAX_WINDOW_BYTES < MAX_FRAME_BYTES,
     "the window bound must stay under the hard frame limit"
@@ -60,15 +77,18 @@ const AUDIO_FALLBACK_SECONDS: u64 = 30;
 /// dispatcher, read Relaxed by `health()`.
 #[derive(Debug, Default)]
 pub(crate) struct ModelStats {
+    /// Manager-side stop request. Besides waking the dispatcher, stop a
+    /// spawned window still waiting for its grant from starting a predict.
+    pub stopping: std::sync::atomic::AtomicBool,
     pub queue_len: AtomicUsize,
     /// Windows currently running on replicas.
     pub in_flight_windows: AtomicUsize,
     pub replicas_total: AtomicUsize,
     /// Replicas currently idle in the free pool.
     pub replicas_free: AtomicUsize,
-    /// Unit budget of the last window's grant; 0 = none.
+    /// Unit budget last sent to a worker, or 0 for an unpriced window or no dispatch.
     pub last_grant_units: AtomicU64,
-    /// Inputs in the last window; 0 = none yet.
+    /// Inputs in the last dispatched window, or 0 if no window has run.
     pub last_window_items: AtomicU32,
     /// [`desired_in_flight_items`]; 0 = not computed yet.
     pub desired_in_flight_items: AtomicU64,
@@ -155,6 +175,8 @@ pub(crate) enum DispatchMsg {
 pub(crate) struct Replica {
     pub worker: Worker,
     pub admission: Option<Admission>,
+    /// A grantless engine can still own a measured resident footprint.
+    residency: Option<Admission>,
     /// This replica's last grant: the squeeze clamp for its next window.
     last_grant: Option<Grant>,
     /// This replica's share of the published in-flight figure.
@@ -168,18 +190,21 @@ impl Replica {
     fn gpu(&self) -> Option<String> {
         self.admission
             .as_ref()
+            .or(self.residency.as_ref())
             .and_then(Admission::gpu)
             .or_else(|| self.device_key.clone())
     }
 
     pub(crate) fn new(
         worker: Worker,
-        admission: Option<Admission>,
+        mut admission: Option<Admission>,
         device_key: Option<String>,
     ) -> Self {
+        let residency = admission.take_if(|entry| entry.resident_only);
         Self {
             worker,
             admission,
+            residency,
             last_grant: None,
             in_flight_share: 0,
             device_key,
@@ -210,14 +235,21 @@ pub(crate) struct DispatcherContext {
 pub(crate) fn estimate_input_units(input: &WorkerInput, cost: &CostDimension) -> u64 {
     match cost.unit {
         CostUnit::None | CostUnit::Item => 1,
-        CostUnit::Pixel => input
-            .file
-            .as_deref()
-            .and_then(image_pixels)
-            .unwrap_or(PIXEL_FALLBACK_UNITS)
-            .min(cost.canvas_pixels.map_or(u64::MAX, u64::from)),
+        CostUnit::Pixel => {
+            let shape = input.file.as_deref().and_then(image_shape);
+            if let Some(CostAggregation::TiledSum(grid)) = cost.aggregation {
+                return shape.map_or_else(
+                    || cost.canvas_pixels.map_or(PIXEL_FALLBACK_UNITS, u64::from),
+                    |(width, height)| grid.pixels(width, height),
+                );
+            }
+            shape
+                .map(|(width, height)| u64::from(width) * u64::from(height))
+                .unwrap_or(PIXEL_FALLBACK_UNITS)
+                .min(cost.canvas_pixels.map_or(u64::MAX, u64::from))
+        }
         CostUnit::Token => {
-            let bytes = input.file.as_ref().map_or(0, Vec::len) + text_bytes(input);
+            let bytes = input.file.as_ref().map_or(0, |bytes| bytes.len()) + text_bytes(input);
             (bytes as u64 / BYTES_PER_TOKEN)
                 .max(1)
                 .min(cost.max_tokens.map_or(u64::MAX, u64::from))
@@ -226,14 +258,14 @@ pub(crate) fn estimate_input_units(input: &WorkerInput, cost: &CostDimension) ->
     }
 }
 
-/// Pixel count from an image header (no decode), `None` when unreadable.
-fn image_pixels(bytes: &[u8]) -> Option<u64> {
+/// Image dimensions from the header (no decode), `None` when unreadable.
+fn image_shape(bytes: &[u8]) -> Option<(u32, u32)> {
     let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .into_dimensions()
         .ok()?;
-    Some(u64::from(width) * u64::from(height))
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 /// Bytes of text in an input's `data`; non-strings count serialized length.
@@ -253,12 +285,12 @@ fn request_units(inputs: &[WorkerInput], cost: &CostDimension) -> WindowUnits {
             total: inputs.len() as u64,
             largest: u64::from(!inputs.is_empty()),
         },
-        Some(CostAggregation::Sum) | Some(CostAggregation::MaxTimesCount) => {
-            per_item.fold(WindowUnits::default(), |acc, units| WindowUnits {
-                total: acc.total.saturating_add(units),
-                largest: acc.largest.max(units),
-            })
-        }
+        Some(
+            CostAggregation::Sum | CostAggregation::TiledSum(_) | CostAggregation::MaxTimesCount,
+        ) => per_item.fold(WindowUnits::default(), |acc, units| WindowUnits {
+            total: acc.total.saturating_add(units),
+            largest: acc.largest.max(units),
+        }),
     }
 }
 
@@ -352,7 +384,10 @@ pub(crate) const IN_FLIGHT_SLACK: u64 = 2;
 fn seed_units_per_item(cost: &CostDimension) -> u64 {
     match cost.aggregation {
         Some(CostAggregation::Count) | None => 1,
-        Some(CostAggregation::Sum) | Some(CostAggregation::MaxTimesCount) => match cost.unit {
+        Some(CostAggregation::TiledSum(_)) => {
+            cost.canvas_pixels.map_or(PIXEL_FALLBACK_UNITS, u64::from)
+        }
+        Some(CostAggregation::Sum | CostAggregation::MaxTimesCount) => match cost.unit {
             CostUnit::None | CostUnit::Item => 1,
             CostUnit::Pixel => {
                 PIXEL_FALLBACK_UNITS.min(cost.canvas_pixels.map_or(u64::MAX, u64::from))
@@ -394,7 +429,7 @@ pub(crate) fn desired_in_flight_items(
     let want = u64::try_from(want.max(1)).unwrap_or(u64::MAX);
     let byte_bound = if last.items > 0 && last.bytes > 0 {
         let fits =
-            u128::from(MAX_WINDOW_BYTES as u64).saturating_mul(items) / u128::from(last.bytes);
+            u128::from(max_window_bytes() as u64).saturating_mul(items) / u128::from(last.bytes);
         u64::try_from(fits.max(1)).unwrap_or(u64::MAX)
     } else {
         u64::MAX
@@ -415,9 +450,12 @@ pub(crate) fn in_flight_target_units(target: u64, grant: Option<&Grant>) -> u64 
 
 /// A fatal worker death: the message for the manager's death handler, the
 /// dead replica's GPU if known, and the requests it left unsent.
-struct Death {
-    message: String,
-    gpu: Option<String>,
+pub(super) struct Death {
+    pub(super) message: String,
+    pub(super) gpu: Option<String>,
+    /// An accepted predict died without any grant to settle. The manager
+    /// must bound reloads even if the device could not be priced.
+    pub(super) unpriced_predict: bool,
     unsent: Vec<DispatchRequest>,
     possible_memory_kill: bool,
 }
@@ -429,6 +467,7 @@ impl From<String> for Death {
             gpu: None,
             unsent: Vec::new(),
             possible_memory_kill: false,
+            unpriced_predict: false,
         }
     }
 }
@@ -449,10 +488,25 @@ enum BatchOutcome {
 }
 
 struct WindowPlan {
+    items: u32,
     grant: Option<GrantToken>,
     fit: Option<FitSnapshot>,
     /// Item bound per frame on the unpriced path; `None` when priced.
     item_bound: Option<usize>,
+    /// The shape the dispatch converted its figure through, for the settle's.
+    shape: WindowShape,
+}
+
+/// Set `replica`'s share of the published in-flight figure to `share`.
+/// Every change is a delta by the replica's owner, so the total stays the
+/// sum of the shares whether the dispatcher or a window task writes it.
+fn publish_share(stats: &ModelStats, replica: &mut Replica, share: u64) {
+    let old = std::mem::replace(&mut replica.in_flight_share, share);
+    stats
+        .desired_in_flight_items
+        .update(Relaxed, Relaxed, |total| {
+            total.saturating_sub(old).saturating_add(share)
+        });
 }
 
 enum SettleOutcome {
@@ -545,12 +599,11 @@ pub(crate) async fn run_dispatcher(
     replicas: Vec<Replica>,
     mut rx: mpsc::UnboundedReceiver<DispatchMsg>,
 ) {
+    let ctx = Arc::new(ctx);
     let mut queue: VecDeque<Queued> = VecDeque::new();
     let mut free: Vec<Replica> = replicas;
     let mut in_flight: JoinSet<(Replica, BatchOutcome)> = JoinSet::new();
     let mut last_shape = WindowShape::default();
-    // Sum of the replicas' shares; a busy replica is not in `free`.
-    let mut in_flight_items: u64 = 0;
     let seed_ratio = seed_units_per_item(&ctx.cost);
     // When the last window's refills stop being expected.
     let mut refill_deadline: Option<tokio::time::Instant> = None;
@@ -570,12 +623,12 @@ pub(crate) async fn run_dispatcher(
                         replica.last_grant.as_ref(),
                     ),
                     items: priced_item_bound(cap).min(admission.window_item_bound()),
-                    bytes: MAX_WINDOW_BYTES,
+                    bytes: max_window_bytes(),
                 },
                 None => WindowBounds {
                     units: u64::MAX,
                     items: unpriced_item_bound(cap, ctx.unpriced_window_items),
-                    bytes: MAX_WINDOW_BYTES,
+                    bytes: max_window_bytes(),
                 },
             };
             // Settle only after a window completed, on the priced path, while
@@ -651,6 +704,7 @@ pub(crate) async fn run_dispatcher(
                 last_shape = shape;
             }
             let byte_closed = closed_on_bytes(&shapes, take, window_bytes, bounds);
+            let items = u32::try_from(window_items).unwrap_or(u32::MAX);
             // Granted before hand-off, so no headroom is promised twice.
             let plan = match &replica.admission {
                 Some(admission) => {
@@ -682,56 +736,44 @@ pub(crate) async fn run_dispatcher(
                         .is_none()
                         .then(|| unpriced_item_bound(cap, ctx.unpriced_window_items));
                     WindowPlan {
+                        items,
                         fit: grant.as_ref().and_then(|_| admission.fit_to_send()),
                         grant,
                         item_bound,
+                        shape: last_shape,
                     }
                 }
                 None => WindowPlan {
+                    items,
                     grant: None,
                     fit: None,
                     item_bound: Some(bounds.items),
+                    shape: last_shape,
                 },
             };
-            replica.last_grant = plan.grant.as_ref().map(|token| *token.grant());
+            let planned = plan.grant.as_ref().map(GrantToken::grant);
             let share = match window_target {
                 // Clamp the target, not `bounds.units`, which already carries
                 // the previous clamp and would never unsqueeze.
                 Some(target) => desired_in_flight_items(
-                    in_flight_target_units(target, replica.last_grant.as_ref()),
+                    in_flight_target_units(target, planned),
                     last_shape,
                     seed_ratio,
                 ),
                 // Unpriced: the user cap bounds batches, not in-flight items.
                 None => u64::from(ctx.unpriced_window_items.max(1)).saturating_mul(IN_FLIGHT_SLACK),
             };
-            in_flight_items = in_flight_items
-                .saturating_sub(replica.in_flight_share)
-                .saturating_add(share);
-            replica.in_flight_share = share;
+            publish_share(&ctx.stats, &mut replica, share);
             ctx.stats.queue_len.store(queue.len(), Relaxed);
             ctx.stats.replicas_free.store(free.len(), Relaxed);
-            ctx.stats.last_grant_units.store(
-                plan.grant
-                    .as_ref()
-                    .map(|grant| grant.grant().unit_budget)
-                    .unwrap_or(0),
-                Relaxed,
-            );
-            ctx.stats
-                .last_window_items
-                .store(u32::try_from(window_items).unwrap_or(u32::MAX), Relaxed);
-            ctx.stats
-                .desired_in_flight_items
-                .store(in_flight_items, Relaxed);
             ctx.stats.total_batches.fetch_add(1, Relaxed);
             // Queue-bound: smaller than the ledger allowed and not byte-closed.
             if window_target.is_some() && window_units < bounds.units && !byte_closed {
                 ctx.stats.queue_bound_windows.fetch_add(1, Relaxed);
             }
             ctx.stats.in_flight_windows.fetch_add(1, Relaxed);
-            let inference_id = ctx.inference_id.clone();
-            in_flight.spawn(async move { run_batch(&inference_id, replica, window, plan).await });
+            let context = Arc::clone(&ctx);
+            in_flight.spawn(async move { run_batch(&context, replica, window, plan).await });
         }
         // An idle model stops counting as hungry to its neighbours, and a
         // batch size trial does not keep its pool through an empty queue.
@@ -765,16 +807,16 @@ pub(crate) async fn run_dispatcher(
                     Ok((replica, BatchOutcome::Continue)) => {
                         ctx.stats.in_flight_windows.fetch_sub(1, Relaxed);
                         refill_deadline = Some(tokio::time::Instant::now() + WINDOW_SETTLE_MAX);
-                        // A batch size trial left a pool the batches no
-                        // longer need: release it before the next window.
-                        let trim = replica
+                        // Release a trial's excess pool or return memory
+                        // a squeezed neighbour needs, even when queued.
+                        if let Some(trigger) = replica
                             .admission
                             .as_ref()
-                            .is_some_and(Admission::take_trial_trim);
-                        if trim {
+                            .and_then(Admission::take_boundary_trim)
+                        {
                             let inference_id = ctx.inference_id.clone();
                             in_flight.spawn(async move {
-                                run_trim(&inference_id, TRIM_TRIGGER_TRIAL, replica).await
+                                run_trim(&inference_id, trigger, replica).await
                             });
                         } else {
                             free.push(replica);
@@ -814,8 +856,10 @@ pub(crate) async fn run_dispatcher(
 
     match end {
         End::Graceful => {
-            let reason = format!("model {} was unloaded", ctx.inference_id);
-            let failed = fail_requests(take_queued(&mut queue, &mut rx).await.into_iter(), &reason);
+            let failed = refuse_unloaded(
+                take_queued(&mut queue, &mut rx).await.into_iter(),
+                &ctx.inference_id,
+            );
             if failed > 0 {
                 tracing::info!(
                     model = %ctx.inference_id,
@@ -823,10 +867,22 @@ pub(crate) async fn run_dispatcher(
                     "failed the queued predicts of an unloaded model"
                 );
             }
-            let deaths = drain_in_flight(&ctx, &mut in_flight, &mut free).await;
+            let deaths = drain_in_flight(&ctx, &mut in_flight, &mut free, false).await;
+            let voluntary = deaths.is_empty();
             let unsent = settle_deaths(&ctx, deaths);
-            // Then the unload ladder on every replica concurrently.
-            let results = join_all(free.into_iter().map(|replica| replica.worker.shutdown())).await;
+            // Keep the reservation until each worker actually exits. An
+            // automatic reload after a death must retain the paging cap.
+            let results = join_all(free.into_iter().map(|replica| async move {
+                let result = replica.worker.shutdown().await;
+                if voluntary
+                    && result.as_ref().is_ok_and(|status| status.success())
+                    && let Some(admission) = replica.admission.or(replica.residency)
+                {
+                    admission.finish_unload();
+                }
+                result
+            }))
+            .await;
             for result in results {
                 if let Err(err) = result {
                     tracing::warn!(
@@ -841,12 +897,8 @@ pub(crate) async fn run_dispatcher(
         End::Fatal(death) => {
             // Return memory promptly on a possible OS kill. Ordinary crashes
             // allow other replicas to finish within the unload grace.
-            let drained = if death.possible_memory_kill {
-                in_flight.shutdown().await;
-                Vec::new()
-            } else {
-                drain_in_flight(&ctx, &mut in_flight, &mut free).await
-            };
+            let drained =
+                drain_in_flight(&ctx, &mut in_flight, &mut free, death.possible_memory_kill).await;
             join_all(free.into_iter().map(|replica| replica.worker.kill())).await;
             ctx.stats.queue_len.store(0, Relaxed);
             ctx.stats.in_flight_windows.store(0, Relaxed);
@@ -866,11 +918,7 @@ fn settle_deaths(ctx: &DispatcherContext, deaths: Vec<Death>) -> Vec<DispatchReq
     if !deaths.is_empty()
         && let Some(manager) = ctx.manager.upgrade()
     {
-        let gpus_and_messages: Vec<(&str, &str)> = deaths
-            .iter()
-            .filter_map(|death| Some((death.gpu.as_deref()?, death.message.as_str())))
-            .collect();
-        manager.handle_worker_death(&ctx.inference_id, ctx.generation, &gpus_and_messages);
+        manager.handle_worker_death(&ctx.inference_id, ctx.generation, &deaths);
     }
     deaths.into_iter().flat_map(|death| death.unsent).collect()
 }
@@ -892,44 +940,75 @@ async fn take_queued(
     requests
 }
 
-/// Let in-flight windows finish, bounded by `unload_grace`; their live
-/// replicas join `free`. Windows still running then are aborted. Returns the
-/// deaths seen meanwhile, each with its replica's GPU when known.
+/// Allow up to one unload grace for healthy siblings, unless the OS may
+/// already be killing workers under memory pressure. Even then, collect
+/// completed tasks: JoinSet::shutdown would discard a second death and the
+/// unsent requests it owns along with the tasks it actually cancelled.
 async fn drain_in_flight(
     ctx: &DispatcherContext,
     in_flight: &mut JoinSet<(Replica, BatchOutcome)>,
     free: &mut Vec<Replica>,
+    mut abort: bool,
 ) -> Vec<Death> {
     let mut deaths = Vec::new();
-    let drain = async {
-        while let Some(finished) = in_flight.join_next().await {
-            match finished {
-                Ok((replica, BatchOutcome::Continue | BatchOutcome::Trimmed)) => free.push(replica),
-                Ok((replica, BatchOutcome::Fatal(mut death))) => {
+    let start = tokio::time::Instant::now();
+    let remaining = || ctx.unload_grace.saturating_sub(start.elapsed());
+    if abort {
+        in_flight.abort_all();
+    }
+    loop {
+        let finished = if abort {
+            in_flight.join_next().await
+        } else {
+            match timeout(remaining(), in_flight.join_next()).await {
+                Ok(finished) => finished,
+                Err(_) => {
                     tracing::warn!(
                         model = %ctx.inference_id,
-                        "replica died while draining: {}",
-                        death.message
+                        grace_secs = ctx.unload_grace.as_secs(),
+                        stuck_windows = in_flight.len(),
+                        "in-flight predicts did not finish within the unload grace; killing their workers"
                     );
-                    death.gpu = death.gpu.or_else(|| replica.gpu());
-                    deaths.push(death);
-                    replica.worker.kill().await;
+                    in_flight.abort_all();
+                    abort = true;
+                    continue;
                 }
-                Err(join_err) => tracing::error!(
-                    model = %ctx.inference_id,
-                    "dispatch window task panicked while draining: {join_err}"
-                ),
             }
+        };
+        match finished {
+            None => break,
+            Some(Ok((replica, BatchOutcome::Continue | BatchOutcome::Trimmed))) => {
+                free.push(replica)
+            }
+            Some(Ok((replica, BatchOutcome::Fatal(mut death)))) => {
+                tracing::warn!(
+                    model = %ctx.inference_id,
+                    "replica died while draining: {}",
+                    death.message
+                );
+                if !abort
+                    && replica
+                        .worker
+                        .last_death()
+                        .is_some_and(|exit| exit.possible_memory_kill())
+                {
+                    in_flight.abort_all();
+                    abort = true;
+                }
+                death.gpu = death.gpu.or_else(|| replica.gpu());
+                deaths.push(death);
+                // Dropping a Worker after abort or timeout still terminates
+                // its process group, just as dropping its window task does.
+                if !abort {
+                    let _ = timeout(remaining(), replica.worker.kill()).await;
+                }
+            }
+            Some(Err(join_err)) if join_err.is_cancelled() => {}
+            Some(Err(join_err)) => tracing::error!(
+                model = %ctx.inference_id,
+                "dispatch window task panicked while draining: {join_err}"
+            ),
         }
-    };
-    if timeout(ctx.unload_grace, drain).await.is_err() {
-        tracing::warn!(
-            model = %ctx.inference_id,
-            grace_secs = ctx.unload_grace.as_secs(),
-            stuck_windows = in_flight.len(),
-            "in-flight predicts did not finish within the unload grace; killing their workers"
-        );
-        in_flight.shutdown().await;
     }
     deaths
 }
@@ -955,6 +1034,7 @@ async fn reap_idle_replicas(ctx: &DispatcherContext, free: &mut [Replica]) -> Op
             gpu: replica.gpu(),
             unsent: Vec::new(),
             possible_memory_kill: death.possible_memory_kill(),
+            unpriced_predict: false,
         });
     }
     None
@@ -997,7 +1077,7 @@ async fn run_trim(
     match replica.worker.trim().await {
         Ok(reply) => {
             if let Some(admission) = &replica.admission {
-                admission.note_trimmed(reply);
+                admission.finish_trim(reply).await;
             }
             (replica, BatchOutcome::Trimmed)
         }
@@ -1034,19 +1114,79 @@ fn enqueue(request: DispatchRequest, cost: &CostDimension) -> Queued {
 /// Dispatch one window to one replica, reply on every path, and settle the
 /// window's grant exactly once.
 async fn run_batch(
-    inference_id: &str,
+    ctx: &DispatcherContext,
     mut replica: Replica,
     window: Vec<Queued>,
     plan: WindowPlan,
 ) -> (Replica, BatchOutcome) {
     let WindowPlan {
+        items,
         grant,
         fit,
         item_bound,
+        shape,
     } = plan;
+    let grant = if let Some(token) = grant {
+        // Wait inside this window's task so the dispatcher can keep
+        // settling other windows, including our own model's replicas.
+        let cancelled = || {
+            ctx.stats
+                .stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+                || window.iter().all(|queued| queued.request.reply.is_closed())
+        };
+        match token.wait_for_room(cancelled).await {
+            Ok(token) => Some(token),
+            Err(_)
+                if ctx
+                    .stats
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                refuse_unloaded(window.into_iter().map(|q| q.request), &ctx.inference_id);
+                return (replica, BatchOutcome::Continue);
+            }
+            Err(message) => {
+                use super::slot_error::{SlotError, SlotErrorClass};
+                // The worker is healthy. Preserve slot order and let
+                // callers retry once the host has room again.
+                for queued in window {
+                    let request = queued.request;
+                    if !request.reply.is_closed() {
+                        let error = WorkerOutput::Error(SlotError {
+                            class: SlotErrorClass::Transient,
+                            message: message.to_owned(),
+                        });
+                        let _ = request.reply.send(Ok(vec![error; request.inputs.len()]));
+                    }
+                }
+                return (replica, BatchOutcome::Continue);
+            }
+        }
+    } else {
+        None
+    };
+    // This is the dispatch boundary. After it, even a shutdown must
+    // preserve the worker's real answer or an ambiguous delivery failure.
+    if ctx
+        .stats
+        .stopping
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        refuse_unloaded(window.into_iter().map(|q| q.request), &ctx.inference_id);
+        return (replica, BatchOutcome::Continue);
+    }
     let attached = grant.as_ref().map(|token| *token.grant());
-    let (outcome, ledger) = run_batch_inner(
-        inference_id,
+    // A wait can resize the grant or refuse the window entirely. Keep
+    // the previous dispatch visible until this replica has work to send.
+    replica.last_grant = attached;
+    ctx.stats.last_grant_units.store(
+        attached.as_ref().map_or(0, |grant| grant.unit_budget),
+        Relaxed,
+    );
+    ctx.stats.last_window_items.store(items, Relaxed);
+    let (mut outcome, ledger, held) = run_window(
+        &ctx.inference_id,
         &mut replica.worker,
         window,
         attached.as_ref(),
@@ -1054,31 +1194,120 @@ async fn run_batch(
         item_bound,
     )
     .await;
+    if replica.admission.is_none() {
+        match (&mut outcome, ledger) {
+            (
+                BatchOutcome::Fatal(death),
+                WindowOutcome::WorkerCrashed | WindowOutcome::WorkerDied,
+            ) => {
+                death.unpriced_predict = true;
+            }
+            (BatchOutcome::Continue, WindowOutcome::Responded { oom: None }) => {
+                if let Some(manager) = ctx.manager.upgrade() {
+                    manager.clear_unpriced_deaths(&ctx.inference_id, ctx.generation, replica.gpu());
+                }
+            }
+            _ => {}
+        }
+    }
+    let verdict = grant.and_then(|token| token.finish(ledger));
+    // The settle can start or end a trial. Publish the figure it leaves
+    // before the replies, which is when the caller reads it; otherwise the
+    // caller sizes the next window's refills for the old size.
+    let settled_share = (replica.admission.as_ref())
+        .filter(|_| attached.is_some())
+        .map(|admission| {
+            desired_in_flight_items(
+                in_flight_target_units(admission.window_target_units(), attached.as_ref()),
+                shape,
+                seed_units_per_item(&ctx.cost),
+            )
+        });
+    if let Some(share) = settled_share {
+        publish_share(&ctx.stats, &mut replica, share);
+    }
+    held.send();
     // A replica that cannot run one item ends the model; the queue goes back
     // to its callers and meets the load cooldown.
-    let outcome = match grant.and_then(|token| token.finish(ledger)) {
+    let outcome = match verdict {
         Some(verdict) if !matches!(outcome, BatchOutcome::Fatal(_)) => BatchOutcome::Fatal(Death {
             message: verdict.to_string(),
             gpu: Some(verdict.gpu),
             unsent: Vec::new(),
             possible_memory_kill: false,
+            unpriced_predict: false,
         }),
         _ => outcome,
     };
     (replica, outcome)
 }
 
+/// Only a window with a per-input ceiling can refuse a whole window
+/// before running a batch. The ledger also checks for actual measurements.
+fn output_outcome(grant: Option<&Grant>, outputs: &[WorkerOutput]) -> WindowOutcome {
+    use super::slot_error::SlotErrorClass;
+
+    if grant.is_some_and(|grant| grant.max_input_units.is_some())
+        && !outputs.is_empty()
+        && outputs.iter().all(|slot| {
+            matches!(slot, WorkerOutput::Error(err) if err.class == SlotErrorClass::Transient)
+        })
+    {
+        WindowOutcome::AllTransient
+    } else {
+        WindowOutcome::Responded { oom: None }
+    }
+}
+
+type HeldReply = (
+    oneshot::Sender<Result<Vec<WorkerOutput>>>,
+    Vec<WorkerOutput>,
+);
+
+/// The replies of a window that ran, held until its grant has settled
+/// ([`run_batch`]). A failed or partly failed window answers as it goes.
+#[must_use]
+struct HeldReplies(Vec<HeldReply>);
+
+impl HeldReplies {
+    fn none() -> Self {
+        Self(Vec::new())
+    }
+
+    fn send(self) {
+        for (reply, outputs) in self.0 {
+            let _ = reply.send(Ok(outputs));
+        }
+    }
+}
+
+/// [`run_window`], replying at once.
+#[cfg(test)]
 async fn run_batch_inner(
+    inference_id: &str,
+    worker: &mut Worker,
+    window: Vec<Queued>,
+    grant: Option<&Grant>,
+    fit: Option<&FitSnapshot>,
+    item_bound: Option<usize>,
+) -> (BatchOutcome, WindowOutcome) {
+    let (batch, outcome, held) =
+        run_window(inference_id, worker, window, grant, fit, item_bound).await;
+    held.send();
+    (batch, outcome)
+}
+
+async fn run_window(
     inference_id: &str,
     worker: &mut Worker,
     mut window: Vec<Queued>,
     grant: Option<&Grant>,
     fit: Option<&FitSnapshot>,
     item_bound: Option<usize>,
-) -> (BatchOutcome, WindowOutcome) {
+) -> (BatchOutcome, WindowOutcome, HeldReplies) {
     if window.len() == 1 {
         let request = window.pop().expect("window has one request").request;
-        return run_single(inference_id, worker, request, grant, fit, item_bound).await;
+        return run_single_held(inference_id, worker, request, grant, fit, item_bound).await;
     }
 
     let counts: Vec<usize> = window
@@ -1094,16 +1323,13 @@ async fn run_batch_inner(
 
     match predict_chunked(inference_id, worker, &combined, grant, fit, item_bound).await {
         Ok(outputs) => {
-            for (request, slice) in window
+            let outcome = output_outcome(grant, &outputs);
+            let held = window
                 .into_iter()
                 .zip(split_window_outputs(outputs, &counts))
-            {
-                let _ = request.reply.send(Ok(slice));
-            }
-            (
-                BatchOutcome::Continue,
-                WindowOutcome::Responded { oom: None },
-            )
+                .map(|(request, slice)| (request.reply, slice))
+                .collect();
+            (BatchOutcome::Continue, outcome, HeldReplies(held))
         }
         Err(err) if err.downcast_ref::<WorkerError>().is_some() => {
             // The worker is alive: retry each request alone.
@@ -1153,18 +1379,26 @@ async fn run_batch_inner(
                                 unsent,
                                 ..Death::from(message)
                             };
-                            return (BatchOutcome::Fatal(death), settle);
+                            return (BatchOutcome::Fatal(death), settle, HeldReplies::none());
                         }
                     }
                 }
             }
-            (BatchOutcome::Continue, WindowOutcome::Responded { oom })
+            (
+                BatchOutcome::Continue,
+                WindowOutcome::Responded { oom },
+                HeldReplies::none(),
+            )
         }
         Err(err) => {
             let settle = fatal_settlement(worker);
             let message = format!("{err:#}");
             fail_requests(window.into_iter(), &message);
-            (BatchOutcome::Fatal(message.into()), settle)
+            (
+                BatchOutcome::Fatal(message.into()),
+                settle,
+                HeldReplies::none(),
+            )
         }
     }
 }
@@ -1196,8 +1430,8 @@ fn fatal_settlement(worker: &mut Worker) -> WindowOutcome {
     }
 }
 
-/// Dispatch a lone request, split into frames by [`frame_chunks`]. A
-/// [`WorkerError`] on any frame fails the whole request.
+/// [`run_single_held`], replying at once.
+#[cfg(test)]
 async fn run_single(
     inference_id: &str,
     worker: &mut Worker,
@@ -1206,6 +1440,22 @@ async fn run_single(
     fit: Option<&FitSnapshot>,
     item_bound: Option<usize>,
 ) -> (BatchOutcome, WindowOutcome) {
+    let (batch, outcome, held) =
+        run_single_held(inference_id, worker, request, grant, fit, item_bound).await;
+    held.send();
+    (batch, outcome)
+}
+
+/// Dispatch a lone request, split into frames by [`frame_chunks`]. A
+/// [`WorkerError`] on any frame fails the whole request.
+async fn run_single_held(
+    inference_id: &str,
+    worker: &mut Worker,
+    request: DispatchRequest,
+    grant: Option<&Grant>,
+    fit: Option<&FitSnapshot>,
+    item_bound: Option<usize>,
+) -> (BatchOutcome, WindowOutcome, HeldReplies) {
     match predict_chunked(
         inference_id,
         worker,
@@ -1217,11 +1467,9 @@ async fn run_single(
     .await
     {
         Ok(outputs) => {
-            let _ = request.reply.send(Ok(outputs));
-            (
-                BatchOutcome::Continue,
-                WindowOutcome::Responded { oom: None },
-            )
+            let outcome = output_outcome(grant, &outputs);
+            let held = HeldReplies(vec![(request.reply, outputs)]);
+            (BatchOutcome::Continue, outcome, held)
         }
         Err(err) => {
             let fatal = err.downcast_ref::<WorkerError>().is_none();
@@ -1230,9 +1478,17 @@ async fn run_single(
             let message = format!("{err:#}");
             let _ = request.reply.send(Err(err));
             if fatal {
-                (BatchOutcome::Fatal(message.into()), settle)
+                (
+                    BatchOutcome::Fatal(message.into()),
+                    settle,
+                    HeldReplies::none(),
+                )
             } else {
-                (BatchOutcome::Continue, WindowOutcome::Responded { oom })
+                (
+                    BatchOutcome::Continue,
+                    WindowOutcome::Responded { oom },
+                    HeldReplies::none(),
+                )
             }
         }
     }
@@ -1277,7 +1533,7 @@ async fn predict_chunked(
     fit: Option<&FitSnapshot>,
     item_bound: Option<usize>,
 ) -> Result<Vec<WorkerOutput>> {
-    let chunks = frame_chunks(inputs, item_bound, MAX_WINDOW_BYTES);
+    let chunks = frame_chunks(inputs, item_bound, max_window_bytes());
     if chunks.len() <= 1 {
         return worker.predict(inputs, grant, fit).await;
     }
@@ -1321,6 +1577,20 @@ fn split_window_outputs(
         outputs = rest;
     }
     slices
+}
+
+/// Only for work still waiting to start when the manager unloaded a model.
+fn refuse_unloaded(requests: impl Iterator<Item = DispatchRequest>, model: &str) -> usize {
+    let message = format!("model {model} was unloaded");
+    requests
+        .map(|request| {
+            request
+                .reply
+                .send(Err(Unattempted::unloaded(&message)))
+                .is_ok()
+        })
+        .filter(|&waiting| waiting)
+        .count()
 }
 
 /// Fail every request with a copy of the same message; returns how many
@@ -1387,6 +1657,8 @@ mod tests {
             max_tokens: None,
             squeezed,
             fixed_mb: 0,
+            fixed_allocated_mb: 0,
+            device_reserve_mb: 0,
             ram_mb: 0,
             ram_fixed_mb: 0,
             ram_reserve_mb: 0,
@@ -1394,17 +1666,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn host_size_bounds_encoded_windows_without_excluding_a_large_singleton() {
+        let mib = 1024 * 1024;
+        assert_eq!(window_bytes_for(None), MAX_WINDOW_BYTES);
+        assert_eq!(window_bytes_for(Some(8_192)), 256 * mib);
+        assert_eq!(window_bytes_for(Some(32_768)), MAX_WINDOW_BYTES);
+        assert_eq!(window_bytes_for(Some(u64::MAX)), MAX_WINDOW_BYTES);
+        let budget = window_bytes_for(Some(32));
+        let inputs = [sized(budget + 1), sized(64)];
+        assert_eq!(frame_chunks(&inputs, Some(32), budget), [1, 1]);
+    }
+
     fn file_input(bytes: Vec<u8>) -> WorkerInput {
         WorkerInput {
             data: None,
-            file: Some(bytes),
+            file: Some(bytes.into()),
+            ..WorkerInput::default()
         }
     }
 
     fn json_input(data: serde_json::Value) -> WorkerInput {
         WorkerInput {
             data: Some(data),
-            file: None,
+            ..WorkerInput::default()
         }
     }
 
@@ -1438,7 +1723,7 @@ mod tests {
         let none = WindowShape::default();
         let m = window(10, 20_000_000, 0);
         let px = PIXEL_FALLBACK_UNITS;
-        let wall = MAX_WINDOW_BYTES as u64;
+        let wall = max_window_bytes() as u64;
         for (target, last, seed, want, label) in [
             (192, none, 1, 384, "the seed ratio, x2 merge slack"),
             (3 * px, none, px, 6, "the pixel seed ratio"),
@@ -1604,6 +1889,7 @@ mod tests {
     fn item_bounds_differ_by_path() {
         for (cap, fixed, want, label) in [
             (Some(2), 32, 2, "the user cap wins"),
+            (Some(128), 64, 128, "the user can raise the fixed fallback"),
             (None, 32, 32, "else the model's fixed batch size"),
             (Some(0), 32, 32, "0 is not an opinion"),
             (None, 0, 1, "always at least one"),
@@ -1692,7 +1978,29 @@ mod tests {
         );
     }
 
-    /// The host prices a pixel item at `min(raw, canvas)`, the same `min` the
+    #[test]
+    fn a_tiled_window_books_the_processors_output_pixels() {
+        let grid = super::super::cost::TileGrid {
+            size: 512,
+            max_tiles: 6,
+            thumbnail: true,
+        };
+        let tiled = CostDimension {
+            canvas_pixels: Some(7 * 512 * 512),
+            ..cost(CostUnit::Pixel, Some(CostAggregation::TiledSum(grid)))
+        };
+        let inputs = [file_input(png_rgb(256, 256)), file_input(png_rgb(640, 480))];
+        let units = request_units(&inputs, &tiled);
+        assert_eq!(units.total, 8 * 512 * 512);
+        assert_eq!(units.largest, 7 * 512 * 512);
+        assert_eq!(
+            estimate_input_units(&file_input(vec![0; 8]), &tiled),
+            units.largest
+        );
+        assert_eq!(seed_units_per_item(&tiled), units.largest);
+    }
+
+    /// The host prices an ordinary pixel item at `min(raw, canvas)`, the same `min` the
     /// worker applies in `price_inputs`. Without it the window bound and the
     /// grant would be denominated in raw submitted pixels while the batch
     /// inside them is denominated in capped ones.
@@ -1876,7 +2184,7 @@ mod tests {
         let bound = 4096;
         let huge: Vec<WorkerInput> = (0..3).map(|_| sized(bound / 2 + 64)).collect();
         let colossal = [sized(bound + 1)];
-        let whole = MAX_WINDOW_BYTES;
+        let whole = max_window_bytes();
         for (inputs, items, bytes, want, label) in [
             (&small[..], Some(3), whole, vec![3, 3, 1], "item-chunked"),
             (&small[..], None, whole, vec![7], "one frame, no bound hit"),
@@ -2149,15 +2457,15 @@ mod tests {
 
     /// `settle_refills` waits only in the situation that produces the
     /// 2-cycle, and returns immediately in every other. Asserted on the
-    /// function, so the timings are the function's own.
-    #[tokio::test]
+    /// function under a paused clock, so the timings are exact.
+    #[tokio::test(start_paused = true)]
     async fn the_settle_waits_only_for_a_window_that_is_short_of_its_budget() {
         let cost = item_cost(8);
         let ctx = dispatcher_ctx(cost, Arc::new(ModelStats::default()));
         let bounds = WindowBounds {
             units: 16,
             items: usize::MAX,
-            bytes: MAX_WINDOW_BYTES,
+            bytes: max_window_bytes(),
         };
         let queued = |units: u64| -> VecDeque<Queued> {
             json_inputs(units)
@@ -2178,7 +2486,7 @@ mod tests {
             let (_tx, mut rx) = mpsc::unbounded_channel();
             let mut free = Vec::new();
             let mut in_flight = JoinSet::new();
-            let started = std::time::Instant::now();
+            let started = tokio::time::Instant::now();
             let outcome = settle_refills(
                 &ctx,
                 &mut queue,
@@ -2195,25 +2503,19 @@ mod tests {
 
         let now = tokio::time::Instant::now;
         let full = run(queued(16), now() + WINDOW_SETTLE_MAX).await;
-        assert!(
-            full < WINDOW_SETTLE_QUIET,
-            "a queue that already fills the window must not wait: {full:?}"
+        assert_eq!(
+            full,
+            Duration::ZERO,
+            "a queue that already fills the window must not wait"
         );
         // A deadline in the past is a model nothing has answered recently:
         // a lone request arriving at a quiet model pays nothing at all.
         let idle = run(queued(1), now()).await;
-        assert!(
-            idle < WINDOW_SETTLE_QUIET,
-            "an idle model must not wait: {idle:?}"
-        );
+        assert_eq!(idle, Duration::ZERO, "an idle model must not wait");
         let short = run(queued(1), now() + WINDOW_SETTLE_MAX).await;
-        assert!(
-            short >= WINDOW_SETTLE_QUIET,
-            "a short window right after a reply must let refills land: {short:?}"
-        );
-        assert!(
-            short < WINDOW_SETTLE_MAX,
-            "and must end on the quiet gap, not on the deadline: {short:?}"
+        assert_eq!(
+            short, WINDOW_SETTLE_QUIET,
+            "a short window right after a reply waits one quiet gap, not the deadline"
         );
     }
 
@@ -2241,7 +2543,7 @@ mod tests {
                         .send(DispatchMsg::Predict(DispatchRequest {
                             inputs: vec![WorkerInput {
                                 data: Some(json!(1)),
-                                file: None,
+                                ..WorkerInput::default()
                             }],
                             max_batch: None,
                             remaining_items: None,
@@ -2389,6 +2691,38 @@ mod tests {
         );
     }
 
+    /// The response to the window whose settle moved the batch size carries
+    /// the figure for the new size, since the caller reads it there and sizes
+    /// its refills by it. Published only at the next dispatch, it reached the
+    /// caller one window late, and the two windows after each trial doubling
+    /// formed half full (WP1-7e). The working size moves while the window
+    /// runs, as a trial its settle starts would.
+    #[tokio::test]
+    async fn the_response_carries_the_figure_its_own_settle_left() {
+        let harness = one_replica(32_768, "batchsize_test", item_cost(8)).await;
+        let answer = harness.queue(json_inputs(4), None);
+        while harness.stats.in_flight_windows.load(Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let at_dispatch = harness.stats.desired_in_flight_items.load(Relaxed);
+        // Well inside the fixture's 300 ms predict, so before the settle.
+        harness.ledger.set_knee_for_test("test/batch", TEST_GPU, 32);
+        answer.await.expect("replied").expect("succeeded");
+        let at_response = harness.stats.desired_in_flight_items.load(Relaxed);
+        // Four items over four units: one unit per item.
+        assert_eq!(
+            at_dispatch,
+            8 * WINDOW_DEPTH_MULTIPLIER * IN_FLIGHT_SLACK,
+            "dispatched at the seed's target"
+        );
+        assert_eq!(
+            at_response,
+            32 * WINDOW_DEPTH_MULTIPLIER * IN_FLIGHT_SLACK,
+            "the response already asks for the working size its settle left"
+        );
+        harness.shutdown().await;
+    }
+
     /// Before each grant the ledger is told the largest count of items left
     /// that a request in the window or the queue carries, and `None` once no
     /// request carries one.
@@ -2482,8 +2816,9 @@ mod tests {
         );
         let replica = priced_replica(&ledger, TEST_GPU, "batchsize_test", cost, false).await;
         let (tx, rx) = mpsc::unbounded_channel();
+        let stats = Arc::new(ModelStats::default());
         let dispatcher = tokio::spawn(run_dispatcher(
-            dispatcher_ctx(cost, Arc::new(ModelStats::default())),
+            dispatcher_ctx(cost, Arc::clone(&stats)),
             vec![replica],
             rx,
         ));
@@ -2507,6 +2842,19 @@ mod tests {
             sizes.extend(batch_sizes(&outputs));
         }
         assert_eq!(sizes, [1, 2, 2]);
+        let last_dispatch = || {
+            (
+                stats.last_grant_units.load(Relaxed),
+                stats.last_window_items.load(Relaxed),
+            )
+        };
+        assert_eq!(last_dispatch(), (2, 2));
+        ledger.record_free_for_test(super::super::cpu::DEVICE_KEY, 0);
+        let (request, answer) = lone_request();
+        tx.send(DispatchMsg::Predict(request)).expect("queued");
+        let refused = answer.await.expect("reply").expect("transient slots");
+        assert!(matches!(refused.as_slice(), [WorkerOutput::Error(_)]));
+        assert_eq!(last_dispatch(), (2, 2), "a refusal never reached Python");
         tx.send(DispatchMsg::Shutdown).expect("shutdown");
         dispatcher.await.expect("dispatcher exits");
     }
@@ -2569,6 +2917,78 @@ mod tests {
             assert_eq!(harness.stats.total_batches.load(Relaxed), 1, "{fixture}");
             harness.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_holds_body_permits_until_a_cancelled_or_dying_window_finishes() {
+        for (fixture, data, cancel) in [
+            ("slow_test", json!("ok"), true),
+            ("dieflag_test", json!({"die": true}), false),
+        ] {
+            let harness = one_replica(32_768, fixture, item_cost(8)).await;
+            let budget = Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+            let mut input = json_input(data);
+            input._body_permit = Some(Arc::new(budget.try_acquire().unwrap()));
+            let answer = harness.queue(vec![input], Some(1));
+            timeout(Duration::from_secs(10), async {
+                while harness.stats.in_flight_windows.load(Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(budget.available_permits(), 0);
+                if cancel {
+                    drop(answer);
+                    assert_eq!(budget.available_permits(), 0);
+                } else {
+                    answer.await.unwrap().expect_err("worker died");
+                }
+                // A lone request must make progress with the budget fully
+                // occupied, even when no further request is going to arrive.
+                let _released = budget.acquire().await.unwrap();
+                harness.shutdown().await;
+            })
+            .await
+            .expect("a full budget cannot deadlock the dispatcher or cancellation");
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_siblings_preserves_an_already_completed_deaths_unsent_requests() {
+        let cost = item_cost(8);
+        let ledger =
+            VramLedger::for_test(&[(TEST_GPU, "TEST 9000", 32_768)], VramBudget::default());
+        let replica = priced_replica(&ledger, TEST_GPU, "echo_test", cost, false).await;
+        let ctx = dispatcher_ctx(cost, Arc::new(ModelStats::default()));
+        let mut in_flight = JoinSet::new();
+        // One task will actually be aborted. Another death is already
+        // complete but has not yet been joined when the first is observed.
+        in_flight.spawn(std::future::pending());
+        let (reply, result) = oneshot::channel();
+        let finished = in_flight.spawn(async move {
+            let mut death = Death::from("a second fatal worker error".to_owned());
+            death.unsent.push(DispatchRequest {
+                inputs: json_inputs(1),
+                max_batch: None,
+                remaining_items: None,
+                reply,
+            });
+            (replica, BatchOutcome::Fatal(death))
+        });
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let deaths = timeout(
+            Duration::from_secs(2),
+            drain_in_flight(&ctx, &mut in_flight, &mut Vec::new(), true),
+        )
+        .await
+        .expect("possible OS kill cancels the hanging sibling immediately");
+        assert!(in_flight.is_empty());
+        assert_eq!(deaths.len(), 1);
+        assert_eq!(deaths[0].gpu.as_deref(), Some(TEST_GPU));
+        settle_deaths(&ctx, deaths).into_iter().for_each(hand_back);
+        let err = result.await.expect("handed back").unwrap_err();
+        let Unsent(inputs) = err.downcast::<Unsent>().unwrap();
+        assert_eq!(inputs[0].data, Some(json!(0)));
     }
 
     /// When a merged window fails and a request retried alone kills the
@@ -2651,7 +3071,7 @@ mod tests {
                 .predict(
                     vec![WorkerInput {
                         data: Some(json!("after the trim")),
-                        file: None,
+                        ..WorkerInput::default()
                     }],
                     None,
                 )
@@ -2686,7 +3106,7 @@ mod tests {
             let answer = harness.queue(
                 vec![WorkerInput {
                     data: Some(json!("slow")),
-                    file: None,
+                    ..WorkerInput::default()
                 }],
                 None,
             );
@@ -2722,7 +3142,7 @@ mod tests {
                 .predict(
                     vec![WorkerInput {
                         data: Some(json!(text)),
-                        file: None,
+                        ..WorkerInput::default()
                     }],
                     None,
                 )
@@ -2769,7 +3189,7 @@ mod tests {
             .expect("the free replica was trimmed");
         let input = WorkerInput {
             data: Some(json!("after")),
-            file: None,
+            ..WorkerInput::default()
         };
         let outputs = harness.predict(vec![input], None).await.expect("served");
         assert_eq!(outputs[0], WorkerOutput::Json(json!({"echo": "after"})));
@@ -2793,7 +3213,7 @@ mod tests {
                 .send(DispatchMsg::Predict(DispatchRequest {
                     inputs: vec![WorkerInput {
                         data: Some(json!("slow")),
-                        file: None,
+                        ..WorkerInput::default()
                     }],
                     max_batch: None,
                     remaining_items: None,
@@ -2838,7 +3258,7 @@ mod tests {
             .send(DispatchMsg::Predict(DispatchRequest {
                 inputs: vec![WorkerInput {
                     data: Some(json!("slow")),
-                    file: None,
+                    ..WorkerInput::default()
                 }],
                 max_batch: None,
                 remaining_items: None,
@@ -2882,7 +3302,7 @@ mod tests {
             DispatchRequest {
                 inputs: vec![WorkerInput {
                     data: Some(json!(1)),
-                    file: None,
+                    ..WorkerInput::default()
                 }],
                 max_batch: None,
                 remaining_items: None,
@@ -2890,6 +3310,140 @@ mod tests {
             },
             answer,
         )
+    }
+
+    /// The worker can skip a whole window at the input ceiling. It can
+    /// also run just the eligible neighbours in a merged window. Only a
+    /// complete refusal is a candidate for skipping settlement.
+    #[tokio::test]
+    async fn input_limit_refusals_are_distinct_from_mixed_and_grantless_windows() {
+        let mut worker = echo_worker().await;
+        let grant = Grant {
+            unit: CostUnit::Token,
+            aggregation: CostAggregation::MaxTimesCount,
+            max_input_units: Some(10),
+            ..test_grant(10, false)
+        };
+        let text = cost(grant.unit, Some(grant.aggregation));
+        for (one, mixed) in [(true, false), (false, false), (false, true)] {
+            let (mut first, first_answer) = lone_request();
+            first.inputs = vec![json_input(json!("a".repeat(44)))];
+            let mut window = vec![enqueue(first, &text)];
+            let (mut second, second_answer) = lone_request();
+            if !one {
+                if !mixed {
+                    second.inputs = vec![json_input(json!("b".repeat(48)))];
+                }
+                window.push(enqueue(second, &text));
+            }
+            let (_, outcome) =
+                run_batch_inner("test/echo", &mut worker, window, Some(&grant), None, None).await;
+            let outputs = first_answer.await.unwrap().unwrap();
+            assert!(matches!(outputs.as_slice(), [WorkerOutput::Error(_)]));
+            if !one {
+                let outputs = second_answer.await.unwrap().unwrap();
+                assert_eq!(matches!(outputs.as_slice(), [WorkerOutput::Json(_)]), mixed);
+            }
+            if mixed {
+                assert_eq!(outcome, WindowOutcome::Responded { oom: None });
+            } else {
+                assert_eq!(outcome, WindowOutcome::AllTransient);
+            }
+        }
+        let (request, answer) = lone_request();
+        let (_, outcome) = run_single("test/echo", &mut worker, request, None, None, None).await;
+        assert_eq!(outcome, WindowOutcome::Responded { oom: None });
+        assert!(matches!(
+            answer.await.unwrap().unwrap().as_slice(),
+            [WorkerOutput::Json(_)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_window_spawned_before_shutdown_cannot_start_a_predict_afterwards() {
+        let cost = item_cost(8);
+        let ctx = dispatcher_ctx(cost, Arc::default());
+        let replica = Replica::new(echo_worker().await, None, None);
+        let (request, answer) = lone_request();
+        let window = vec![enqueue(request, &cost)];
+        let plan = WindowPlan {
+            items: 1,
+            grant: None,
+            fit: None,
+            item_bound: Some(1),
+            shape: WindowShape::default(),
+        };
+        ctx.stats
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        let (replica, outcome) = run_batch(&ctx, replica, window, plan).await;
+        assert!(matches!(outcome, BatchOutcome::Continue));
+        let err = answer.await.unwrap().expect_err("no dispatch after stop");
+        assert!(err.downcast_ref::<Unattempted>().unwrap().unloaded);
+        assert_eq!(ctx.stats.last_window_items.load(Relaxed), 0);
+        replica.worker.shutdown().await.unwrap();
+    }
+
+    /// A memory refusal affects only this window. Each input gets a
+    /// transient slot and the same subprocess can answer a later request.
+    #[tokio::test]
+    async fn a_window_without_host_ram_returns_transient_slots_and_keeps_the_worker() {
+        use super::super::{cpu, gpu::GpuInventory, slot_error::SlotErrorClass};
+
+        let worker = echo_worker().await;
+        let telemetry = worker.telemetry();
+        telemetry.lock().unwrap().load = Some(Timestamped::now(LoadReport {
+            base_mb: Some(1_000),
+            reserved_at_load_mb: Some(0),
+            device_kind: Some("cpu".to_owned()),
+            gpu_arch: Some("cpu".to_owned()),
+            gpu_total_mb: Some(1_024),
+            ..LoadReport::default()
+        }));
+        let cost = item_cost(8);
+        let ledger = VramLedger::new(
+            &GpuInventory::known_cpu(1_024),
+            VramBudget::default().into(),
+            None,
+        );
+        let admission = ledger
+            .register_worker("test/echo", cost, &telemetry, Some(cpu::DEVICE_KEY))
+            .expect("admitted");
+        let grant = admission.request_grant(3, None, 2, 0).unwrap();
+        let replica = Replica::new(worker, Some(admission), None);
+        let (mut first, first_answer) = lone_request();
+        first.inputs.push(json_input(json!(2)));
+        let (second, second_answer) = lone_request();
+        let window = vec![enqueue(first, &cost), enqueue(second, &cost)];
+        let plan = WindowPlan {
+            items: 3,
+            grant: Some(grant),
+            fit: None,
+            item_bound: None,
+            shape: WindowShape::default(),
+        };
+        let ctx = dispatcher_ctx(cost, Arc::default());
+        let (mut replica, outcome) = run_batch(&ctx, replica, window, plan).await;
+        assert!(matches!(outcome, BatchOutcome::Continue));
+        assert_eq!(ctx.stats.last_grant_units.load(Relaxed), 0);
+        assert_eq!(ctx.stats.last_window_items.load(Relaxed), 0);
+        for (answer, count) in [(first_answer, 2), (second_answer, 1)] {
+            let outputs = answer.await.unwrap().unwrap();
+            assert_eq!(outputs.len(), count);
+            for slot in outputs {
+                let WorkerOutput::Error(error) = slot else {
+                    panic!("ran without RAM")
+                };
+                assert_eq!(error.class, SlotErrorClass::Transient);
+                assert!(error.message.contains("host RAM"));
+            }
+        }
+        let (request, answer) = lone_request();
+        run_single("test/echo", &mut replica.worker, request, None, None, None).await;
+        assert!(matches!(
+            answer.await.unwrap().unwrap().as_slice(),
+            [WorkerOutput::Json(_)]
+        ));
     }
 
     /// A request future dropped mid-flight desynchronizes the stream and the
@@ -2940,6 +3494,83 @@ mod tests {
             err.downcast_ref::<Unattempted>().is_some(),
             "and is re-queued like any other the worker never ran: {err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_idle_exit_hidden_from_the_os_is_never_charged_as_a_window_death() {
+        let mut worker = echo_worker().await;
+        worker.kill_child_externally_for_test().await;
+        worker.hide_exit_for_test();
+        let (request, answer) = lone_request();
+        let (batch, window) = run_single("test/echo", &mut worker, request, None, None, None).await;
+        assert!(matches!(batch, BatchOutcome::Fatal(_)));
+        assert_eq!(window, WindowOutcome::Aborted);
+        let err = answer
+            .await
+            .expect("answered")
+            .expect_err("worker was dead");
+        assert!(err.downcast_ref::<Unattempted>().is_some());
+        assert!(
+            format!("{err:#}").contains("before acknowledging"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_memory_exit_after_receipt_records_the_accepted_batch() {
+        let cfg = super::super::worker::testing::test_spawn_config();
+        let spec = super::super::worker::testing::spec("dying_test");
+        let mut worker = Worker::spawn_configured(&cfg, "test/dying", &spec, None)
+            .await
+            .unwrap();
+        worker.load().await.unwrap();
+        let (mut request, answer) = lone_request();
+        request.inputs = (0..16)
+            .map(|_| json_input(json!({"host_memory": true})))
+            .collect();
+        let (batch, window) = run_single(
+            "test/dying",
+            &mut worker,
+            request,
+            Some(&test_grant(64, false)),
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(batch, BatchOutcome::Fatal(_)));
+        assert_eq!(window, WindowOutcome::WorkerDied);
+        let err = answer
+            .await
+            .unwrap()
+            .expect_err("worker ran out of host memory");
+        assert!(format!("{err:#}").contains("host RAM exhausted"), "{err:#}");
+        let attempt = worker.telemetry().lock().unwrap().failed_batch.unwrap();
+        assert_eq!((attempt.units, attempt.items), (16, 16));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_protocol_pipe_does_not_turn_the_gateways_kill_into_an_oom() {
+        let cfg = super::super::worker::testing::test_spawn_config();
+        let spec = super::super::worker::testing::spec("dying_test");
+        let mut worker = Worker::spawn_configured(&cfg, "test/dying", &spec, None)
+            .await
+            .unwrap();
+        worker.load().await.unwrap();
+        let (mut request, answer) = lone_request();
+        request.inputs = vec![json_input(json!({"lose_protocol": true}))];
+        let (batch, window) = timeout(
+            Duration::from_secs(20),
+            run_single("test/dying", &mut worker, request, None, None, None),
+        )
+        .await
+        .expect("broken protocol exits within the reap grace");
+        assert!(matches!(batch, BatchOutcome::Fatal(_)));
+        assert!(answer.await.unwrap().is_err());
+        assert_eq!(window, WindowOutcome::Aborted);
+        let death = worker.last_death().unwrap();
+        assert!(death.attribution.killed_by_gateway());
+        assert!(!death.possible_memory_kill());
     }
 
     /// The other half: a replica that dies with the window in flight — a

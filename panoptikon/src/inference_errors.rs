@@ -35,7 +35,7 @@ impl std::fmt::Display for InferenceEndpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UpstreamFailure {
     /// The server answered 403.
-    Refused,
+    Refused(String),
     /// The TLS handshake failed; carries the TLS library's reason.
     Tls(String),
     /// No connection or no answer: refused, DNS, timeout, a server declared
@@ -46,8 +46,8 @@ pub(crate) enum UpstreamFailure {
 impl UpstreamFailure {
     /// Classifies an inference client error; `None` for every other failure.
     pub(crate) fn classify(err: &anyhow::Error) -> Option<Self> {
-        if inference_failure(err).is_some_and(|failure| failure.status == 403) {
-            return Some(Self::Refused);
+        if let Some(failure) = inference_failure(err).filter(|failure| failure.status == 403) {
+            return Some(Self::Refused(failure.message.clone()));
         }
         if let Some(tls) = err
             .chain()
@@ -79,9 +79,8 @@ impl UpstreamFailure {
 
     pub(crate) fn message(&self, base_url: &str) -> String {
         match self {
-            Self::Refused => format!(
-                "The inference server at {base_url} refused the request (403): check its \
-                 host/endpoint policy, or any proxy in front of it; see {REMOTE_INFERENCE_DOC}"
+            Self::Refused(hint) => format!(
+                "The inference server at {base_url} refused the request (403): {hint}. See {REMOTE_INFERENCE_DOC}"
             ),
             Self::Tls(reason) => {
                 format!("TLS handshake with {base_url} failed: {reason}; {PRIVATE_CA_HINT}")
@@ -139,7 +138,7 @@ mod tests {
     use axum::{Router, routing::get};
 
     async fn serve(app: Router) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::inferio_client::tests::loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -159,18 +158,45 @@ mod tests {
         ))
         .await;
         let err = client(&url).get_metadata().await.unwrap_err();
-        assert_eq!(
-            UpstreamFailure::classify(&err),
-            Some(UpstreamFailure::Refused)
-        );
-        let api = UpstreamFailure::Refused.api_error(&url);
-        assert_eq!(api.detail(), UpstreamFailure::Refused.message(&url));
+        let refusal = UpstreamFailure::classify(&err).unwrap();
+        assert!(matches!(refusal, UpstreamFailure::Refused(_)));
+        let api = refusal.api_error(&url);
+        assert_eq!(api.detail(), refusal.message(&url));
         assert!(
             api.detail()
                 .contains(&format!("at {url} refused the request (403)"))
         );
         assert!(api.detail().contains("\"Remote inference\""));
-        assert_eq!(UpstreamFailure::Refused.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(refusal.status(), StatusCode::BAD_GATEWAY);
+        assert!(api.detail().contains("host/endpoint policy"));
+    }
+
+    #[test]
+    fn only_known_policy_reasons_can_reach_job_history() {
+        for (body, expected) in [
+            (
+                r#"{"detail":"PRIVATE","reason":"ruleset_denied"}"#,
+                "ruleset",
+            ),
+            (
+                r#"{"detail":"PRIVATE","reason":"no_policy"}"#,
+                "no policy matched",
+            ),
+            (
+                r#"{"detail":"PRIVATE","reason":"PRIVATE"}"#,
+                "host/endpoint policy",
+            ),
+            ("<html>PRIVATE</html>", "host/endpoint policy"),
+        ] {
+            let refusal = crate::inferio_client::InferenceFailure::parse(
+                reqwest::StatusCode::FORBIDDEN,
+                None,
+                body,
+            );
+            assert!(!refusal.to_string().contains("PRIVATE"));
+            let msg = upstream_message(&anyhow::Error::new(refusal), "http://gpu:7777").unwrap();
+            assert!(msg.contains(expected) && !msg.contains("PRIVATE"), "{msg}");
+        }
     }
 
     #[tokio::test]
@@ -188,9 +214,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_port_is_unreachable_with_the_os_reason() {
-        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", dead.local_addr().unwrap());
-        drop(dead);
+        let (_held, addr) = crate::inferio_client::tests::closed_port();
+        let url = format!("http://{addr}");
         let err = client(&url).get_metadata().await.unwrap_err();
         let Some(UpstreamFailure::Unreachable { reason, timed_out }) =
             UpstreamFailure::classify(&err)
@@ -213,7 +238,7 @@ mod tests {
     /// handshake inside the TLS library, like an untrusted certificate does.
     #[tokio::test]
     async fn a_failed_handshake_is_a_tls_failure() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::inferio_client::tests::loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -260,7 +285,7 @@ mod tests {
     /// A peer that accepts and never answers, behind a request deadline.
     #[tokio::test]
     async fn a_timeout_is_unreachable_and_a_504() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::inferio_client::tests::loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let mut held = Vec::new();

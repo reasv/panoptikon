@@ -57,6 +57,11 @@ pub struct Settings {
     /// [`Settings::log_warnings`] once logging exists.
     #[serde(skip)]
     clamped: Vec<String>,
+    /// An explicitly named config file (`--config` or
+    /// `PANOPTIKON_CONFIG_PATH`) that does not exist, so the built-in
+    /// defaults were loaded instead; replayed by [`Settings::log_warnings`].
+    #[serde(skip)]
+    missing_config: Option<PathBuf>,
 }
 
 fn default_data_folder() -> PathBuf {
@@ -527,7 +532,9 @@ fn default_loader_concurrency() -> usize {
 }
 
 fn default_intermediate_data_budget_mb() -> u64 {
-    1024
+    // At most two encoded windows on a small gateway. An explicit [jobs]
+    // budget bypasses this default, including values above the default cap.
+    (2 * crate::inferio::dispatch::max_window_bytes() as u64 / (1024 * 1024)).min(1024)
 }
 
 fn default_image_decode_memory_limit_mb() -> u64 {
@@ -1164,10 +1171,15 @@ impl MethodsSpec {
 
 impl Settings {
     pub fn load(config_path: Option<PathBuf>) -> Result<Self> {
-        let config_path = match config_path {
-            Some(path) => path,
-            None => default_config_path()?,
-        };
+        match config_path {
+            Some(path) => Self::load_file(path, true),
+            None => Self::load_file(default_config_path()?, false),
+        }
+    }
+
+    /// `explicit`: the path was asked for rather than defaulted, so its
+    /// absence is reported once logging is up.
+    fn load_file(config_path: PathBuf, explicit: bool) -> Result<Self> {
         let mut builder = config::Config::builder()
             .set_default("server.host", "127.0.0.1")?
             .set_default("server.port", 6342)?
@@ -1186,18 +1198,24 @@ impl Settings {
                 "search.cache_size_max_mb",
                 default_search_cache_size_max_mb() as i64,
             )?;
-        // A missing config file is fine (defaults only), matching the old
-        // `required(false)` behavior. There is no env override layer: env
-        // vars influence configuration exclusively through `${VAR}`
+        // A missing config file loads the defaults only, matching the old
+        // `required(false)` behavior; an explicit one also warns. There is
+        // no env override layer: env vars influence configuration
+        // exclusively through `${VAR}`
         // templating inside the file's string values — including
         // numeric/boolean keys, via whole-value templates like
         // `port = "${PORT:-6342}"` (the config crate coerces the
         // substituted string at deserialization; regression-tested below).
-        if let Some(source) = templated_file_source(&config_path)? {
+        let source = templated_file_source(&config_path)?;
+        let missing = source.is_none();
+        if let Some(source) = source {
             builder = builder.add_source(source);
         }
 
         let mut settings: Settings = builder.build()?.try_deserialize()?;
+        if explicit && missing {
+            settings.missing_config = Some(config_path);
+        }
         settings.normalize_empty_paths();
         settings.clamp_vram_margins();
         let loopback_synthesized = settings.apply_inference_default();
@@ -1307,6 +1325,16 @@ impl Settings {
     /// is initialized (logging needs the settings, so tracing events emitted
     /// during `Settings::load` itself would be dropped).
     pub fn log_warnings(&self) {
+        if let Some(path) = &self.missing_config {
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            tracing::warn!(
+                "config file '{}' (from --config or {CONFIG_PATH_ENV}) does not exist; \
+                 running on built-in defaults: listening on {} with no access policies, \
+                 so requests are refused (403 no_policy)",
+                path.display(),
+                self.listen_addr()
+            );
+        }
         for message in &self.clamped {
             tracing::warn!("{message}");
         }
@@ -1427,7 +1455,7 @@ impl Settings {
     }
 
     /// `[inference_local.vram]`: a number that is not a fraction at all is
-    /// rejected; a too-wide margin is clamped by [`clamp_vram_margins`].
+    /// rejected; a too-wide margin is clamped by [`Self::clamp_vram_margins`].
     fn validate_inference_vram(&self) -> Result<()> {
         let vram = &self.inference_local.vram;
         let check = |where_: &str,
@@ -1825,8 +1853,8 @@ fn templated_file_source(
                 .with_context(|| format!("failed to read config file {}", path.display()));
         }
     };
-    let mut value: toml::Value = toml::from_str(&text)
-        .with_context(|| format!("failed to parse config file {}", path.display()))?;
+    let mut value: toml::Value =
+        toml::from_str(&text).map_err(|err| toml_parse_error(path, &text, &err))?;
     reject_case_duplicate_gpu_keys(&value, path)?;
     crate::env_template::substitute_toml_value(&mut value, path)?;
     // Re-serialize the substituted tree: the TOML serializer escapes
@@ -1840,26 +1868,51 @@ fn templated_file_source(
     )))
 }
 
+/// A TOML syntax error by position only. `toml`'s own `Display` quotes the
+/// offending line, which may hold a secret such as `policy_token_key`.
+fn toml_parse_error(path: &std::path::Path, text: &str, err: &toml::de::Error) -> anyhow::Error {
+    let message = err.message().trim_end();
+    let Some(span) = err.span() else {
+        return anyhow::anyhow!("failed to parse config file {}: {message}", path.display());
+    };
+    let before = text.get(..span.start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    anyhow::anyhow!(
+        "failed to parse config file {} at line {line}, column {column}: {message}",
+        path.display()
+    )
+}
+
 /// Reject two `[inference_local.vram.gpu."…"]` tables naming one GPU in
 /// different cases. Checked on the raw document, because the `config` crate
 /// folds key case before a `Settings` exists.
 fn reject_case_duplicate_gpu_keys(value: &toml::Value, path: &std::path::Path) -> Result<()> {
-    let Some(gpu) = value
-        .get("inference_local")
-        .and_then(|local| local.get("vram"))
-        .and_then(|vram| vram.get("gpu"))
-        .and_then(toml::Value::as_table)
-    else {
-        return Ok(());
-    };
+    // The config loader also folds the enclosing table names. Collect
+    // every spelling so two overrides cannot meet only after validation.
+    fn sections<'a>(
+        parent: &'a toml::Value,
+        name: &'static str,
+    ) -> impl Iterator<Item = &'a toml::Value> {
+        parent
+            .as_table()
+            .into_iter()
+            .flatten()
+            .filter_map(move |(key, child)| key.eq_ignore_ascii_case(name).then_some(child))
+    }
+
+    let keys = sections(value, "inference_local")
+        .flat_map(|local| sections(local, "vram"))
+        .flat_map(|vram| sections(vram, "gpu"))
+        .filter_map(toml::Value::as_table)
+        .flat_map(|gpu| gpu.keys());
     let mut folded: BTreeMap<String, &String> = BTreeMap::new();
-    for key in gpu.keys() {
+    for key in keys {
         if let Some(first) = folded.insert(key.to_ascii_lowercase(), key) {
             anyhow::bail!(
-                "{}: inference_local.vram.gpu has two entries for the same GPU, \
-                 differing only in case: \"{first}\" and \"{key}\". GPU UUIDs are \
-                 matched case-insensitively, so one of the two would silently do \
-                 nothing; keep whichever budget you meant.",
+                "{}: inference_local.vram.gpu has two entries for the same GPU \
+                 (\"{first}\" and \"{key}\") under paths differing only in case. \
+                 Table names and device keys are case-insensitive. Keep a single budget.",
                 path.display()
             );
         }
@@ -2559,6 +2612,39 @@ base_url = "http://127.0.0.1:6342"
         Settings::load(Some(path)).expect("two distinct GPUs are not a duplicate");
     }
 
+    /// Alternate spellings of parent tables must not hide a duplicate
+    /// device. Distinct devices still merge across those tables, including
+    /// a quoted ROCm PCI identifier with a dot in its name.
+    #[test]
+    fn vram_config_folds_enclosing_tables_when_checking_duplicates() {
+        for (first, second) in [
+            ("inference_local.vram.GPU", "inference_local.vram.GPU"),
+            ("INFERENCE_LOCAL.vram.gpu", "inference_local.vram.gpu"),
+            ("inference_local.VRAM.gpu", "inference_local.vram.gpu"),
+            ("inference_local.vram.GPU", "inference_local.vram.gpu"),
+        ] {
+            let err = load_from(&format!(
+                "[{first}.\"GPU-A\"]\nmargin = 0.1\n[{second}.\"gpu-a\"]\nmargin = 0.5\n"
+            ))
+            .expect_err("the two paths identify the same device");
+            assert!(
+                err.to_string().contains("differing only in case"),
+                "{err:#}"
+            );
+        }
+        let settings = load_from(
+            "[INFERENCE_LOCAL.VRAM.GPU.\"GPU-BDF-0000:03:00.0\"]\nmargin = 0.2\n\
+             [inference_local.vram.gpu.\"GPU-B\"]\ncap_fraction = 0.5\n",
+        )
+        .unwrap();
+        let budgets = settings.inference_local.vram;
+        assert_eq!(
+            budgets.for_gpu("GPU-BDF-0000:03:00.0"),
+            (Some(0.2), None, None)
+        );
+        assert_eq!(budgets.for_gpu("GPU-B"), (None, Some(0.5), None));
+    }
+
     /// The `[inference_local.vram]` block in every shipped profile, checked two
     /// ways.
     ///
@@ -2984,6 +3070,79 @@ base_url = "http://127.0.0.1:6342"
         Settings::load(Some(path))
     }
 
+    fn warnings(settings: &Settings) -> Vec<String> {
+        crate::test_utils::captured_logs(|| settings.log_warnings())
+            .into_iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .map(|(_, message)| message)
+            .collect()
+    }
+
+    /// An explicit config path that does not exist still starts on the
+    /// defaults, but warns with the path as resolved and the defaulted
+    /// listener. An absent default path, or an existing file, stays silent.
+    #[test]
+    fn an_absent_explicit_config_warns_with_its_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.toml");
+        let settings = Settings::load(Some(path.clone())).unwrap();
+        let warned = warnings(&settings);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].starts_with(&format!("config file '{}' ", path.display()))
+                && warned[0].contains("listening on 127.0.0.1:6342 with no access policies"),
+            "{}",
+            warned[0]
+        );
+
+        // A relative path is named as resolved under the root (cwd).
+        let relative = PathBuf::from(format!("absent-{}.toml", std::process::id()));
+        assert!(!relative.exists());
+        let warned = warnings(&Settings::load(Some(relative.clone())).unwrap());
+        let resolved = std::path::absolute(&relative).unwrap();
+        assert!(
+            warned[0].starts_with(&format!("config file '{}' ", resolved.display())),
+            "{warned:?}"
+        );
+
+        assert!(warnings(&Settings::load_file(path.clone(), false).unwrap()).is_empty());
+        std::fs::write(&path, "").unwrap();
+        assert!(warnings(&Settings::load(Some(path)).unwrap()).is_empty());
+    }
+
+    /// A syntax error names the file and position, never the offending line,
+    /// which may hold a secret.
+    #[test]
+    fn a_toml_syntax_error_does_not_quote_the_file() {
+        let err = load_from("[server]\npolicy_token_key = \"hunter2-secret\" trailing\n")
+            .expect_err("invalid TOML must not load");
+        for shown in [format!("{err:#}"), format!("{err:?}")] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(
+                shown.contains("failed to parse config file")
+                    && shown.contains(" at line 2, column "),
+                "{shown}"
+            );
+        }
+    }
+
+    /// A config path that exists but cannot be read as text fails as a read
+    /// error, distinct from both absence and a syntax error.
+    #[test]
+    fn an_unreadable_config_is_a_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_utf8 = dir.path().join("binary.toml");
+        std::fs::write(&not_utf8, [0xff, 0xfe, b'\n']).unwrap();
+        for path in [dir.path().to_path_buf(), not_utf8] {
+            let err = Settings::load(Some(path.clone())).expect_err("unreadable config must fail");
+            let shown = format!("{err:#}");
+            assert!(
+                shown.starts_with(&format!("failed to read config file {}: ", path.display())),
+                "{shown}"
+            );
+        }
+    }
+
     use crate::test_utils::env_lock;
 
     /// `[[server.endpoints]]` parse (host defaults to `server.host`), and
@@ -3198,6 +3357,7 @@ folder_command = "explorer {{folder}}"
 
 [jobs]
 atomic_extraction_jobs = true
+intermediate_data_budget_mb = 1536
 image_decode_memory_limit_mb = 2048
 "#
         ))
@@ -3215,6 +3375,7 @@ image_decode_memory_limit_mb = 2048
             Some("explorer {folder}")
         );
         assert!(settings.jobs.atomic_extraction_jobs);
+        assert_eq!(settings.jobs.intermediate_data_budget_mb, 1536);
         assert_eq!(settings.jobs.image_decode_memory_limit_mb, 2048);
 
         let runtime = settings.runtime_config();

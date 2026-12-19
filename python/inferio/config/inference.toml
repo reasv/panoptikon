@@ -630,6 +630,8 @@ config.impl_class = "faster_whisper"
 [group.whisper.metadata]
 name                 = "Whisper Speech-to-Text"
 description          = "Extract text from audio using OpenAI's Whisper model"
+# PyPI CTranslate2 has a CUDA backend. On ROCm and Metal use the CPU.
+accelerators         = ["cuda", "cpu"]
 default_threshold    = 0
 default_batch_size   = 4
 default_inference_id = "distill-large-v3"
@@ -873,12 +875,14 @@ metadata.description = """NVIDIA Llama Nemotron Embed VL 1B v2: unified \
   always embedded as a search query, so use it for image embeddings only \
   and do not pair it with a CLIP Text Embeddings (tclip) run."""
 metadata.link = "https://huggingface.co/nvidia/llama-nemotron-embed-vl-1b-v2"
-# Tiles images at their native aspect ratio, so memory follows decoded pixels.
+# Charge the pixels in the tiles selected by dynamic_preprocess. Even
+# 640×480 produces six tiles and a thumbnail with the default processor.
 metadata.cost.unit        = "pixel"
 metadata.cost.aggregation = "sum"
 metadata.cost.seed_units  = 12000000
-# epoch 2: the per-item canvas cap changed the unit.
-metadata.cost.epoch       = 2
+# Epoch 3 supersedes the capped source-pixel measurements in epoch 2.
+metadata.cost.epoch       = 3
+metadata.cost.tile_grid   = { size = 512, max_tiles = 6, thumbnail = true }
 # (max_input_tiles = 6, plus the thumbnail) * 512^2.
 metadata.cost.canvas_pixels = 1835008
 metadata.cost.platform_copies = ["windows"]

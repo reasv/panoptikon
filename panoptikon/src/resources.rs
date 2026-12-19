@@ -681,12 +681,15 @@ mod tests {
     }
 
     /// An extraction or a config dump into a folder another user owns names
-    /// the folder and its owner above the failure; outside the server root
-    /// (the working directory for an extraction) no folder to hand over.
+    /// the folder and its owner above the failure. An extraction's server
+    /// root is the working directory. Inside it, the error also identifies
+    /// the symlink's target so the user can check where it points.
     #[cfg(unix)]
     #[test]
     fn a_folder_another_user_owns_is_named() {
-        use crate::ownership::tests::{foreign_folder, not_writable_by_current_user};
+        use crate::ownership::tests::{
+            foreign_folder, not_writable_by_current_user, owned_by_another_user,
+        };
         let Some((folder, owner)) = foreign_folder(false) else {
             return;
         };
@@ -700,11 +703,17 @@ mod tests {
         let archive = tar_gz(&[("a.txt", "")]);
         let error = ensure_extracted_archive(&archive, &share.join("pysrc/1.0.0"), "test set");
         let error = format!("{:#}", error.unwrap_err());
-        let expected = not_writable_by_current_user(&share, owner);
+        let cwd = std::env::current_dir().unwrap();
+        let expected = if share.starts_with(&cwd) && cwd.parent().is_some() {
+            owned_by_another_user(&share, owner, &std::fs::canonicalize(&link).unwrap())
+        } else {
+            not_writable_by_current_user(&share, owner)
+        };
         assert!(error.starts_with(&format!("{expected}: ")), "{error}");
+        assert!(!error.contains("run as uid"), "{error}");
+        assert!(!error.contains("change the owner"), "{error}");
         #[cfg(feature = "bundled")]
         {
-            use crate::ownership::tests::owned_by_another_user;
             let expected = owned_by_another_user(&share, owner, &share);
             let error = format!("{:#}", write_default_configs_in(&share).unwrap_err());
             assert!(error.starts_with(&expected), "{error}");

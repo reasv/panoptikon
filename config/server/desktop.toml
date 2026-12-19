@@ -58,10 +58,10 @@ accelerator = "${PANOPTIKON_ACCELERATOR:-auto}"
 # Hard ceiling as a fraction of the GPU's total VRAM, for sharing one card
 # between services. Default: off.
 # cap_fraction = 0.90
-# How far throughput measurements in one batch-size bucket may disagree
-# (relative MAD) before the batch-size knee is not fitted. Default 0.20 on a
-# GPU, 0.35 on the CPU; a value here applies to both, so to change a single
-# device use its override table below.
+# Maximum relative median absolute deviation for throughput at one batch
+# size. More variable measurements do not count toward choosing a working
+# size. The default is 0.20 on a GPU and 0.35 on the CPU. A value here
+# applies to both. Use the override table below to change one device.
 # knee_max_bucket_dispersion = 0.20
 
 # Per-device overrides, keyed by GPU UUID (`nvidia-smi -L`) or "CPU"; absent

@@ -47,6 +47,9 @@ pub(crate) const DESIRED_IN_FLIGHT_HEADER: &str = "x-panoptikon-desired-in-fligh
 /// items rather than record them as errors.
 pub(crate) const WORKER_DIED_KIND: &str = "worker_died";
 
+/// A deliberate unload or shutdown refused a predict before it started.
+pub(crate) const MODEL_UNLOADED_KIND: &str = "model_unloaded";
+
 /// `detail.kind` on a 400: the request body never arrived in full, so the
 /// batch was never parsed.
 pub(crate) const REQUEST_INCOMPLETE_KIND: &str = "request_incomplete";
@@ -59,7 +62,7 @@ pub(crate) const REQUEST_TOO_LARGE_KIND: &str = "request_too_large";
 
 /// Message fragments meaning the predict never reached a model. Fallback for
 /// errors without the typed
-/// [`Unattempted`](crate::inferio::slot_error::Unattempted) marker.
+/// [`Unattempted`] marker.
 const UNATTEMPTED_REQUEST_MARKERS: [&str; 5] = [
     // `Worker::fatal`, re-raised by `dispatch::fail_requests`.
     "failed fatally",
@@ -123,7 +126,7 @@ pub(crate) enum InferenceErrorDetail {
 #[derive(serde::Serialize, ToSchema, Default)]
 pub(crate) struct InferenceErrorFields {
     /// A stable token: [`WORKER_DIED_KIND`], [`REQUEST_INCOMPLETE_KIND`],
-    /// [`BODY_BUDGET_KIND`], `load_cooldown`.
+    /// [`BODY_BUDGET_KIND`], [`MODEL_UNLOADED_KIND`], `load_cooldown`.
     pub kind: String,
     /// Human-readable summary: the string the plain form would carry.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -291,7 +294,8 @@ impl InferioState {
     }
 }
 
-/// `[inference_local.vram]` → the ledger's resolved per-GPU [`VramBudget`]s.
+/// `[inference_local.vram]` → the ledger's resolved per-GPU
+/// [`VramBudget`](super::ledger::VramBudget)s.
 fn vram_budgets(
     config: &crate::config::VramConfig,
     spilling: Vec<String>,
@@ -319,19 +323,28 @@ fn vram_budgets(
 /// Bytes one predict body may carry (one worker frame); over it is a `413`.
 pub(crate) const PREDICT_BODY_LIMIT: usize = MAX_FRAME_BYTES;
 
-/// Predict body bytes held in memory at once, process-wide; past it a request
-/// is refused `503` rather than queued (docs/inferio-transport.md).
-pub(crate) const PREDICT_INFLIGHT_BODY_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Maximum aggregate body budget. Smaller hosts admit four of their
+/// RAM-scaled windows, with an exclusive oversized request up to the frame
+/// limit. Both listener modes share this process-wide limit.
+pub(crate) const PREDICT_INFLIGHT_BODY_BYTES: usize = 4 * super::dispatch::MAX_WINDOW_BYTES;
 
-const _: () = assert!(
-    PREDICT_INFLIGHT_BODY_BYTES >= 2 * PREDICT_BODY_LIMIT,
-    "the in-flight budget must admit two maximal bodies, or a maximal request \
-     can be refused for as long as another one is in flight"
-);
+struct BodyBudget {
+    capacity: usize,
+    slots: tokio::sync::Semaphore,
+}
 
-/// Process-wide, because both listener modes mount this router.
-static PREDICT_BODY_BYTES: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(PREDICT_INFLIGHT_BODY_BYTES);
+impl BodyBudget {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            slots: tokio::sync::Semaphore::new(capacity),
+        }
+    }
+}
+
+static PREDICT_BODY_BYTES: LazyLock<BodyBudget> = LazyLock::new(|| {
+    BodyBudget::new((4 * super::dispatch::max_window_bytes()).min(PREDICT_INFLIGHT_BODY_BYTES))
+});
 
 /// Predict bodies refused for want of budget, for `/health`.
 static PREDICT_BODY_REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -341,9 +354,9 @@ static PREDICT_BODY_REFUSALS: AtomicU64 = AtomicU64::new(0);
 pub struct PredictBodyBudgetHealth {
     /// [`PREDICT_BODY_LIMIT`]: the largest body read, then `413`.
     pub request_limit_bytes: u64,
-    /// [`PREDICT_INFLIGHT_BODY_BYTES`]: predict body bytes held at once.
+    /// Aggregate budget in bytes. A larger legal body can run alone.
     pub budget_bytes: u64,
-    /// Of those, how many are reserved now: arriving plus being parsed.
+    /// Bytes reserved for arriving, parsed, queued and executing inputs.
     pub in_flight_bytes: u64,
     /// Predict requests refused for want of budget since startup.
     pub refused_requests: u64,
@@ -351,7 +364,7 @@ pub struct PredictBodyBudgetHealth {
 
 pub(crate) fn predict_body_budget_health() -> PredictBodyBudgetHealth {
     budget_health(
-        PREDICT_BODY_BYTES.available_permits(),
+        PREDICT_BODY_BYTES.slots.available_permits(),
         PREDICT_BODY_REFUSALS.load(Relaxed),
     )
 }
@@ -359,8 +372,8 @@ pub(crate) fn predict_body_budget_health() -> PredictBodyBudgetHealth {
 fn budget_health(available: usize, refusals: u64) -> PredictBodyBudgetHealth {
     PredictBodyBudgetHealth {
         request_limit_bytes: PREDICT_BODY_LIMIT as u64,
-        budget_bytes: PREDICT_INFLIGHT_BODY_BYTES as u64,
-        in_flight_bytes: PREDICT_INFLIGHT_BODY_BYTES.saturating_sub(available) as u64,
+        budget_bytes: PREDICT_BODY_BYTES.capacity as u64,
+        in_flight_bytes: PREDICT_BODY_BYTES.capacity.saturating_sub(available) as u64,
         refused_requests: refusals,
     }
 }
@@ -481,22 +494,33 @@ struct BufferedMultipart {
     multipart: Multipart,
     body: axum::body::Bytes,
     boundary: Option<String>,
-    _reservation: BodyReservation,
+    reservation: BodyReservation,
 }
 
 /// One request's claim on [`PREDICT_INFLIGHT_BODY_BYTES`], returned on `Drop`.
 /// Always try-acquire, never wait, so two partial claims cannot deadlock.
 struct BodyReservation {
     /// A parameter so tests need not exhaust the process-wide budget.
-    budget: &'static tokio::sync::Semaphore,
+    budget: &'static BodyBudget,
     permit: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 
 impl BodyReservation {
-    fn new(budget: &'static tokio::sync::Semaphore) -> Self {
+    fn new(budget: &'static BodyBudget) -> Self {
         Self {
             budget,
             permit: None,
+        }
+    }
+
+    /// Hand off the charge to the work itself. A cancelled HTTP request
+    /// does not necessarily mean its dispatch window has stopped executing.
+    fn retain_for(self, inputs: &mut [WorkerInput]) {
+        if let Some(permit) = self.permit {
+            let permit = Arc::new(permit);
+            for input in inputs {
+                input._body_permit = Some(Arc::clone(&permit));
+            }
         }
     }
 
@@ -508,12 +532,15 @@ impl BodyReservation {
 
     /// Reserve up to `wanted` bytes, or say the budget is out; idempotent.
     fn reserve(&mut self, wanted: usize) -> Result<(), PredictBodyError> {
+        // A legal request larger than the aggregate budget owns it all.
+        // Never block a partial upload waiting for another partial upload.
+        let wanted = wanted.min(self.budget.capacity);
         let held = self.held();
         let Some(extra) = wanted.checked_sub(held).filter(|extra| *extra > 0) else {
             return Ok(());
         };
         let extra = u32::try_from(extra).unwrap_or(u32::MAX);
-        match self.budget.try_acquire_many(extra) {
+        match self.budget.slots.try_acquire_many(extra) {
             Ok(permit) => {
                 match &mut self.permit {
                     Some(existing) => existing.merge(permit),
@@ -526,8 +553,8 @@ impl BodyReservation {
                 tracing::warn!(
                     wanted,
                     held,
-                    budget_bytes = PREDICT_INFLIGHT_BODY_BYTES,
-                    available_bytes = self.budget.available_permits(),
+                    budget_bytes = self.budget.capacity,
+                    available_bytes = self.budget.slots.available_permits(),
                     refusals,
                     "refusing a predict body: this process is already holding its \
                      whole predict-body budget in memory. The batch was never \
@@ -598,7 +625,7 @@ impl IntoResponse for PredictBodyError {
                         message: Some(format!(
                             "the server is already holding its whole {} MiB predict-body \
                              budget; this batch was not read and was not attempted",
-                            PREDICT_INFLIGHT_BODY_BYTES / (1024 * 1024)
+                            PREDICT_BODY_BYTES.capacity / (1024 * 1024)
                         )),
                         ..Default::default()
                     },
@@ -617,7 +644,7 @@ impl IntoResponse for PredictBodyError {
 async fn collect_within(
     body: Body,
     limit: usize,
-    budget: &'static tokio::sync::Semaphore,
+    budget: &'static BodyBudget,
 ) -> Result<(axum::body::Bytes, BodyReservation), PredictBodyError> {
     use axum::body::HttpBody as _;
 
@@ -636,7 +663,7 @@ async fn collect_within(
         reservation.reserve(declared)?;
     }
     let mut body = std::pin::pin!(body);
-    let mut collected = Vec::new();
+    let mut collected = Vec::with_capacity(declared.unwrap_or(0) as usize);
     while let Some(frame) = body.frame().await {
         let frame = match frame {
             Ok(frame) => frame,
@@ -658,6 +685,12 @@ async fn collect_within(
         // A no-op when the declared length covered this.
         reservation.reserve(wanted.next_multiple_of(granule).min(limit))?;
         collected.extend_from_slice(&data);
+    }
+    // A chunked body is rounded up during transfer. Do not retain an
+    // entire granule for a tiny input while it waits on the worker.
+    if let Some(permit) = reservation.permit.as_mut() {
+        let unused = permit.num_permits().saturating_sub(collected.len());
+        drop(permit.split(unused));
     }
     Ok((axum::body::Bytes::from(collected), reservation))
 }
@@ -684,7 +717,7 @@ where
                 multipart,
                 body: bytes,
                 boundary,
-                _reservation: reservation,
+                reservation,
             })
             .map_err(|rejection| {
                 // No usable boundary: the header is what is wrong.
@@ -701,11 +734,18 @@ impl BufferedMultipart {
     /// not be read as a batch.
     async fn into_fields(
         mut self,
-    ) -> Result<(String, Vec<(Option<i64>, Vec<u8>)>), PredictBodyError> {
+    ) -> Result<
+        (
+            String,
+            Vec<(Option<i64>, axum::body::Bytes)>,
+            BodyReservation,
+        ),
+        PredictBodyError,
+    > {
         let mut data: Option<String> = None;
-        let mut files: Vec<(Option<i64>, Vec<u8>)> = Vec::new();
+        let mut files = Vec::new();
         loop {
-            let field = match self.multipart.next_field().await {
+            let mut field = match self.multipart.next_field().await {
                 Ok(Some(field)) => field,
                 Ok(None) => break,
                 Err(err) => return Err(self.classify("invalid multipart body", &err)),
@@ -722,17 +762,30 @@ impl BufferedMultipart {
                     let index = field
                         .file_name()
                         .and_then(|name| name.trim().trim_matches('"').parse::<i64>().ok());
-                    let bytes = match field.bytes().await {
-                        Ok(bytes) => bytes,
-                        Err(err) => return Err(self.classify("invalid file field", &err)),
-                    };
-                    files.push((index, bytes.to_vec()));
+                    // A buffered request arrives as one chunk. Field::bytes
+                    // copies it, whereas chunk() shares the parser's storage.
+                    let mut first = axum::body::Bytes::new();
+                    let mut joined = None;
+                    loop {
+                        match field.chunk().await {
+                            Ok(Some(bytes)) if first.is_empty() => first = bytes,
+                            Ok(Some(bytes)) => joined
+                                .get_or_insert_with(|| first.to_vec())
+                                .extend_from_slice(&bytes),
+                            Ok(None) => break,
+                            Err(err) => {
+                                drop(field);
+                                return Err(self.classify("invalid file field", &err));
+                            }
+                        }
+                    }
+                    files.push((index, joined.map_or(first, axum::body::Bytes::from)));
                 }
                 // FastAPI ignores unknown form fields; so do we.
                 _ => {}
             }
         }
-        data.map(|data| (data, files))
+        data.map(|data| (data, files, self.reservation))
             .ok_or(PredictBodyError::MissingData)
     }
 
@@ -848,8 +901,9 @@ fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
         (status = 503, description = "Temporarily refused, with a `Retry-After`. \
             `kind = \"body_budget_exhausted\"` means the server is already holding its \
             whole predict-body budget in memory, so this body was never read and its \
-            items were never attempted — re-submit it. `kind = \"load_cooldown\"` is the \
-            opposite case and must not be retried before `retry_at`.", body = InferenceErrorBody)
+            items were never attempted. `kind = \"model_unloaded\"` means an unload or \
+            shutdown refused this request before prediction began. Both can be retried. \
+            `kind = \"load_cooldown\"` must not be retried before `retry_at`.", body = InferenceErrorBody)
     )
 )]
 async fn predict(
@@ -858,11 +912,13 @@ async fn predict(
     Query(params): Query<PredictParams>,
     body: BufferedMultipart,
 ) -> Result<Response, ApiError> {
-    let (data, files) = match body.into_fields().await {
+    let (data, files, reservation) = match body.into_fields().await {
         Ok(fields) => fields,
         Err(failure) => return Ok(failure.into_response()),
     };
-    let inputs = parse_input_request(&data, files)?;
+    let mut inputs = parse_input_request(&data, files)?;
+    drop(data);
+    reservation.retain_for(&mut inputs);
 
     let full_id = format!("{group}/{inference_id}");
     tracing::debug!(
@@ -897,12 +953,37 @@ async fn predict(
 
 /// The response to a failed `ModelManager::predict`.
 fn predict_failure_response(err: anyhow::Error, full_id: &str) -> Result<Response, ApiError> {
+    // A worker can die during an unload. Only an explicit refusal before
+    // dispatch can prove it is safe to retry this request as a 503.
+    if err
+        .downcast_ref::<Unattempted>()
+        .is_some_and(|err| err.unloaded)
+    {
+        let mut response = structured_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            InferenceErrorFields {
+                kind: MODEL_UNLOADED_KIND.to_owned(),
+                message: Some("The model was unloaded before prediction began.".to_owned()),
+                model: Some(full_id.to_owned()),
+                ..Default::default()
+            },
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        return Ok(response);
+    }
     if let Some(response) = load_cooldown_response(&err) {
         return Ok(response);
     }
     let chain = format!("{err:#}");
-    tracing::error!(model = %full_id, error = %chain, "prediction failed");
-    match classify_predict_failure(&err, &chain, full_id) {
+    let failure = classify_predict_failure(&err, &chain, full_id);
+    // Each lost window already has a dispatcher or supervisor report.
+    // Fan-out to the waiting callers must not produce an ERROR per request.
+    if failure != PredictFailure::Unattempted {
+        tracing::error!(model = %full_id, error = %chain, "prediction failed");
+    }
+    match failure {
         PredictFailure::LoadFailed => Err(load_failure_error(&err, &chain)),
         PredictFailure::Unattempted => Ok(structured_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1233,13 +1314,13 @@ async fn health(State(state): State<Arc<InferioState>>) -> Json<HealthReport> {
 /// docs/inferio-transport.md, "Wire formats (Python parity)".
 fn parse_input_request(
     data: &str,
-    files: Vec<(Option<i64>, Vec<u8>)>,
+    files: Vec<(Option<i64>, axum::body::Bytes)>,
 ) -> Result<Vec<WorkerInput>, ApiError> {
-    let parsed: JsonValue = serde_json::from_str(data)
+    let mut parsed: JsonValue = serde_json::from_str(data)
         .map_err(|err| ApiError::bad_request(format!("invalid JSON in data field: {err}")))?;
-    let raw_inputs = match parsed.get("inputs") {
+    let raw_inputs = match parsed.get_mut("inputs") {
         None => Vec::new(),
-        Some(JsonValue::Array(items)) => items.clone(),
+        Some(JsonValue::Array(items)) => std::mem::take(items),
         Some(_) => return Err(ApiError::bad_request("inputs must be an array")),
     };
     let mut inputs: Vec<WorkerInput> = raw_inputs
@@ -1247,7 +1328,7 @@ fn parse_input_request(
         .map(|item| WorkerInput {
             // JSON null means "file-only input" (PredictionInput.data=None).
             data: if item.is_null() { None } else { Some(item) },
-            file: None,
+            ..WorkerInput::default()
         })
         .collect();
     if inputs.is_empty() {
@@ -1550,16 +1631,19 @@ mod tests {
     fn multipart_inputs_map_files_by_index() {
         let inputs = parse_input_request(
             r#"{"inputs": [{"a": 1}, null, "text"]}"#,
-            vec![(Some(0), b"f0".to_vec()), (Some(2), b"f2".to_vec())],
+            vec![
+                (Some(0), axum::body::Bytes::from_static(b"f0")),
+                (Some(2), axum::body::Bytes::from_static(b"f2")),
+            ],
         )
         .unwrap();
         assert_eq!(inputs.len(), 3);
         assert_eq!(inputs[0].data, Some(json!({"a": 1})));
-        assert_eq!(inputs[0].file, Some(b"f0".to_vec()));
+        assert_eq!(inputs[0].file, Some(axum::body::Bytes::from_static(b"f0")));
         assert_eq!(inputs[1].data, None, "JSON null -> data None");
         assert_eq!(inputs[1].file, None);
         assert_eq!(inputs[2].data, Some(json!("text")));
-        assert_eq!(inputs[2].file, Some(b"f2".to_vec()));
+        assert_eq!(inputs[2].file, Some(axum::body::Bytes::from_static(b"f2")));
 
         let none = "Invalid index None in Content-Disposition header";
         for (data, files, want) in [
@@ -1567,10 +1651,14 @@ mod tests {
             (r#"{}"#, vec![], "No inputs provided"),
             (
                 r#"{"inputs": [null]}"#,
-                vec![(Some(5), b"x".to_vec())],
+                vec![(Some(5), axum::body::Bytes::from_static(b"x"))],
                 "Invalid index 5 in Content-Disposition header",
             ),
-            (r#"{"inputs": [null]}"#, vec![(None, b"x".to_vec())], none),
+            (
+                r#"{"inputs": [null]}"#,
+                vec![(None, axum::body::Bytes::from_static(b"x"))],
+                none,
+            ),
         ] {
             let err = parse_input_request(data, files).unwrap_err();
             assert!(
@@ -1672,7 +1760,7 @@ metadata.description = "echo fixture"
             default_gpu_arch: Some(TEST_ARCH.to_owned()),
         });
         let app = Router::new().nest_service("/api/inference", router(Arc::clone(&state)));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::inferio_client::tests::loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -1696,7 +1784,12 @@ metadata.description = "echo fixture"
                 .expect("predict")
         };
         let file = |bytes: &[u8]| {
-            InferenceInput::new(JsonValue::Null, Some(InferenceFile::Bytes(bytes.to_vec())))
+            InferenceInput::new(
+                JsonValue::Null,
+                Some(InferenceFile::Bytes(axum::body::Bytes::copy_from_slice(
+                    bytes,
+                ))),
+            )
         };
 
         let metadata = client.get_metadata().await.expect("metadata");
@@ -1922,11 +2015,31 @@ metadata.description = "echo fixture"
         }
     }
 
+    #[tokio::test]
+    async fn only_an_explicit_unload_before_dispatch_returns_a_retryable_503() {
+        let model = "clip/model-a";
+        let message = "model clip/model-a was unloaded";
+        let response = predict_failure_response(Unattempted::unloaded(message), model).unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["detail"]["kind"], MODEL_UNLOADED_KIND);
+        assert_eq!(data["detail"]["model"], model);
+
+        // A crash carrying the same text cannot be reclassified as a safe
+        // pre-dispatch refusal by inspecting its message or manager state.
+        let response = predict_failure_response(Unattempted::error(message), model).unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    }
+
     /// The same six renderings carried to the JSON the extraction job reads,
     /// because that is where the re-queue decision is made: a shape that
     /// classified right but answered the wrong body would re-queue nothing.
     #[tokio::test]
     async fn every_shape_of_a_worker_death_reaches_the_job_as_worker_died() {
+        let (logs, _capture) = crate::test_utils::LogCounts::capture();
         let model = "clip/model-a";
         let status = StatusCode::INTERNAL_SERVER_ERROR;
         for rendering in death_renderings(model) {
@@ -1951,10 +2064,13 @@ metadata.description = "echo fixture"
             );
         }
 
+        assert_eq!(logs.at(tracing::Level::ERROR, "panoptikon"), 0);
+
         // The counterexample: an ordinary predict failure must stay a plain
         // error, or every failed item would be re-submitted for nothing.
         let ordinary = predict_failure_response(anyhow!("the model returned no outputs"), model);
         assert!(ordinary.is_err(), "an ordinary failure is not structured");
+        assert_eq!(logs.at(tracing::Level::ERROR, "panoptikon"), 1);
     }
 
     /// The 500 a failed load answers carries the load error, because the
@@ -1968,6 +2084,7 @@ metadata.description = "echo fixture"
             needs_mb: 31_752,
             room_mb: 31_159,
             refusal_duration: None,
+            failures: 0,
             host_ram: false,
         })
         .context(format!("failed to load model {model}"));
@@ -2198,15 +2315,15 @@ metadata.description = "batch size reporter"
         // The server side's one peer-movable memory bound: the constants an
         // operator needs to read a 503 against.
         let budget = &health.predict_body_budget;
-        assert_eq!(budget.budget_bytes, PREDICT_INFLIGHT_BODY_BYTES as u64);
+        assert_eq!(budget.budget_bytes, PREDICT_BODY_BYTES.capacity as u64);
         assert_eq!(budget.request_limit_bytes, PREDICT_BODY_LIMIT as u64);
         assert!(
-            budget.in_flight_bytes <= PREDICT_INFLIGHT_BODY_BYTES as u64,
+            budget.in_flight_bytes <= PREDICT_BODY_BYTES.capacity as u64,
             "a reservation is returned when its request is answered"
         );
 
         // Standalone (subcommand) mounting: bare /health, same handler.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::inferio_client::tests::loopback_listener().await;
         let standalone_url = format!("http://{}", listener.local_addr().unwrap());
         let standalone = standalone_router(Arc::clone(&state));
         tokio::spawn(async move {
@@ -2399,6 +2516,9 @@ metadata.cost.unit = "none"
             knee_rates: Vec::new(),
             ram: Default::default(),
             recovered_ram_limit: None,
+            intercept_mb: 0.0,
+            device_margin: None,
+            retired_ram_peaks: Default::default(),
             max_units_measured: 1024,
             local_samples: 12,
             ring: Vec::new(),
@@ -2585,6 +2705,62 @@ metadata.cost.unit = "none"
         );
     }
 
+    #[tokio::test]
+    async fn multipart_files_and_their_body_charge_follow_the_last_dispatch_clone() {
+        let body = concat!(
+            "--boundary\r\nContent-Disposition: form-data; name=\"data\"\r\n\r\n",
+            "{\"inputs\":[null,42]}\r\n",
+            "--boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"0\"\r\n\r\n",
+            "payload\r\n--boundary--\r\n"
+        );
+        let req = Request::builder()
+            .header(
+                header::CONTENT_TYPE,
+                "multipart/form-data; boundary=boundary",
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let multipart = BufferedMultipart::from_request(req, &()).await.unwrap();
+        let (data, files, reservation) = multipart.into_fields().await.unwrap();
+        assert_eq!(reservation.held(), body.len());
+        let storage = files[0].1.as_ptr();
+        let mut inputs = parse_input_request(&data, files).unwrap();
+        reservation.retain_for(&mut inputs);
+        let sent = inputs[0].clone();
+        drop(inputs);
+        assert_eq!(sent.file.as_ref().unwrap().as_ptr(), storage);
+        assert_eq!(sent.file.as_deref(), Some(&b"payload"[..]));
+        assert_eq!(sent._body_permit.unwrap().num_permits(), body.len());
+    }
+
+    #[tokio::test]
+    async fn a_large_body_can_run_alone_without_waiting_for_more_permits() {
+        let budget = Box::leak(Box::new(BodyBudget::new(64)));
+        let (_, reservation) = collect_within(Body::from(vec![7; 128]), 256, budget)
+            .await
+            .expect("one legal body larger than the aggregate cap runs alone");
+        let mut inputs = [WorkerInput::default(), WorkerInput::default()];
+        reservation.retain_for(&mut inputs);
+        let executing = inputs[1].clone();
+        drop(inputs);
+        assert_eq!(budget.slots.available_permits(), 0);
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            collect_within(Body::from("a"), 256, budget),
+        )
+        .await
+        .expect("concurrent uploads never wait for each other");
+        assert!(matches!(other, Err(PredictBodyError::Overloaded)));
+        drop(executing);
+        assert_eq!(budget.slots.available_permits(), 64);
+
+        // Chunked uploads reserve in steps, but retain only their actual size.
+        let body = Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>("abc")]));
+        let (_, held) = collect_within(body, 256, budget).await.unwrap();
+        assert_eq!(held.held(), 3);
+        assert_eq!(budget.slots.available_permits(), 61);
+    }
+
     /// The two bounds on a predict body, and the three answers they produce.
     ///
     /// **Per request**: a whole body that is too big is neither malformed nor
@@ -2644,12 +2820,11 @@ metadata.cost.unit = "none"
         );
 
         // Leaked for the `'static` a reservation outlives its request with.
-        let budget: &'static tokio::sync::Semaphore =
-            Box::leak(Box::new(tokio::sync::Semaphore::new(64)));
+        let budget: &'static BodyBudget = Box::leak(Box::new(BodyBudget::new(64)));
         let mut hog = BodyReservation::new(budget);
         hog.reserve(56)
             .expect("an empty budget admits a whole body");
-        assert_eq!(budget.available_permits(), 8);
+        assert_eq!(budget.slots.available_permits(), 8);
 
         // 8 bytes still fit; the ninth does not, and is refused rather than
         // waited on — this test would hang instead of failing if it waited.
@@ -2689,16 +2864,16 @@ metadata.cost.unit = "none"
         );
         drop(hog);
         assert_eq!(
-            budget.available_permits(),
+            budget.slots.available_permits(),
             64,
             "every reservation is returned by Drop, on every path"
         );
 
         // The report is the semaphore's own state, asserted on the mapping
         // because the real budget is shared with every other test here.
-        let health = budget_health(PREDICT_INFLIGHT_BODY_BYTES - 4096, 7);
+        let health = budget_health(PREDICT_BODY_BYTES.capacity - 4096, 7);
         let (budget_bytes, limit) = (
-            PREDICT_INFLIGHT_BODY_BYTES as u64,
+            PREDICT_BODY_BYTES.capacity as u64,
             PREDICT_BODY_LIMIT as u64,
         );
         assert_eq!(health.budget_bytes, budget_bytes);
@@ -2708,9 +2883,8 @@ metadata.cost.unit = "none"
         assert!(predict_body_budget_health().in_flight_bytes <= budget_bytes);
 
         // The shipped ceiling is the orchestrator's own frame wall, so a body
-        // it refuses could never have become a worker frame; and two maximal
-        // bodies fit the budget, so a maximal request is never refused for as
-        // long as another maximal one is in flight.
+        // it refuses could never have become a worker frame. At full size
+        // the budget still fits two maximal requests.
         assert_eq!(PREDICT_BODY_LIMIT, MAX_FRAME_BYTES);
         const { assert!(crate::inferio::worker::FRAME_INPUT_BYTES_BUDGET < PREDICT_BODY_LIMIT) };
         const { assert!(PREDICT_INFLIGHT_BODY_BYTES >= 2 * PREDICT_BODY_LIMIT) };

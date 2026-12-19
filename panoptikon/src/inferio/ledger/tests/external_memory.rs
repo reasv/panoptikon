@@ -1068,13 +1068,11 @@ fn a_panicking_probe_leaves_the_gpu_refreshable() {
             .expect("a runtime for one reservation");
         drop(runtime.block_on(ledger.reserve_load_for_test("g/a", item_cost(4), GPU, None)));
     };
-    // The panics are expected; silence the default hook's backtraces.
+    // The panics are expected; keep the stub's own off the test log.
     let quietly = |body: &dyn Fn()| {
-        let hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-        std::panic::set_hook(hook);
-        outcome
+        crate::test_utils::quiet_panics("the host memory probe panicked (probe stub)", || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+        })
     };
 
     let outcome = quietly(&|| reserve(&ledger));

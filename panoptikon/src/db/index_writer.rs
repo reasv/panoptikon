@@ -2387,6 +2387,131 @@ mod tests {
         assert_eq!(rows, 0);
     }
 
+    // `call_index_db_writer` resends a group when the writer drops its reply,
+    // which a writer that died after COMMIT also does. The resend must not
+    // write the group a second time: the `item_data` uniqueness turns every
+    // unit into an item error, and the per-item pass commits nothing.
+    #[tokio::test]
+    async fn a_resent_committed_group_writes_nothing_twice() {
+        let _test_env = test_data_dir();
+        let (index_db, job_id) = extraction_test_db(2).await;
+        let units = vec![
+            tag_unit(job_id, "sha0", &["cat"]),
+            tag_unit(job_id, "sha1", &["hat"]),
+        ];
+        write_group(&index_db, units.clone()).await;
+        let before = commits(&index_db);
+
+        let results = call_index_db_writer(&index_db, |reply| IndexDbWriterMessage::WriteOutputs {
+            units: units.clone(),
+            reply,
+        })
+        .await
+        .unwrap();
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+        assert_eq!(
+            commits(&index_db) - before,
+            0,
+            "the resend committed nothing"
+        );
+
+        let mut conn = crate::db::open_index_db_read_no_user_data(&index_db)
+            .await
+            .unwrap();
+        let (data, links): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM item_data), (SELECT COUNT(*) FROM tags_items)",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!((data, links), (2, 2), "one committed output per item");
+    }
+
+    // What a killed process leaves: a snapshot of the files, taken with one
+    // group committed (still in the WAL, since nothing checkpointed it) and the
+    // next one mid-transaction. Reopened, the committed group is all there,
+    // the open one is gone, and the next job's cleanup stamps the job
+    // `cancelled` with the file count of what it really committed.
+    #[tokio::test]
+    async fn a_crash_keeps_committed_groups_and_loses_only_the_open_one() {
+        let _test_env = test_data_dir();
+        let (index_db, job_id) = extraction_test_db(3).await;
+        write_group(
+            &index_db,
+            vec![
+                tag_unit(job_id, "sha0", &["cat"]),
+                tag_unit(job_id, "sha1", &["hat"]),
+            ],
+        )
+        .await;
+
+        // The group in flight when the process dies, holding the write lock.
+        let mut in_flight = open_index_db_write_no_user_data(&index_db).await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut in_flight)
+            .await
+            .unwrap();
+        let mut tags = TagIdCache::default();
+        write_output_unit(
+            &mut in_flight,
+            &mut tags,
+            &tag_unit(job_id, "sha2", &["bat"]),
+        )
+        .await
+        .unwrap();
+
+        let source = index_storage_paths_unchecked(&index_db);
+        let crashed = format!("{index_db}_crashed");
+        let target = index_storage_paths_unchecked(&crashed);
+        std::fs::create_dir_all(target.index_db_file.parent().unwrap()).unwrap();
+        let wal = |path: &std::path::Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push("-wal");
+            std::path::PathBuf::from(name)
+        };
+        assert!(
+            std::fs::metadata(wal(&source.index_db_file)).is_ok_and(|meta| meta.len() > 0),
+            "an empty WAL would leave recovery nothing to replay"
+        );
+        for (from, to) in [
+            (&source.index_db_file, &target.index_db_file),
+            (&source.storage_db_file, &target.storage_db_file),
+        ] {
+            std::fs::copy(from, to).unwrap();
+            if wal(from).exists() {
+                std::fs::copy(wal(from), wal(to)).unwrap();
+            }
+        }
+        sqlx::query("ROLLBACK")
+            .execute(&mut in_flight)
+            .await
+            .unwrap();
+
+        assert_eq!(tag_names_of(&crashed, "sha0").await, ["cat"]);
+        assert_eq!(tag_names_of(&crashed, "sha1").await, ["hat"]);
+        assert!(
+            tag_names_of(&crashed, "sha2").await.is_empty(),
+            "the open group did not survive"
+        );
+
+        call_index_db_writer(&crashed, |reply| {
+            IndexDbWriterMessage::RemoveIncompleteJobs { reply }
+        })
+        .await
+        .unwrap();
+        let mut conn = crate::db::open_index_db_read_no_user_data(&crashed)
+            .await
+            .unwrap();
+        let (images, outcome): (i64, String) =
+            sqlx::query_as("SELECT image_files, outcome FROM data_log WHERE job_id = ?")
+                .bind(job_id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(images, 2, "the history counts the committed group only");
+        assert_eq!(outcome, crate::db::job_failures::OUTCOME_CANCELLED);
+    }
+
     // A busy database is nobody's item's fault, so it must not open the
     // per-item pass: one retry of the whole group, then one error for every
     // item. The bound is two busy timeouts however deep the group is — a

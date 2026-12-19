@@ -31,71 +31,119 @@ pub(in crate::inferio) fn push_fit_sample(
     sample.delta_mb > previous
 }
 
-/// The host RAM a GPU replica books, from its samples: the Theil–Sen fixed
-/// part (0 until two sizes ran), plus per unit an upper estimate, since the
-/// per-unit cost varies with the input and this is a safety ceiling: the
-/// largest cost above the fixed part among batches within
-/// [`RATCHET_FACTOR`] of the largest, or the slope if higher. `None` with no
-/// sample, or a per-unit cost of 0: unknown, not free.
+/// Price each additional unit after the observed batch. The first
+/// batch can account for at most its retained bytes, and at most its own
+/// units at the new price. Only observations larger than it qualify.
+fn ram_growth(sample: FitSample, first_units: u64, first_kept_mb: u64) -> f64 {
+    let delta = sample.delta_mb as f64;
+    ((delta + first_kept_mb as f64) / sample.units as f64)
+        .min(delta / (sample.units - first_units) as f64)
+}
+
+/// Retain an expensive batch until a full ring's worth of clean, cheaper
+/// measurements contradict it. A peak can itself prevent another batch
+/// of that size fitting. A smaller batch counts only if even extending
+/// its whole growth to the old size would be cheaper. Never invent a
+/// replacement sample for a size that could not be reached.
+fn record_ram_peak(cal: &mut ModelCalibration, sample: FitSample, age: bool) -> bool {
+    if sample.units <= cal.ram_first_units || sample.delta_mb == 0 {
+        return false;
+    }
+    let mut changed = false;
+    if age {
+        let rate = ram_growth(sample, cal.ram_first_units, cal.ram_startup_mb);
+        cal.ram_samples.retain_mut(|held| {
+            if held.units < sample.units {
+                return true;
+            }
+            let more = (held.units - sample.units) as f64;
+            let projected = sample.delta_mb as f64 + more * rate;
+            if projected.ceil() >= held.delta_mb as f64 {
+                cal.ram_cheaper.remove(&held.units);
+                return true;
+            }
+            let cheaper = cal.ram_cheaper.entry(held.units).or_default();
+            cheaper.count += 1;
+            if held.units == sample.units {
+                cheaper.at_size_mb = cheaper.at_size_mb.max(sample.delta_mb);
+            }
+            if cheaper.count < FIT_RING {
+                return true;
+            }
+            changed = true;
+            cal.retired_ram_peaks.push_back(*held);
+            if cal.retired_ram_peaks.len() > FIT_RING {
+                cal.retired_ram_peaks.pop_front();
+            }
+            held.delta_mb = cheaper.at_size_mb;
+            cal.ram_cheaper.remove(&held.units);
+            held.delta_mb > 0
+        });
+    }
+    let oldest = cal.ram_samples.front().map(|sample| sample.units);
+    changed |= push_fit_sample(&mut cal.ram_samples, sample);
+    if let Some(size) = oldest
+        && !cal.ram_samples.iter().any(|sample| sample.units == size)
+    {
+        cal.ram_cheaper.remove(&size);
+    }
+    changed
+}
+
+/// Host RAM measured above the first batch's retained startup. That batch
+/// may have kept its own inputs as well. A later batch cannot show the
+/// whole cost until it exceeds the first batch's size.
 ///
-/// Samples are measured over a load level that includes what a replica's
-/// first batch (`first_units`) kept (`first_kept_mb`), which may be that
-/// batch's own memory rather than start-up. So batches no larger than it are
-/// left out, and with one size the per-unit cost is the lower of the kept
-/// memory priced as this batch's own and this batch's growth over the units
-/// beyond the first batch's. Both bound the cost only where it is the same
-/// for every input, so a one-size cost prices only item-capped windows. From
-/// two sizes the slope does not depend on what the first batch kept.
-///
-/// A fit from small batches can read part of the per-unit cost as fixed, so a
-/// batch past [`RamCost::fitted_reach`] books the whole growth per unit of
-/// the same batches instead.
+/// Keep the Theil–Sen fixed part and the highest price above it near the
+/// largest batch (within [`RATCHET_FACTOR`]). For extrapolation also price
+/// the entire growth at the largest size, allowing for first-batch reuse.
+/// Fitting a positive slope takes two sizes. Until then an item cap limits
+/// how many new inputs the provisional price can admit.
 pub(super) fn ram_cost(
     samples: &[FitSample],
     first_units: u64,
     first_kept_mb: u64,
 ) -> Option<RamCost> {
-    let samples: Vec<FitSample> = samples
+    let mut samples: Vec<FitSample> = samples
         .iter()
         .copied()
         .filter(|sample| sample.units > first_units)
         .collect();
-    let largest = samples
-        .iter()
-        .map(|sample| sample.units)
-        .max()
-        .filter(|units| *units > 0)?;
+    samples.sort_unstable_by_key(|sample| sample.units);
+    let largest = *samples.last()?;
     let fit = theil_sen(&samples);
     let fixed_mb = fit.map_or(0.0, |fit| fit.intercept_mb.max(0.0));
-    let near_largest = || {
-        samples
-            .iter()
-            .filter(|sample| sample.units.saturating_mul(RATCHET_FACTOR) >= largest)
-    };
-    let per_unit = near_largest()
+    let mb_per_unit = samples
+        .iter()
+        .filter(|sample| sample.units.saturating_mul(RATCHET_FACTOR) >= largest.units)
         .map(|sample| {
-            let over = sample.delta_mb as f64 - fixed_mb;
-            let per_unit = over / sample.units as f64;
             if fit.is_some() {
-                per_unit
+                (sample.delta_mb as f64 - fixed_mb) / sample.units as f64
             } else {
-                ((over + first_kept_mb as f64) / sample.units as f64)
-                    .min(over / (sample.units - first_units) as f64)
+                ram_growth(*sample, first_units, first_kept_mb)
             }
         })
-        .fold(0.0, f64::max);
-    let mb_per_unit = per_unit.max(fit.map_or(0.0, |fit| fit.slope_mb_per_unit));
-    let whole_per_unit = near_largest()
-        .map(|sample| sample.delta_mb as f64 / sample.units as f64)
-        .fold(0.0, f64::max);
+        .fold(fit.map_or(0.0, |fit| fit.slope_mb_per_unit), f64::max);
+    if mb_per_unit <= 0.0 {
+        return None;
+    }
+    let mut maximum = 0;
+    samples.retain(|sample| {
+        let higher = sample.delta_mb > maximum;
+        maximum = maximum.max(sample.delta_mb);
+        higher
+    });
     Some(RamCost {
         fixed_mb,
         mb_per_unit,
-        whole_mb_per_unit: whole_per_unit.max(mb_per_unit),
+        startup_mb: 0,
+        lower_bound: samples.into(),
+        slope_mb_per_unit: fit.map_or(0.0, |fit| fit.slope_mb_per_unit),
+        growth_mb_per_unit: ram_growth(largest, first_units, first_kept_mb),
+        largest_mb: largest.delta_mb,
         fitted: fit.is_some(),
-        measured_units: largest,
+        measured_units: largest.units,
     })
-    .filter(|cost| cost.mb_per_unit > 0.0)
 }
 
 /// The clamp reason for a non-memory kernel limit; it feeds the per-(model,
@@ -254,15 +302,16 @@ pub(super) fn update_shape_ceiling(
 
 impl VramLedger {
     /// Drain this worker's new telemetry into the ledger by watermark.
-    /// `window` is the settling window's grant; it gates the throughput ring,
+    /// `grant` identifies the settling window. It gates the throughput ring,
     /// `max_units_measured_here` and the contention tag (no window counts as
     /// busy). The cost fit and the anchor take every clean priced batch.
     pub(super) fn ingest_locked(
         state: &mut LedgerState,
         worker: WorkerId,
-        window: Option<GrantCharge>,
+        grant: Option<(u64, GrantCharge)>,
         window_failed: bool,
     ) -> Ingested {
+        let window = grant.map(|(_, charge)| charge);
         let Some(entry) = state.workers.get(&worker) else {
             return Ingested::default();
         };
@@ -279,7 +328,9 @@ impl VramLedger {
         // What the replica's first batch kept: start-up memory.
         let mut startup_mb: Option<u64> = None;
         let mut first_units = 0u64;
-        let mut ram_before = entry.ram_resident_mb();
+        // A live probe can land in the middle of this very batch.
+        // Only a completed batch can supply a prior RSS for the fit.
+        let mut ram_before = entry.ram_mb.or(ram_at_load).unwrap_or(0);
         let mut ram_base = entry.ram_base_mb;
 
         let (load, memory, samples, oldest_retained) = {
@@ -389,9 +440,6 @@ impl VramLedger {
         let pressure = window.is_some_and(|charge| charge.pressure != mps::MemoryPressure::Normal);
         let paging = window.is_some_and(|charge| charge.pressure.paging());
         let item_capped = window.is_some_and(|charge| charge.item_cap.is_some());
-        // The largest units per item an item-capped batch ran, if one ran,
-        // and whether a batch filled the cap.
-        let mut item_units: Option<u64> = None;
         let mut filled_cap = false;
         // Contention tag for the throughput samples and the collapse verdict. No
         // window counts as contended.
@@ -449,6 +497,12 @@ impl VramLedger {
         for sample in samples {
             new_watermark = new_watermark.max(sample.seq);
             let measurement = &sample.measurement;
+            if gpu == cpu::DEVICE_KEY
+                && let Some(entry) = state.workers.get_mut(&worker)
+            {
+                // A failed or unmeasured batch cannot establish reuse.
+                entry.cpu_burst = None;
+            }
             if let Some(retries) = measurement.alloc_retries {
                 alloc_retries = Some(alloc_retries.unwrap_or(0).saturating_add(retries));
             }
@@ -495,8 +549,14 @@ impl VramLedger {
                 entry.reserved_mb = Some(pool);
                 entry.reserved_seen_at = Some(sample.captured_at);
             }
-            // A GPU replica's resident set before this batch, and as the
-            // window left it.
+            // A worker can release buffers between batches. Its previous
+            // final RSS can then be above the entire new peak. Only a
+            // reading from *before* this batch can lower its own baseline.
+            let previous_after = ram_before;
+            if let Some(before) = measurement.rss_before_mb.filter(|_| ram_at_load.is_some()) {
+                ram_before = before;
+                ram_base = ram_base.map(|base| base.min(before));
+            }
             let (batch_ram_before, batch_ram_base) = (ram_before, ram_base);
             let mut first_batch = false;
             if let Some(rss) = measurement.rss_after_mb.filter(|_| ram_at_load.is_some()) {
@@ -520,11 +580,15 @@ impl VramLedger {
                     ram_at_load = ram_at_load.map(|at_load| at_load.max(level));
                     ram_base = Some(level);
                 }
+                // A single dip can rebound in the very next batch.
+                // Lower the charge only for a release that persisted
+                // between two completed batches and through the second.
+                // Keep using the actual RSS for pricing each sample.
+                if !first_batch && !window_failed && !measurement.oom {
+                    let confirmed = previous_after.max(ram_before).max(rss);
+                    ram_at_load = ram_at_load.map(|level| level.min(confirmed));
+                }
                 ram_before = rss;
-                // Below the baseline the replica released memory (load-time,
-                // or only for now): samples are measured from there on. Its
-                // resident growth stays measured over the load level, so a
-                // dip that comes back cannot inflate its own credit.
                 ram_base = ram_base.map(|base| base.min(rss));
             }
             // A collapse verdict counts only from a window with the GPU to
@@ -644,10 +708,6 @@ impl VramLedger {
                 });
             }
             if item_capped {
-                let per_item = units
-                    .unwrap_or(1)
-                    .div_ceil(measurement.items.filter(|items| *items > 0).unwrap_or(1));
-                item_units = Some(item_units.unwrap_or(0).max(per_item));
                 filled_cap |= window
                     .and_then(|charge| charge.item_cap)
                     .is_some_and(|cap| measurement.items.unwrap_or(0) >= u64::from(cap));
@@ -674,9 +734,22 @@ impl VramLedger {
                 && duration_ms > 0.0
                 && (units >= full_batch || measurement.next_over_budget)
             {
+                // A batch the next item would have pushed past the budget is,
+                // for the gain rule's sizes, a batch of that budget: with
+                // coarse items nothing nearer it can run, and `is_size`
+                // needs FULL_BATCH_RATIO of a size. Only one over half the
+                // budget counts so: a smaller one stays at its own size.
+                // The rate keeps the units that ran.
+                let at_budget = measurement.next_over_budget
+                    && window.is_some_and(|charge| units.saturating_mul(2) > charge.unit_budget);
                 throughput.push(ThroughputSample {
-                    units,
+                    units: if at_budget {
+                        units.max(full_batch)
+                    } else {
+                        units
+                    },
                     units_per_sec: units as f64 * 1000.0 / (duration_ms * wall_ratio),
+                    window: None,
                     occupants,
                     grew_pool,
                     warmup: warmup_window || ran_batches <= KNEE_WARMUP_BATCHES,
@@ -688,6 +761,28 @@ impl VramLedger {
                 (units, measurement.peak_allocated_mb, allocated_at_load)
             {
                 let delta_mb = peak.saturating_sub(at_load);
+                // A flat sampler reading is not evidence that the whole
+                // pool was live. A measured transient above the baseline is.
+                if gpu != cpu::DEVICE_KEY
+                    && let Some(before) = measurement.allocated_before_mb
+                    && peak > before
+                    && let Some(entry) = state.workers.get_mut(&worker)
+                {
+                    entry.live_device_growth_mb = before.saturating_sub(at_load);
+                }
+                if gpu == cpu::DEVICE_KEY
+                    && let (Some(before), Some(after)) =
+                        (measurement.allocated_before_mb, measurement.rss_after_mb)
+                    && peak > before.max(after)
+                    && units > 0
+                    && let Some(entry) = state.workers.get_mut(&worker)
+                {
+                    entry.cpu_burst = Some(CpuBurst {
+                        resident_mb: after,
+                        per_unit_mb: (peak - before.max(after)) as f64 / units as f64,
+                        already_resident: after <= before,
+                    });
+                }
                 // Metal samples live allocations. A fast batch can finish
                 // between ticks even when it grew the driver pool.
                 if delta_mb > 0 || !state.metal_allocator || gpu == cpu::DEVICE_KEY {
@@ -715,7 +810,17 @@ impl VramLedger {
             {
                 let allocated = peak_allocated.saturating_sub(allocated_base);
                 if allocated >= POOL_MARGIN_MIN_DELTA_MB {
-                    let reserved = peak_reserved.saturating_sub(reserved_base);
+                    // A release can return inactive blocks the load left
+                    // behind. Their regrowth is part of this batch's cost.
+                    // Never move the baseline up to include a warm pool.
+                    let baseline = if gpu == cpu::DEVICE_KEY {
+                        reserved_base
+                    } else {
+                        measurement
+                            .reserved_before_mb
+                            .map_or(reserved_base, |before| before.min(reserved_base))
+                    };
+                    let reserved = peak_reserved.saturating_sub(baseline);
                     margin_samples.push((units, reserved as f64 / allocated as f64));
                 }
             }
@@ -729,7 +834,11 @@ impl VramLedger {
             entry.ram_base_mb = ram_base;
             entry.ram_at_load_mb = ram_at_load;
             entry.ram_started = ram_started;
-            Self::shift_free_locked(state, cpu::DEVICE_KEY, before, rss, at);
+            if at >= entry.ram_seen_at {
+                entry.ram_live_mb = None;
+                entry.ram_seen_at = at;
+                Self::shift_free_locked(state, cpu::DEVICE_KEY, before, rss, at);
+            }
         }
         // The response-level reading last: it is taken after the final batch.
         if let Some(stamped) = memory {
@@ -820,15 +929,16 @@ impl VramLedger {
             entry.fit_watermark = new_watermark;
             entry.settled_windows = entry.settled_windows.saturating_add(1);
             entry.ran_batches = ran_batches;
-            // Doubled after a batch that filled it. It ends once it would
-            // hold a seed batch: from there the unit budget bounds the batch
-            // as it does for any replica.
-            if let Some(item_units) = item_units.filter(|_| filled_cap) {
-                let seed_items = entry.seed_units.div_ceil(item_units.max(1));
-                entry.item_cap = entry
-                    .item_cap
-                    .map(|cap| cap.saturating_mul(2))
-                    .filter(|cap| u64::from(*cap) < seed_items);
+            // Reaching the seed says nothing about the cost. The next
+            // grant still needs an item cap until there is a measured
+            // price, even when the previous inputs used no extra RAM.
+            if filled_cap {
+                entry.item_cap = entry.item_cap.map(|cap| cap.saturating_mul(2));
+            }
+            // A RAM-bound batch can show that a larger batch fits in
+            // retained memory without setting a GPU throughput anchor.
+            if ram_started && !window_failed && !negative && host_oom_items.is_none() {
+                entry.ram_ran_units = entry.ram_ran_units.max(ran_wider_uncut);
             }
             // A window reporting zero retries is kept: the starvation trigger
             // tells it apart from no report.
@@ -874,6 +984,53 @@ impl VramLedger {
                 previous_age_secs: change.previous_age_secs,
             })
         });
+        // A stale local intercept can leave a new process unable to
+        // measure a second size. The high-water ring can never correct
+        // itself then. Relearn only on a device-priced floor, before any
+        // wider measurement here, when repeated positive measurements
+        // contradict the entire stored ring by at least fourfold.
+        if gpu != cpu::DEVICE_KEY
+            && !pressure
+            && !negative
+            && !window_failed
+            && !saw_oom
+            && host_oom_items.is_none()
+            && !item_capped
+            && !ram_bound
+            && !queue_bound
+            && window.is_some_and(|grant| {
+                grant.unit_budget == 1 && grant.room_bound && grant.squeezed && grant.room > 0
+            })
+            && !cal.anchor_measured_here
+            && cal.max_units_measured_here <= 1
+            && cal.persisted.is_some()
+            && cal.fit_is_local
+            && cal.samples.len() >= MIN_FIT_SAMPLES
+            && fit_samples.len() >= 2
+            && fit_samples
+                .iter()
+                .all(|sample| sample.units == 1 && sample.delta_mb > 0)
+            && let Some(peak) = fit_samples.iter().map(|sample| sample.delta_mb).max()
+            && cal
+                .fit
+                .is_some_and(|fit| fit.intercept_mb > 4.0 * peak as f64)
+            && cal
+                .samples
+                .iter()
+                .all(|sample| sample.delta_mb > peak.saturating_mul(4))
+        {
+            cal.samples.clear();
+            cal.fit = None;
+            cal.fit_is_local = false;
+            cal.local_samples = 0;
+            // The ordinary ratchet now limits growth to 1 -> 2 -> 4.
+            cal.max_units_measured = 1;
+            tracing::debug!(
+                model = %ceiling_identity.0,
+                gpu = %ceiling_identity.1,
+                "relearning a stored fixed price contradicted at the one-unit floor"
+            );
+        }
         // A one-off startup allocation can pin the very first size forever.
         // Only reprice it on the next clean window, with repeated same-size
         // evidence, a retained pool covering the peak and no existing fit.
@@ -909,9 +1066,21 @@ impl VramLedger {
             cal.ram_startup_mb = cal.ram_startup_mb.max(startup);
             cal.ram_first_units = cal.ram_first_units.max(first_units);
         }
-        if !ram_samples.is_empty() {
+        // A sibling's first batch can change the baseline or exclude
+        // sizes that used to count even if it supplies no new peak.
+        let age_ram = !window_failed
+            && !negative
+            && !saw_oom
+            && host_oom_items.is_none()
+            && cal.host_backoff.is_none()
+            && cal.death_cap_units.is_none();
+        if !age_ram {
+            cal.ram_cheaper.clear();
+        }
+        if startup_mb.is_some() || !ram_samples.is_empty() {
             for sample in ram_samples {
-                cal.ram_store_due |= push_fit_sample(&mut cal.ram_samples, sample);
+                let changed = record_ram_peak(cal, sample, age_ram);
+                cal.ram_store_due |= changed;
             }
             cal.ram_cost = ram_cost(
                 cal.ram_samples.make_contiguous(),
@@ -931,6 +1100,27 @@ impl VramLedger {
         }
         // The ratchet counts local clean priced batches.
         let clean_window = !window_failed && !saw_oom && host_oom_items.is_none();
+        // More room or a cheaper fit can safely admit the failed size
+        // again. Only an actual clean batch, never merely a larger grant,
+        // discharges the correction on this device.
+        if clean_window
+            && !negative
+            && !pressure
+            && window.is_some()
+            && let Some(event) = cal.device_margin
+            && event.failed_units > 1
+            && anchor >= event.failed_units
+        {
+            cal.oom_margin_steps = 0;
+            cal.device_margin = Some(DeviceMargin::changed(Some(event), 0, 0.0));
+            tracing::debug!(
+                model = %ceiling_identity.0,
+                gpu = %ceiling_identity.1,
+                measured_units = anchor,
+                failed_at_units = event.failed_units,
+                "cleared the GPU pool correction after a clean batch at the failed size"
+            );
+        }
         let reached_anchor = anchor > 0 && anchor >= cal.max_units_measured;
         if reached_anchor {
             cal.max_units_measured = anchor;
@@ -951,7 +1141,17 @@ impl VramLedger {
         {
             cal.max_units_measured_here = anchor;
         }
-        for sample in throughput {
+        let measured = grant
+            .filter(|_| {
+                clean_window && !negative && ran_full && !queue_bound && !byte_bound && !ram_bound
+            })
+            .map(|(grant, charge)| RateWindow {
+                grant,
+                through: state.next_id,
+                budget: charge.unit_budget,
+            });
+        for mut sample in throughput {
+            sample.window = measured;
             cal.throughput.push_back(sample);
             while cal.throughput.len() > KNEE_RING {
                 cal.throughput.pop_front();
@@ -981,7 +1181,7 @@ impl VramLedger {
         }
     }
 
-    pub(super) fn refit_locked(state: &mut LedgerState, worker: WorkerId) {
+    pub(super) fn refit_locked(state: &mut LedgerState, worker: WorkerId, uncapped: bool) {
         let Some(entry) = state.workers.get(&worker) else {
             return;
         };
@@ -991,6 +1191,20 @@ impl VramLedger {
         };
         let samples: Vec<FitSample> = cal.samples.iter().copied().collect();
         let previous = cal.fit;
+        // The host RAM guard opens at one item and doubles. A fit of
+        // just those tiny windows can extrapolate their startup cost
+        // across a much wider GPU opening. Keep the borrowed fit for
+        // that opening, then include its local measurement as usual.
+        if !uncapped
+            && previous.is_some()
+            && !cal.fit_is_local
+            && samples.len() < 5
+            && samples
+                .iter()
+                .all(|sample| sample.units < cal.max_units_measured)
+        {
+            return;
+        }
         let Some(mut fit) = robust_fit(&samples) else {
             return;
         };

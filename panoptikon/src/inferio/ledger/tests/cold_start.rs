@@ -142,6 +142,18 @@ struct Run {
 /// `windows` rounds under a full queue: each replica in turn settles its
 /// window and asks again while the others hold theirs.
 fn run(ledger: &Arc<VramLedger>, replicas: &mut [Cold], headroom: u64, windows: usize) -> Run {
+    run_reporting(ledger, replicas, headroom, windows, |_, _| {})
+}
+
+/// [`run`], with `report` called after each settle, before the replica asks
+/// again.
+fn run_reporting(
+    ledger: &Arc<VramLedger>,
+    replicas: &mut [Cold],
+    headroom: u64,
+    windows: usize,
+    report: impl Fn(&Arc<VramLedger>, &[Cold]),
+) -> Run {
     let mut fitted = vec![None; replicas.len()];
     let mut over = Vec::new();
     let units = (1..=windows)
@@ -150,6 +162,7 @@ fn run(ledger: &Arc<VramLedger>, replicas: &mut [Cold], headroom: u64, windows: 
             let budgets = (0..replicas.len())
                 .map(|index| {
                     replicas[index].settle();
+                    report(ledger, replicas);
                     if fitted[index].is_none() && replicas[index].fitted(ledger) {
                         fitted[index] = Some(window);
                     }
@@ -238,15 +251,48 @@ fn cpu_host(count: u64, headroom: u64, percent: u64) -> (Arc<VramLedger>, Vec<Co
     (ledger, replicas)
 }
 
+const UNIFIED_RAM_MB: u64 = 16_384;
+const UNIFIED_BASE_MB: u64 = 2500;
+
+/// The readings a 16 GB Mac pair takes after a settle, while no other
+/// replica's batch runs: the RAM left after both bases and every pool the
+/// replicas keep, from the host probe, the CPU device and the MPS replica's
+/// frame, which also carries its pool.
+fn mac_frames(ledger: &Arc<VramLedger>, replicas: &[Cold]) {
+    let pools: u64 = replicas.iter().map(|cold| cold.pool_mb).sum();
+    let available = UNIFIED_RAM_MB - 2 * UNIFIED_BASE_MB - pools;
+    ledger.install_probe_stub(Some(vec![GpuMemory {
+        uuid: MPS_GPU.to_owned(),
+        total_mb: UNIFIED_RAM_MB,
+        free_mb: available,
+        gtt: None,
+    }]));
+    ledger.record_free_for_test(cpu::DEVICE_KEY, available);
+    let mps = replicas
+        .iter()
+        .find(|cold| cold.device == MPS_GPU)
+        .expect("an MPS replica");
+    mps.handle.lock().unwrap().memory = Some(Timestamped::now(MemorySample {
+        free_mb: Some(available.min(UNIFIED_RAM_MB / 4 * 3)),
+        total_mb: Some(UNIFIED_RAM_MB / 4 * 3),
+        free_source: Some("mps".to_owned()),
+        reserved_mb: Some(mps.pool_mb),
+        allocated_mb: Some(0),
+        ram_total_mb: Some(UNIFIED_RAM_MB),
+        ram_available_mb: Some(available),
+        gtt_free_mb: None,
+    }));
+}
+
 /// A 16 GB Mac (recommended max 12 288 MiB), or a 16 GB APU host (512 MiB
 /// carve-out, 16 GiB of GTT), with a cold GPU replica whose pool is
 /// `pool_ratio` times its tensors and a cold CPU replica, 2500 MiB of base
 /// each, and the RAM room of the pair: the carve-out (APU only) and RAM, less
 /// the RAM floor and both bases.
 fn unified_pair(apu: bool, pool_ratio: f64) -> (Arc<VramLedger>, Vec<Cold>, u64) {
-    const RAM_MB: u64 = 16_384;
+    const RAM_MB: u64 = UNIFIED_RAM_MB;
     const RECOMMENDED_MAX_MB: u64 = RAM_MB / 4 * 3;
-    const BASE_MB: u64 = 2500;
+    const BASE_MB: u64 = UNIFIED_BASE_MB;
     const CARVEOUT_MB: u64 = 512;
     let (inventory, gpu, gpu_handle) = if apu {
         let total_mb = CARVEOUT_MB + RAM_MB;
@@ -468,7 +514,11 @@ fn a_cold_gpu_and_cpu_replica_on_a_16_gb_unified_host_are_priced_at_the_measured
     ];
     for (apu, pool_ratio, units) in cases {
         let (ledger, mut replicas, room) = unified_pair(apu, pool_ratio);
-        let ran = run(&ledger, &mut replicas, room, 4);
+        let ran = if apu {
+            run(&ledger, &mut replicas, room, 4)
+        } else {
+            run_reporting(&ledger, &mut replicas, room, 4, mac_frames)
+        };
         let label = format!("APU {apu}, pool ratio {pool_ratio}");
         assert_eq!(ran.units, units, "{label}");
         assert_eq!(ran.fitted, [Some(4), Some(4)], "{label}");
@@ -490,7 +540,7 @@ fn the_cold_metal_pool_and_a_cpu_job_fit_together_in_either_order() {
         if !gpu_first {
             replicas.reverse();
         }
-        let ran = run(&ledger, &mut replicas, room, 5);
+        let ran = run_reporting(&ledger, &mut replicas, room, 5, mac_frames);
         assert!(
             ran.over.iter().all(|over| *over <= 0),
             "gpu first {gpu_first}: {ran:?}"
@@ -546,17 +596,13 @@ fn a_joiner_beside_busy_fitted_replicas_fits_once_its_cost_is_measured() {
 /// replica ramps or, where nothing is left to grow into, runs a unit fewer
 /// for two windows, and is fitted. Once fitted, what it kept is priced once
 /// per batch, so its windows take nothing more past the headroom. The
-/// exception is a replica that has measured one unit only and has no room
-/// for a second.
+/// model that measured one unit only is covered separately below.
 #[test]
 fn memory_a_first_batch_takes_once_is_not_priced_per_unit() {
     // (headroom, kept MiB, first batch only MiB, MiB per seed batch, first
     // window, its units per window, the window it is fitted for)
     type Case = (u64, u64, u64, u64, u64, [u64; 6], Option<usize>);
-    let cases: [Case; 6] = [
-        // Known limit: one unit is all it has measured, the neighbour
-        // leaves no room for a second, and none runs outside a reservation.
-        (20_000, 8900, 0, 720, 1, [1; 6], None),
+    let cases: [Case; 5] = [
         (
             20_000,
             8900,
@@ -604,4 +650,68 @@ fn memory_a_first_batch_takes_once_is_not_priced_per_unit() {
             "{case:?}"
         );
     }
+}
+
+/// The neighbour that asks first used to take 27 units every time,
+/// leaving only 122 MiB and trapping the second replica at one size.
+#[test]
+fn a_single_measured_unit_beside_a_busy_neighbour_can_reach_a_fit() {
+    let ledger = ledger(24_000, no_margin());
+    let neighbour = Cold::on_gpu(&ledger, "g/b", 2000, 8, 100);
+    let cold = Cold {
+        kept_mb: 8900,
+        allocated_mb: 720,
+        first_window: 1,
+        ..Cold::on_gpu(&ledger, "g/a", 2000, 8, 100)
+    };
+    ledger.record_free_for_test(GPU, 20_000);
+    let ran = run(&ledger, &mut [neighbour, cold], 20_000, 6);
+    assert_eq!(ran.units[0], [8, 1]);
+    assert!(ran.fitted.iter().all(Option::is_some), "{:?}", ran.units);
+    assert!(ran.over.iter().all(|over| *over <= 0), "{:?}", ran.over);
+}
+
+/// Three tiny initial windows are enough for a positive but biased
+/// Theil–Sen slope. The first transient must not make the next growth
+/// step look affordable just because the most recent batch was small.
+#[test]
+fn one_time_gpu_startup_does_not_buy_a_batch_larger_than_the_room() {
+    const ROOM: u64 = 2180;
+    let ledger = ledger(1000 + ROOM, no_margin());
+    let handle = loaded(Some(1000), Some(0));
+    let replica = register_item_worker(&ledger, "g/a", 1, &handle).unwrap();
+    let mut pool = 0;
+    let mut failed = Vec::new();
+    let mut sizes = Vec::new();
+    for window in 0..30 {
+        ledger.record_free_for_test(GPU, ROOM - pool);
+        let token = replica.request_grant(u64::MAX, None, 1, 0).unwrap();
+        let units = token.grant().unit_budget;
+        let need = units * 200 + if window == 0 { 150 } else { 0 };
+        sizes.push(units);
+        if need > ROOM {
+            failed.push(units);
+            token.finish(WindowOutcome::Responded {
+                oom: Some(ErrorFrameOom::Marker),
+            });
+            continue;
+        }
+        let before = pool;
+        pool = pool.max(need);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                reserved_after_mb: Some(pool),
+                allocated_before_mb: Some(0),
+                peak_allocated_mb: Some(need),
+                ..measurement(units, before, pool)
+            }]);
+        token.finish(WindowOutcome::Responded { oom: None });
+        replica.earn_next_size();
+    }
+    assert!(failed.is_empty(), "failed at {failed:?} in {sizes:?}");
+    let fit = ledger.calibration_state("g/a", GPU).unwrap().fit.unwrap();
+    assert!((fit.slope_mb_per_unit - 200.0).abs() <= 20.0, "{fit:?}");
+    assert!(sizes.contains(&10), "the room fits ten units: {sizes:?}");
 }

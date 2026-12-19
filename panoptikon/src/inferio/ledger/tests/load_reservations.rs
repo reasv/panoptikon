@@ -52,6 +52,52 @@ fn oom_at_floor(
     verdict
 }
 
+/// A manager can hold the remaining per-replica guards during the whole
+/// admission loop. Replacing one estimate must not touch the others.
+#[tokio::test]
+async fn registration_replaces_just_its_own_load_claim_on_both_devices() {
+    let ledger = VramLedger::for_test(
+        &[(GPU, "TEST", 16_000), (cpu::DEVICE_KEY, "CPU", CPU_RAM_MB)],
+        no_margin(),
+    );
+    ledger.record_free_for_test(cpu::DEVICE_KEY, 48_000);
+    let mut first = ledger
+        .reserve_load_for_test("g/a", item_cost(4), GPU, None)
+        .await
+        .unwrap();
+    let second = ledger
+        .reserve_load_for_test("g/a", item_cost(4), GPU, None)
+        .await
+        .unwrap();
+    let counts = || {
+        let state = ledger.lock();
+        [GPU, cpu::DEVICE_KEY].map(|key| state.gpus[key].load_reservations.len())
+    };
+    assert_eq!(counts(), [2, 2]);
+    let handle = loaded(Some(1234), Some(0));
+    handle
+        .lock()
+        .unwrap()
+        .load
+        .as_mut()
+        .unwrap()
+        .value
+        .rss_at_load_mb = Some(2500);
+    let _admission = ledger
+        .register_loaded_worker("g/a", item_cost(4), &handle, Some(GPU), Some(&mut first))
+        .unwrap();
+    assert_eq!(counts(), [1, 1]);
+    assert_eq!(
+        ledger.headroom_mb(GPU),
+        16_000 - CONSERVATIVE_BASE_MB - 1234
+    );
+    drop(first);
+    assert_eq!(counts(), [1, 1]);
+    drop(second);
+    assert_eq!(counts(), [0, 0]);
+    assert_eq!(ledger.headroom_mb(GPU), 16_000 - 1234);
+}
+
 /// A load reservation is charged from load-start and released on drop, at
 /// the base this run measured for the same (model, GPU) once there is one.
 #[tokio::test]

@@ -17,6 +17,6 @@ pub(super) async fn build_md5_image_inputs(
 
     Ok(vec![InferenceInput::new(
         json!({"md5": item.md5}),
-        frame.map(InferenceFile::Bytes),
+        frame.map(|bytes| InferenceFile::Bytes(bytes.into())),
     )])
 }

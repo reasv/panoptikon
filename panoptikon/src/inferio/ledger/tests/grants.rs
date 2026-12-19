@@ -95,6 +95,38 @@ fn a_grant_states_the_models_pixel_canvas() {
     assert_eq!(canvas_log_field(token.grant().canvas_pixels), "none");
 }
 
+/// A trial with an established fit meets an external allocation between
+/// windows. There is no pool credit, so only free MiB above the reserve
+/// can fund the next doubling.
+#[test]
+fn a_fitted_trial_leaves_the_configured_external_reserve() {
+    let ledger = ledger(21_000, user_margin(0.10));
+    let handle = loaded(Some(1_000), Some(0));
+    let model = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    push_memory(&handle, 20_000, 0);
+    for size in [4, 4, 8, 16, 32, 64] {
+        assert_eq!(ramp_window(&handle, &model, &MINILM_M3_MAX), size);
+    }
+    assert_eq!(ledger.trial_for_test("g/a", GPU).0, Some(128));
+    push_memory(&handle, 2_600, 0);
+    ledger.ingest_all_for_test();
+    let gpu = &ledger.health()[0];
+    assert!(gpu.workers[0].fit.is_some());
+    assert_eq!((gpu.external_mb, gpu.reserve_mb), (17_400, 1_740));
+    assert_eq!(gpu.headroom_mb, 860);
+    let trial = model.request_grant(u64::MAX, None, 1, 0).unwrap();
+    let grant = trial.grant();
+    assert!(
+        grant.squeezed && (2..128).contains(&grant.unit_budget),
+        "{grant:?}"
+    );
+    assert_eq!(grant.device_reserve_mb, 1_740);
+    assert!(grant.mb > 0 && grant.mb + grant.device_reserve_mb <= 2_600);
+    assert_eq!(ledger.headroom_mb(GPU), 860 - grant.mb);
+    drop(trial);
+    assert_eq!(ledger.headroom_mb(GPU), 860);
+}
+
 /// The whole formula block on one worker and one GPU.
 #[test]
 fn formula_block_external_limit_headroom() {
@@ -358,6 +390,8 @@ fn an_unconfirmed_fit_is_priced_under_a_widened_margin() {
                 knee_trials: Default::default(),
                 knee_rates: Vec::new(),
                 ram: Default::default(),
+                intercept_mb: 0.0,
+                device_margins: Default::default(),
                 local: true,
                 fit_is_local: false,
                 exact_torch: true,
@@ -451,8 +485,8 @@ fn the_reserve_is_capped_only_under_an_unset_margin() {
     // (label, budget, free reading, external, reserve, rule, headroom left)
     for (label, budget, free_mb, external, reserve, rule, priced) in [
         (
-            "the fraction would have withheld 8 889 MiB: the regime where \
-             `external × 1.1` used to reach the total and leave a limit of 0",
+            "the fraction would withhold 8 889 MiB: the regime where an \
+             uncapped `external × 1.1` reaches the total and leaves a limit of 0",
             VramBudget::default(),
             8_000,
             88_887,
@@ -923,6 +957,52 @@ fn a_zero_share_grants_zero_mb_and_admits_one_unit() {
     );
 }
 
+/// A grant in flight can account for the entire shortage. Let it settle
+/// before running a blind single input, with no second claim while waiting.
+#[tokio::test(start_paused = true)]
+async fn a_device_floor_can_wait_for_a_neighbours_unspent_grant() {
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(ProfileSeed {
+            slope_mb_per_unit: 800.0,
+            ..seeded_anchor(4, true)
+        }),
+        ..FakeProfiles::default()
+    });
+    let ledger = ledger_with(6000, no_margin(), &profiles);
+    let holder = loaded(Some(1000), Some(0));
+    let handle = loaded(Some(1000), Some(0));
+    let first = register_item_worker(&ledger, "g/a", 4, &holder).unwrap();
+    let second = register_item_worker(&ledger, "g/b", 4, &handle).unwrap();
+    push_memory(&holder, 4000, 0);
+    push_memory(&handle, 4000, 0);
+    ledger.ingest_all_for_test();
+    let window = |a: &Admission| a.request_grant(u64::MAX, None, 1, 0).unwrap();
+    let held = window(&first);
+    assert_eq!(held.grant().mb, 4000);
+    let waiting = window(&second);
+    assert_eq!(ledger.health()[0].grants_outstanding, 1);
+    assert!(waiting.wait_for_room(|| true).await.is_err());
+    assert_eq!(
+        ledger.lock().workers[&second.worker_id()].pending_requests,
+        0
+    );
+
+    // A very slow or hung neighbour cannot freeze the whole device.
+    let retry = window(&second).wait_for_room(|| false).await.unwrap();
+    assert_eq!((retry.grant().mb, retry.grant().unit_budget), (0, 1));
+    assert_eq!(ledger.health()[0].grants_outstanding, 2);
+    drop(retry);
+
+    let waiting = window(&second);
+    assert_eq!(ledger.health()[0].grants_outstanding, 1);
+    drop(held);
+    let funded = waiting.wait_for_room(|| false).await.unwrap();
+    assert_eq!((funded.grant().mb, funded.grant().unit_budget), (4000, 4));
+    assert_eq!(ledger.health()[0].grants_outstanding, 1);
+    drop(funded);
+    assert_eq!(ledger.health()[0].grants_outstanding, 0);
+}
+
 /// A window's own requests stop counting as demand when it settles.
 #[test]
 fn a_settled_window_retires_its_own_demand() {
@@ -1277,4 +1357,105 @@ async fn the_credit_does_not_reach_past_a_load_reservation() {
     );
     drop(token);
     drop(reservation);
+}
+
+/// A replica held at working size `knee`, with `trial` in progress or, with
+/// `None`, memory having granted nothing above `knee` (`room_cut`), priced at
+/// 125 MiB a unit (100 under the default pool margin) on a card with
+/// `free_mb` free and no external use, beside an idle replica holding
+/// `idle_pool_mb` of pool.
+fn held_at(
+    knee: u64,
+    trial: Option<Trial>,
+    free_mb: u64,
+    idle_pool_mb: u64,
+) -> (Arc<VramLedger>, Admission, Admission) {
+    let ledger = ledger(2000 + idle_pool_mb + free_mb, no_margin());
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 64, &handle).unwrap();
+    admission.note_remaining_items(Some(u64::MAX));
+    let idle = loaded(Some(1000), Some(0));
+    let neighbour = register_item_worker(&ledger, "g/idle", 4, &idle).unwrap();
+    push_memory(&handle, free_mb, 0);
+    push_memory(&idle, free_mb, idle_pool_mb);
+    ledger.ingest_all_for_test();
+    ledger.install_fit_for_test(
+        "g/a",
+        GPU,
+        FitSnapshot {
+            slope_mb_per_unit: 100.0,
+            intercept_mb: 0.0,
+            residual_mb: 0.0,
+            samples: 20,
+            version: 1,
+        },
+    );
+    {
+        let mut state = ledger.lock();
+        let cal = state
+            .calibration
+            .get_mut(&("g/a".to_owned(), GPU.to_owned()))
+            .expect("calibrated");
+        cal.knee_units = Some(knee);
+        cal.knee_is_local = true;
+        cal.max_units_measured = knee.saturating_mul(4);
+        cal.throughput.extend(rate(knee, 100.0, 3));
+        cal.room_cut = trial.is_none();
+        cal.trial = trial;
+    }
+    ledger.record_free_for_test(GPU, free_mb);
+    (ledger, admission, neighbour)
+}
+
+/// Only a trial's look-ahead is run in full or not at all. A window of a
+/// trial that looked ahead and has turned to its smaller side runs, at its
+/// fastest size, what memory grants; the look-ahead itself runs the working
+/// size.
+#[test]
+fn only_the_look_ahead_is_cut_to_the_working_size() {
+    let look_ahead = Trial {
+        up: Some(256),
+        run: 256,
+        looks_ahead: true,
+        ..Trial::start(128, false)
+    };
+    let turned = Trial {
+        up: None,
+        best: (256, 128),
+        ..look_ahead
+    };
+    // 25 000 MiB at 125 a unit: 200 units, short of the 256 asked.
+    for (trial, expected) in [(look_ahead, 64), (turned, 200)] {
+        let (ledger, admission, _neighbour) = held_at(64, Some(trial), 25_000, 0);
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        let grant = *token.grant();
+        token.finish(WindowOutcome::Aborted);
+        assert!(grant.squeezed, "{trial:?}: {grant:?}");
+        assert_eq!(grant.unit_budget, expected, "{trial:?}");
+        assert!(grant.mb <= ledger.headroom_mb(GPU), "{grant:?}");
+    }
+}
+
+/// A replica memory held at its working size asks for twice it every window,
+/// and is granted the working size. That asks an idle neighbour for its pool
+/// only if the pool would pay for the doubling: 64 units of 125 MiB run in the
+/// 10 000 MiB free, and 128 need 16 000.
+#[test]
+fn a_replica_held_at_its_size_asks_for_a_pool_only_if_it_pays_for_the_doubling() {
+    for (pool_mb, trimmed) in [(1_000, false), (8_000, true)] {
+        let (ledger, admission, neighbour) = held_at(64, None, 10_000, pool_mb);
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        let grant = *token.grant();
+        token.finish(WindowOutcome::Aborted);
+        assert!(grant.squeezed, "{grant:?}");
+        assert!((64..128).contains(&grant.unit_budget), "{grant:?}");
+        let trims = ledger.take_pending_trims();
+        assert_eq!(
+            trims
+                .iter()
+                .any(|trim| trim.worker == neighbour.worker_id()),
+            trimmed,
+            "{pool_mb} MiB of pool: {trims:?}"
+        );
+    }
 }

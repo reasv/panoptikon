@@ -95,6 +95,23 @@ fn a_busy_replica_returns_excess_pool_when_another_program_needs_the_room() {
     assert!(!active.take_pressure_trim());
 }
 
+/// A one-item queue still needs the full price of that item. Keeping
+/// the queue moving with a single item must not hide a memory squeeze.
+#[test]
+fn an_underfunded_single_item_still_asks_for_a_neighbours_pool() {
+    let ledger = ledger(10_000, no_margin());
+    let s = squeeze(&ledger);
+    ledger.install_fit_for_test("g/hungry", GPU, fit_with_slope(300.0));
+    age_past(&ledger, &s.resident, IDLE_BEFORE_TRIM);
+    let token = s.asking.request_grant(1, None, 1, 0).unwrap();
+    let grant = token.grant();
+    assert_eq!((grant.unit_budget, grant.mb), (1, 200));
+    assert!(grant.squeezed);
+    let requests = ledger.take_pending_trims();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].worker, s.resident.worker_id());
+}
+
 /// A squeezed window plus an **idle** resident holding pool slack on the same
 /// GPU raises a trim signal for the manager.
 #[test]
@@ -254,11 +271,11 @@ fn a_memory_blind_window_flags_the_resident_whose_pool_filled_the_gpu() {
     let token = window(&admission);
     assert_eq!(token.grant().mb, 0, "memory-blind: priced at nothing");
     assert!(token.grant().squeezed);
-    let trims = ledger.take_pending_trims();
-    assert_eq!(trims.len(), 1, "the requester is its own trim candidate");
-    assert_eq!(trims[0].inference_id, "g/pinned");
-    assert_eq!(trims[0].worker, admission.worker_id());
+    assert!(ledger.take_pending_trims().is_empty(), "busy, not idle");
+    assert_eq!(admission.take_boundary_trim(), None);
     drop(token);
+    assert_eq!(admission.take_boundary_trim(), Some(TRIM_TRIGGER_SQUEEZED));
+    assert_eq!(admission.take_boundary_trim(), None, "once per boundary");
 
     // Bounded, once it has answered, by the same debounce.
     push_memory(&handle, 8500, 0);
@@ -319,6 +336,49 @@ fn a_trim_reply_releases_the_slack_from_the_footprint() {
         Some(0),
         "and the ledger's view of the pool matches what the worker reported"
     );
+}
+
+/// A CUDA allocator can see its release before the driver counters
+/// advance. A simultaneous competing allocation looks the same and
+/// must not buy the old room back on speculation.
+#[tokio::test]
+async fn a_trim_with_missing_free_bytes_checks_the_driver_once() {
+    for (reply_free, probed_free, expected_free, probes) in [
+        (5000, Some(9000), 9000, 1),
+        (5000, Some(5000), 5000, 1),
+        (5000, None, 5000, 1),
+        (9000, None, 9000, 0),
+    ] {
+        let ledger = ledger(10_000, no_margin());
+        let handle = loaded(Some(1000), Some(0));
+        let admission = register_item_worker(&ledger, "g/idle", 8, &handle).unwrap();
+        push_memory(&handle, 5000, 4000);
+        ledger.ingest_all_for_test();
+        let before = *window(&admission).grant();
+        ledger.install_probe_stub(probed_free.map(|free_mb| {
+            vec![GpuMemory {
+                uuid: GPU.to_owned(),
+                total_mb: 10_000,
+                free_mb,
+                gtt: None,
+            }]
+        }));
+        push_memory(&handle, reply_free, 0);
+        admission.finish_trim(released(4000)).await;
+        assert_eq!(ledger.probe_calls(), probes);
+        let device = &ledger.health()[0];
+        assert_eq!(device.external_mb, 9000 - expected_free);
+        assert_eq!(device.headroom_mb, expected_free);
+        let after = *window(&admission).grant();
+        if expected_free == 9000 {
+            assert_eq!(
+                (after.unit_budget, after.mb),
+                (before.unit_budget, before.mb)
+            );
+        } else {
+            assert!(after.mb <= 5000);
+        }
+    }
 }
 
 /// A pre-fit share landing on its contention floor is **not** a squeeze on its own.
@@ -1066,4 +1126,101 @@ async fn an_idle_resume_reprobes_a_stale_reading_before_the_pressure_check() {
     admission.refresh_before_idle_resume().await;
     admission.refresh_before_idle_resume().await;
     assert_eq!(ledger.probe_calls(), 1);
+}
+
+#[tokio::test]
+async fn a_first_unpriced_grant_waits_for_a_stale_private_reading() {
+    let ledger = ledger(16_000, VramBudget::default());
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 8, &handle).unwrap();
+    push_memory(&handle, 15_000, 0);
+    ledger.ingest_all_for_test();
+    ledger
+        .lock()
+        .gpus
+        .get_mut(GPU)
+        .unwrap()
+        .free
+        .as_mut()
+        .unwrap()
+        .at = Instant::now() - EXTERNAL_SAMPLE_MAX_AGE - Duration::from_secs(1);
+    ledger.install_probe_stub(Some(vec![GpuMemory {
+        uuid: GPU.to_owned(),
+        total_mb: 16_000,
+        free_mb: 3000,
+        gtt: None,
+    }]));
+    admission.refresh_before_idle_resume().await;
+    let token = window(&admission);
+    assert_eq!(ledger.probe_calls(), 1);
+    let device = &ledger.health()[0];
+    assert_eq!(device.external_mb, 12_000);
+    assert_eq!(token.grant().mb, 3000 - device.reserve_mb);
+}
+
+/// Three consecutive failures caused by another worker's reclaimable
+/// pool are not a permanent property of the model on this GPU.
+#[test]
+fn a_busy_holder_trims_at_the_next_boundary_before_a_neighbour_is_refused() {
+    let ledger = ledger(10_000, no_margin());
+    let s = squeeze(&ledger);
+    ledger.install_fit_for_test("g/hungry", GPU, fit_with_slope(300.0));
+    ledger.install_fit_for_test("g/idle", GPU, fit_with_slope(10.0));
+    let held = s.resident.request_grant(4, None, 1, 5).unwrap();
+    let oom = WindowOutcome::Responded {
+        oom: Some(ErrorFrameOom::Marker),
+    };
+    for _ in 0..OOM_WINDOWS_AT_FLOOR {
+        let token = s.asking.request_grant(1, None, 1, 0).unwrap();
+        assert_eq!(token.grant().mb, 200);
+        assert!(token.grant().squeezed);
+        assert!(token.finish(oom).is_none());
+    }
+    assert!(
+        ledger.take_pending_trims().is_empty(),
+        "idle messages would be dropped"
+    );
+    assert!(!ledger.was_condemned("g/hungry", GPU));
+    assert_eq!(s.resident.take_boundary_trim(), None);
+    drop(held);
+    assert_eq!(s.resident.take_boundary_trim(), Some(TRIM_TRIGGER_SQUEEZED));
+    assert_eq!(s.resident.take_boundary_trim(), None);
+    push_memory(&s.idle, 1200, 0);
+    s.resident.note_trimmed(released(1000));
+    let token = s.asking.request_grant(1, None, 1, 0).unwrap();
+    assert_eq!(token.grant().mb, 375);
+    assert!(!token.grant().squeezed);
+    token.finish(WindowOutcome::Responded { oom: None });
+    assert!(!ledger.was_condemned("g/hungry", GPU));
+}
+
+/// If the neighbour cannot release its pool, the caller still gets a
+/// bounded answer. That verdict expires even without a bigger GPU.
+#[tokio::test]
+async fn a_neighbours_persistent_claim_can_only_cause_a_temporary_refusal() {
+    let ledger = ledger(10_000, no_margin());
+    let s = squeeze(&ledger);
+    ledger.install_fit_for_test("g/hungry", GPU, fit_with_slope(300.0));
+    let mut verdict = None;
+    for _ in 0..2 * OOM_WINDOWS_AT_FLOOR {
+        let token = s.asking.request_grant(1, None, 1, 0).unwrap();
+        verdict = token.finish(WindowOutcome::Responded {
+            oom: Some(ErrorFrameOom::Marker),
+        });
+        if verdict.is_some() {
+            break;
+        }
+    }
+    let verdict = verdict.expect("bounded retries");
+    assert_eq!(verdict.windows, 2 * OOM_WINDOWS_AT_FLOOR);
+    assert_eq!(verdict.refusal_duration, Some(DEATH_VERDICT_LAPSE));
+    assert_eq!(verdict.needs_mb, 0);
+    drop(s);
+    let load = || ledger.reserve_load("g/hungry", item_cost(4), GPU, None);
+    let refusal = load().await.err().expect("temporarily refused");
+    assert_eq!(refusal.failures, verdict.windows);
+    assert!(refusal.to_string().contains("failed 6 times in a row"));
+    ledger.age_death_verdicts_for_test(DEATH_VERDICT_LAPSE + Duration::from_secs(1));
+    assert!(load().await.is_ok());
+    assert!(!ledger.was_condemned("g/hungry", GPU));
 }
