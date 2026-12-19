@@ -1482,7 +1482,7 @@ pub(crate) fn scale_from_absmax(absmax: f32) -> f32 {
 /// The largest component magnitude of a little-endian f32 blob.
 fn blob_absmax(blob: &[u8]) -> f32 {
     let mut absmax = 0f32;
-    for chunk in blob.chunks_exact(4) {
+    for chunk in blob.as_chunks::<4>().0 {
         let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).abs();
         if value > absmax {
             absmax = value;
@@ -1497,7 +1497,7 @@ fn blob_absmax(blob: &[u8]) -> f32 {
 /// of the corpus the scale was derived from) — measured as harmless.
 pub(crate) fn quantize_int8(embedding: &[u8], scale: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(embedding.len() / 4);
-    for chunk in embedding.chunks_exact(4) {
+    for chunk in embedding.as_chunks::<4>().0 {
         let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let code = (value / scale)
             .round_ties_even()

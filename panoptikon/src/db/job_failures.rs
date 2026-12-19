@@ -28,17 +28,78 @@ pub(crate) const OUTCOME_CANCELLED: &str = "cancelled";
 pub(crate) const UNSUCCESSFUL_OUTCOMES: [&str; 3] =
     [OUTCOME_PARTIAL, OUTCOME_FAILED, OUTCOME_CANCELLED];
 
-/// The job's outcome: the recorded one, or derived for rows written before
-/// the column existed.
+/// The outcome of a row with none recorded, from `completed` alone.
 /// Needs `data_jobs` left-joined on `data_log.job_id` (`completed = -1` marks a
 /// cancelled job).
-pub(crate) const OUTCOME_SQL: &str = "CASE
-                WHEN data_log.outcome <> '' THEN data_log.outcome
+macro_rules! derived_outcome_sql {
+    () => {
+        "CASE
                 WHEN data_log.completed = 1 THEN 'completed'
                 WHEN data_jobs.completed = -1 THEN 'cancelled'
                 WHEN data_log.job_id IS NULL THEN 'failed'
                 ELSE 'running'
-            END";
+            END"
+    };
+}
+
+/// The job's outcome: the recorded one, or derived for rows written before
+/// the column existed.
+const OUTCOME_SQL: &str = concat!(
+    "CASE WHEN data_log.outcome <> '' THEN data_log.outcome ELSE ",
+    derived_outcome_sql!(),
+    " END"
+);
+
+/// Whether this index DB has `20260904120000_job_item_failures`. A read-only
+/// server skips startup migrations, so until a writable start it serves DBs
+/// without it: their history has no `outcome` or `failure_reason` column and
+/// there is no item-failure table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JobOutcomeSchema {
+    outcome_columns: bool,
+    failures_table: bool,
+}
+
+impl JobOutcomeSchema {
+    /// Reads the schema on every call: a process-wide answer would go stale
+    /// when a writable start or another process migrates the file.
+    pub(crate) async fn read(conn: &mut sqlx::SqliteConnection) -> ApiResult<Self> {
+        let (outcome_columns, failures_table): (bool, bool) = sqlx::query_as(
+            "SELECT \
+             EXISTS (SELECT 1 FROM pragma_table_info('data_log') WHERE name = 'outcome'), \
+             EXISTS (SELECT 1 FROM sqlite_master \
+                     WHERE type = 'table' AND name = 'data_job_failures')",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed to read the job outcome schema");
+            ApiError::internal("Failed to read the database schema")
+        })?;
+        Ok(Self {
+            outcome_columns,
+            failures_table,
+        })
+    }
+
+    /// The outcome expression: [`OUTCOME_SQL`], or the derivation alone.
+    pub(crate) fn outcome_sql(self) -> &'static str {
+        if self.outcome_columns {
+            OUTCOME_SQL
+        } else {
+            derived_outcome_sql!()
+        }
+    }
+
+    /// The failure-reason expression; NULL before the column existed.
+    pub(crate) fn failure_reason_sql(self) -> &'static str {
+        if self.outcome_columns {
+            "data_log.failure_reason"
+        } else {
+            "NULL"
+        }
+    }
+}
 
 /// One item a job could not process, as the job hands it to the writer.
 #[derive(Debug, Clone)]
@@ -54,16 +115,19 @@ pub(crate) struct JobItemFailureRecord {
     pub occurred_at: String,
 }
 
-/// Resolves item and setter inside the statement, so recording a failure costs
-/// one round trip and cannot write a row that points at nothing.
+/// Resolves job, item and setter inside the statement, so recording a failure
+/// costs one round trip and cannot write a row that points at nothing. The job
+/// matters too: a cancelled job's records can arrive after the next job's
+/// cleanup deleted its row, and nothing would prune them again.
 const INSERT_SQL: &str = r#"
     INSERT INTO data_job_failures (
         job_id, item_id, setter_id, stage, error, requeued, occurred_at
     )
-    SELECT ?, items.id, setters.id, ?, ?, ?, ?
-    FROM items
+    SELECT data_jobs.id, items.id, setters.id, ?, ?, ?, ?
+    FROM data_jobs
+    JOIN items ON items.sha256 = ?
     JOIN setters ON setters.name = ?
-    WHERE items.sha256 = ?
+    WHERE data_jobs.id = ?
     ON CONFLICT(job_id, item_id, setter_id) DO UPDATE SET
         stage = excluded.stage,
         error = excluded.error,
@@ -72,7 +136,8 @@ const INSERT_SQL: &str = r#"
 "#;
 
 /// Records a job's unexplained item failures in one transaction. Returns the
-/// rows written; a record whose item or setter is gone is skipped, no error.
+/// rows written; a record whose job, item or setter is gone is skipped, no
+/// error.
 pub(crate) async fn record_job_failures(
     conn: &mut sqlx::SqliteConnection,
     job_id: i64,
@@ -82,13 +147,13 @@ pub(crate) async fn record_job_failures(
     for record in records {
         let error = truncate_error(&record.error);
         let result = sqlx::query(INSERT_SQL)
-            .bind(job_id)
             .bind(&record.stage)
             .bind(error.as_ref())
             .bind(i64::from(record.requeued))
             .bind(&record.occurred_at)
-            .bind(&record.setter_name)
             .bind(&record.item_sha256)
+            .bind(&record.setter_name)
+            .bind(job_id)
             .execute(&mut *conn)
             .await
             .map_err(|err| {
@@ -102,10 +167,26 @@ pub(crate) async fn record_job_failures(
             job_id,
             recorded = written,
             expected = records.len(),
-            "some job item failures had no item or setter row left to attach to"
+            "some job item failures had no job, item or setter row left to attach to"
         );
     }
     Ok(written)
+}
+
+/// Deletes one job's failure rows, with its `data_jobs` row.
+pub(crate) async fn delete_job_failures(
+    conn: &mut sqlx::SqliteConnection,
+    job_id: i64,
+) -> ApiResult<u64> {
+    let result = sqlx::query("DELETE FROM data_job_failures WHERE job_id = ?")
+        .bind(job_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed to delete job failures");
+            ApiError::internal("Failed to delete job failures")
+        })?;
+    Ok(result.rows_affected())
 }
 
 /// Drops the failure rows of jobs that no longer exist, from
@@ -140,6 +221,9 @@ pub(crate) struct JobFailureFilters {
 pub(crate) struct JobItemFailureRow {
     pub id: i64,
     pub job_id: i64,
+    /// `data_log.id` of the job's history row (the History ID); `None` when no
+    /// history row names the job. Differs from `job_id` in general.
+    pub log_id: Option<i64>,
     pub item_sha256: String,
     /// A representative path of the item; `None` when every file is gone.
     pub path: Option<String>,
@@ -168,6 +252,9 @@ pub(crate) async fn count_job_failures(
     conn: &mut sqlx::SqliteConnection,
     filters: &JobFailureFilters,
 ) -> ApiResult<i64> {
+    if !JobOutcomeSchema::read(conn).await?.failures_table {
+        return Ok(0);
+    }
     let (where_clause, binds) = failure_filters(filters);
     let sql = format!(
         "SELECT COUNT(*) FROM data_job_failures AS f \
@@ -185,13 +272,19 @@ pub(crate) async fn count_job_failures(
 }
 
 /// The list statement, paged in an inner subselect before the representative
-/// path is resolved: a path subquery in a flat outer select runs once per row.
+/// path and history id are resolved: a subquery in a flat outer select runs once
+/// per row. The history id is a subquery, not a join, so a job with no (or, in
+/// a hand-edited DB, two) `data_log` rows still yields exactly one row.
 fn list_sql(where_clause: &str) -> String {
     format!(
         r#"
         SELECT
             paged.id AS id,
             paged.job_id AS job_id,
+            (
+                SELECT MIN(data_log.id) FROM data_log
+                WHERE data_log.job_id = paged.job_id
+            ) AS log_id,
             paged.item_sha256 AS item_sha256,
             (
                 SELECT files.path FROM files
@@ -234,6 +327,9 @@ pub(crate) async fn list_job_failures(
     conn: &mut sqlx::SqliteConnection,
     filters: &JobFailureFilters,
 ) -> ApiResult<Vec<JobItemFailureRow>> {
+    if !JobOutcomeSchema::read(conn).await?.failures_table {
+        return Ok(Vec::new());
+    }
     let (where_clause, binds) = failure_filters(filters);
     let sql = list_sql(&where_clause);
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
@@ -256,6 +352,7 @@ pub(crate) async fn list_job_failures(
         results.push(JobItemFailureRow {
             id: read_audit_column(&row, "id")?,
             job_id: read_audit_column(&row, "job_id")?,
+            log_id: read_audit_column(&row, "log_id")?,
             item_sha256: read_audit_column(&row, "item_sha256")?,
             path: read_audit_column(&row, "path")?,
             mime_type: read_audit_column(&row, "mime_type")?,
@@ -298,17 +395,19 @@ pub(crate) struct FailedJobRecord {
 }
 
 /// The `FROM` and `WHERE` of the failures surface, on the derived outcome.
-fn failed_jobs_from() -> String {
+fn failed_jobs_from(schema: JobOutcomeSchema) -> String {
     format!(
         "FROM data_log
         LEFT JOIN data_jobs ON data_jobs.id = data_log.job_id
-        WHERE {OUTCOME_SQL} IN (?, ?, ?)"
+        WHERE {} IN (?, ?, ?)",
+        schema.outcome_sql()
     )
 }
 
 /// How many unsuccessful jobs there are, ignoring the page window.
 pub(crate) async fn count_failed_jobs(conn: &mut sqlx::SqliteConnection) -> ApiResult<i64> {
-    let sql = format!("SELECT COUNT(*) {}", failed_jobs_from());
+    let schema = JobOutcomeSchema::read(conn).await?;
+    let sql = format!("SELECT COUNT(*) {}", failed_jobs_from(schema));
     let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()));
     for outcome in UNSUCCESSFUL_OUTCOMES {
         query = query.bind(outcome);
@@ -325,6 +424,7 @@ pub(crate) async fn list_failed_jobs(
     limit: Option<i64>,
     offset: i64,
 ) -> ApiResult<Vec<FailedJobRecord>> {
+    let schema = JobOutcomeSchema::read(conn).await?;
     let sql = format!(
         r#"
         SELECT
@@ -332,8 +432,8 @@ pub(crate) async fn list_failed_jobs(
             data_log.job_id AS job_id,
             setter,
             type,
-            {OUTCOME_SQL} AS outcome,
-            failure_reason,
+            {outcome} AS outcome,
+            {failure_reason} AS failure_reason,
             start_time,
             end_time,
             MAX(errors - input_errors, 0) AS failed_items,
@@ -345,7 +445,9 @@ pub(crate) async fn list_failed_jobs(
         ORDER BY start_time DESC, data_log.id DESC
         LIMIT ? OFFSET ?
         "#,
-        from = failed_jobs_from()
+        outcome = schema.outcome_sql(),
+        failure_reason = schema.failure_reason_sql(),
+        from = failed_jobs_from(schema),
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
     for outcome in UNSUCCESSFUL_OUTCOMES {
@@ -380,6 +482,21 @@ pub(crate) async fn list_failed_jobs(
         });
     }
     Ok(results)
+}
+
+/// Undoes `20260904120000_job_item_failures` on a migrated test DB, leaving the
+/// schema of the last release without it: what a read-only server serves until
+/// a writable start migrates it.
+#[cfg(test)]
+pub(crate) async fn revert_job_outcome_migration(conn: &mut sqlx::SqliteConnection) {
+    for sql in [
+        "DROP TABLE data_job_failures",
+        "ALTER TABLE data_log DROP COLUMN failure_reason",
+        "ALTER TABLE data_log DROP COLUMN outcome",
+        "DELETE FROM _sqlx_migrations WHERE version = 20260904120000",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -514,6 +631,59 @@ mod tests {
         assert_eq!(rows[0].job_id, 7);
     }
 
+    /// Deleting a job's data from history deletes its failure rows in the
+    /// same transaction, instead of leaving them listed until a later cleanup.
+    #[tokio::test]
+    async fn deleting_a_jobs_data_deletes_its_failure_rows() {
+        let mut dbs = setup_test_databases().await;
+        let conn = &mut dbs.index_conn;
+        seed(conn).await;
+        sqlx::query(
+            "INSERT INTO data_log (id, job_id, start_time, end_time, type, setter, batch_size) \
+             VALUES (70, 7, '2026-09-04T10:00:00', '2026-09-04T10:00:00', 'clip', 'test/clip', 0)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        record_job_failures(conn, 7, &[record("sha_one", "inference", false)])
+            .await
+            .unwrap();
+        record_job_failures(conn, 8, &[record("sha_two", "prepare", false)])
+            .await
+            .unwrap();
+
+        let deleted = crate::db::extraction_log::delete_data_job_by_log_id(conn, 70)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let rows = list_job_failures(conn, &JobFailureFilters::default())
+            .await
+            .unwrap();
+        let jobs: Vec<i64> = rows.iter().map(|row| row.job_id).collect();
+        assert_eq!(jobs, [8], "job 7's failure went with its data");
+    }
+
+    /// A cancelled job's records are written by a detached task, which can
+    /// land after the next job's cleanup deleted the job row. They must not be
+    /// written then: no later cleanup would remove them.
+    #[tokio::test]
+    async fn a_failure_for_a_job_that_is_gone_is_not_recorded() {
+        let mut dbs = setup_test_databases().await;
+        let conn = &mut dbs.index_conn;
+        seed(conn).await;
+
+        let written = record_job_failures(conn, 99, &[record("sha_one", "inference", false)])
+            .await
+            .unwrap();
+        assert_eq!(written, 0);
+        assert_eq!(
+            count_job_failures(conn, &JobFailureFilters::default())
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
     /// The unsuccessful-job list and the fields it carries: a real `end_time`,
     /// the unexplained-failure count and the reason. A `completed` job must not
     /// appear at all.
@@ -603,5 +773,82 @@ mod tests {
         assert_eq!(jobs[0].log_id, 4);
         assert_eq!(jobs[0].job_id, Some(9));
         assert_eq!(jobs[0].outcome, OUTCOME_CANCELLED);
+    }
+
+    /// A DB without the outcome migration has no item failures to list, and
+    /// its failed jobs are the ones derived from `completed` alone.
+    #[tokio::test]
+    async fn a_pre_upgrade_db_lists_derived_failed_jobs_and_no_item_failures() {
+        let mut dbs = setup_test_databases().await;
+        let conn = &mut dbs.index_conn;
+        seed(conn).await;
+        revert_job_outcome_migration(conn).await;
+        sqlx::query("INSERT INTO data_jobs (id, completed) VALUES (9, -1)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO data_log (
+                id, job_id, start_time, end_time, type, setter, batch_size,
+                total_segments, errors, input_errors, total_remaining, completed
+            )
+            VALUES
+                (1, 7, '2026-09-04T10:00:00', '2026-09-04T10:20:00', 'clip',
+                 'test/clip', 0, 400, 0, 0, 0, 1),
+                (2, NULL, '2026-09-04T11:00:00', '2026-09-04T11:00:05', 'tags',
+                 'test/tagger', 0, 10, 3, 1, 500, 0),
+                (3, 9, '2026-09-04T12:00:00', '2026-09-04T12:05:00', 'clip',
+                 'test/clip', 0, 40, 0, 0, 7, 0),
+                (4, 8, '2026-09-04T13:00:00', '2026-09-04T13:05:00', 'clip',
+                 'test/clip', 0, 40, 0, 0, 0, 0)
+            "#,
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+        let filters = JobFailureFilters {
+            setter: Some("test/clip".to_string()),
+            ..JobFailureFilters::default()
+        };
+        for filters in [JobFailureFilters::default(), filters] {
+            assert_eq!(count_job_failures(conn, &filters).await.unwrap(), 0);
+            assert!(list_job_failures(conn, &filters).await.unwrap().is_empty());
+        }
+
+        // Log 1 completed and log 4's job is still running.
+        assert_eq!(count_failed_jobs(conn).await.unwrap(), 2);
+        let jobs = list_failed_jobs(conn, None, 0).await.unwrap();
+        let listed: Vec<(i64, &str)> = jobs
+            .iter()
+            .map(|job| (job.log_id, job.outcome.as_str()))
+            .collect();
+        assert_eq!(listed, [(3, OUTCOME_CANCELLED), (2, OUTCOME_FAILED)]);
+        assert!(jobs.iter().all(|job| job.failure_reason.is_none()));
+        assert_eq!(jobs[1].failed_items, 2, "errors minus recorded verdicts");
+        let second_page = list_failed_jobs(conn, Some(1), 1).await.unwrap();
+        assert_eq!(second_page.len(), 1);
+        assert_eq!(second_page[0].log_id, 2);
+    }
+
+    /// The fallback is for the missing migration only: a DB missing a column
+    /// both schemas read still fails the request.
+    #[tokio::test]
+    async fn a_pre_upgrade_db_with_a_broken_data_log_is_still_an_error() {
+        let mut dbs = setup_test_databases().await;
+        let conn = &mut dbs.index_conn;
+        revert_job_outcome_migration(conn).await;
+        sqlx::query("ALTER TABLE data_log RENAME COLUMN total_remaining TO lost")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+
+        assert!(list_failed_jobs(conn, None, 0).await.is_err());
+        assert!(
+            crate::db::extraction_log::get_all_data_logs(conn, 1, None)
+                .await
+                .is_err()
+        );
     }
 }

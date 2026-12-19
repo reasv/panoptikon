@@ -67,6 +67,51 @@ impl TomlDocument {
         Ok(())
     }
 
+    /// Rebuilds the root array `key` from its current elements before a typed
+    /// patch: element `j` becomes current element `rows[j]`, moved whole with
+    /// its comments and the keys a typed value does not know, or `after[j]`
+    /// when `rows[j]` is `None`. Elements no row names are removed. A later
+    /// `patch_values` whose old array is the current elements arranged the
+    /// same way then patches each element in place of its own row.
+    pub fn rearrange_root_array(
+        &mut self,
+        key: &str,
+        rows: &[Option<usize>],
+        after: &[toml::Value],
+    ) -> Result<()> {
+        if rows.len() != after.len() {
+            bail!(
+                "rearranged array `{key}` has {} rows for {} values",
+                rows.len(),
+                after.len()
+            );
+        }
+        let root = self.document.as_table_mut();
+        let len = match root.get(key) {
+            Some(Item::Value(Value::Array(array))) => array.len(),
+            Some(Item::ArrayOfTables(tables)) => tables.len(),
+            Some(_) => bail!("`{key}` is not an array"),
+            None => 0,
+        };
+        let mut named = vec![false; len];
+        for &index in rows.iter().flatten() {
+            if index >= len || std::mem::replace(&mut named[index], true) {
+                bail!("row {index} of `{key}` is missing or named twice");
+            }
+        }
+        let mut removed_headers = Vec::new();
+        match root.get_mut(key) {
+            Some(Item::Value(Value::Array(array))) => rearrange_values(array, rows, after)?,
+            Some(Item::ArrayOfTables(tables)) => {
+                rearrange_tables(tables, rows, after, &mut removed_headers)?
+            }
+            _ if rows.is_empty() => {}
+            _ => bail!("`{key}` is missing from the document"),
+        }
+        place_removed_headers(root, removed_headers);
+        Ok(())
+    }
+
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
         atomic_write(path, self.to_string().as_bytes())
     }
@@ -485,6 +530,139 @@ fn patch_array_of_tables(
         concrete.push(table);
     }
     Ok(())
+}
+
+fn rearrange_values(
+    concrete: &mut Array,
+    rows: &[Option<usize>],
+    after: &[toml::Value],
+) -> Result<()> {
+    let old: Vec<Value> = concrete.iter().cloned().collect();
+    // A new element of a one-per-line array starts its own line too.
+    let line = old.iter().find_map(|value| {
+        let prefix = value.decor().prefix()?.as_str()?;
+        prefix
+            .rfind('\n')
+            .map(|end| format!("\n{}", &prefix[end + 1..]))
+    });
+    concrete.clear();
+    for (row, value) in rows.iter().zip(after) {
+        match (row, &line) {
+            (Some(index), Some(_)) => concrete.push_formatted(old[*index].clone()),
+            // On one line, a moved element takes the spacing of its new place.
+            (Some(index), None) => {
+                let mut value = old[*index].clone();
+                let prefix = value.decor().prefix().and_then(RawString::as_str);
+                if prefix.unwrap_or("").trim().is_empty() {
+                    let spacing = if concrete.is_empty() { "" } else { " " };
+                    value.decor_mut().set_prefix(spacing);
+                }
+                concrete.push_formatted(value)
+            }
+            (None, Some(line)) => {
+                concrete.push_formatted(value_from_toml(value)?.decorated(line.as_str(), ""))
+            }
+            (None, None) => concrete.push(value_from_toml(value)?),
+        }
+    }
+    Ok(())
+}
+
+/// Tables render in position order, so a moved table takes the positions of
+/// the kept tables in its new order; a sub-table keeps following its parent.
+/// A new table shares the position of the table rendered before it.
+/// Comments parked from removed tables go after the array's last table.
+fn rearrange_tables(
+    concrete: &mut ArrayOfTables,
+    rows: &[Option<usize>],
+    after: &[toml::Value],
+    removed_headers: &mut Vec<(usize, String)>,
+) -> Result<()> {
+    let old: Vec<Table> = concrete.iter().cloned().collect();
+    let fallback = old.iter().filter_map(max_table_position).max().unwrap_or(0);
+    let mut slots: Vec<usize> = rows
+        .iter()
+        .flatten()
+        .flat_map(|&index| table_positions(&old[index]))
+        .collect();
+    slots.sort_unstable();
+    let mut slots = slots.into_iter().peekable();
+    let mut removed = Vec::new();
+    for (index, table) in old.iter().enumerate() {
+        if !rows.contains(&Some(index)) {
+            push_removed_header(&mut removed, table);
+        }
+    }
+    concrete.clear();
+    let mut last = None;
+    for (row, value) in rows.iter().zip(after) {
+        let table = match row {
+            Some(index) => {
+                let mut table = old[*index].clone();
+                let mut positions = table_positions(&table);
+                positions.sort_unstable();
+                let moved: BTreeMap<usize, usize> =
+                    positions.into_iter().zip(slots.by_ref()).collect();
+                last = moved.values().max().copied().or(last);
+                set_table_positions(&mut table, &moved);
+                table
+            }
+            None => {
+                let position = last.or(slots.peek().copied()).unwrap_or(fallback);
+                last = Some(position);
+                item_from_toml(value, Some(position))?
+                    .into_table()
+                    .map_err(|_| anyhow::anyhow!("TOML value is not a table"))?
+            }
+        };
+        concrete.push(table);
+    }
+    // Old positions no longer say which table rendered before a removed one:
+    // its parked comment goes after the array's last table. A header with only
+    // blank lines above it has no comment to keep, and parking those lines
+    // would double the blank line before the next table.
+    let end = last.map_or(fallback, |position| position + 1);
+    removed_headers.extend(
+        removed
+            .into_iter()
+            .filter(|(_, block)| !block.trim().is_empty())
+            .map(|(_, block)| (end, block)),
+    );
+    Ok(())
+}
+
+/// The distinct explicit positions of `table` and its descendant tables.
+fn table_positions(table: &Table) -> Vec<usize> {
+    let mut positions: Vec<usize> = table.position().into_iter().collect();
+    for (_, item) in table.iter() {
+        match item {
+            Item::Table(child) => positions.extend(table_positions(child)),
+            Item::ArrayOfTables(children) => {
+                positions.extend(children.iter().flat_map(table_positions))
+            }
+            _ => {}
+        }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
+fn set_table_positions(table: &mut Table, moved: &BTreeMap<usize, usize>) {
+    if let Some(position) = table.position().and_then(|position| moved.get(&position)) {
+        table.set_position(*position);
+    }
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(child) => set_table_positions(child, moved),
+            Item::ArrayOfTables(children) => {
+                for child in children.iter_mut() {
+                    set_table_positions(child, moved);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn max_table_position(table: &Table) -> Option<usize> {
@@ -1244,6 +1422,95 @@ mod tests {
             parsed_uncommented["logging"].get("level"),
             Some(&toml::Value::String("debug".into()))
         );
+    }
+
+    #[test]
+    fn rearranged_rows_move_whole_and_new_rows_take_their_place() {
+        // One per line: moved rows keep their comments, a new row starts its own line.
+        let source =
+            "rows = [\n  # a\n  { id = 'a', x = 1 },\n  { id = 'b' },\n  { id = 'c' },\n]\n";
+        let mut document = TomlDocument::parse(source).unwrap();
+        let new: toml::Value = toml::from_str("id = 'n'").unwrap();
+        let after = [toml::Value::Integer(0), new, toml::Value::Integer(0)];
+        document
+            .rearrange_root_array("rows", &[Some(2), None, Some(0)], &after)
+            .unwrap();
+        assert_eq!(
+            document.to_string(),
+            "rows = [\n  { id = 'c' },\n  { id = \"n\" },\n  # a\n  { id = 'a', x = 1 },\n]\n"
+        );
+
+        // Tables: a moved row keeps its sub-table, a removed row's header
+        // comment is parked, and the following table stays after the array.
+        let source = concat!(
+            "[[rows]]\nid = 'a'\n[rows.sub]\nwhen = 2026-12-01\n",
+            "# b\n[[rows]]\nid = 'b'\n",
+            "# c\n[[rows]]\nid = 'c'\n",
+            "[next]\nk = 1\n",
+        );
+        let mut document = TomlDocument::parse(source).unwrap();
+        let new: toml::Value = toml::from_str("id = 'n'").unwrap();
+        let after = [new, toml::Value::Integer(0), toml::Value::Integer(0)];
+        document
+            .rearrange_root_array("rows", &[None, Some(2), Some(0)], &after)
+            .unwrap();
+        let rendered = document.to_string();
+        assert_eq!(
+            rendered,
+            concat!(
+                "[[rows]]\nid = \"n\"\n",
+                "# c\n[[rows]]\nid = 'c'\n",
+                "[[rows]]\nid = 'a'\n[rows.sub]\nwhen = 2026-12-01\n",
+                "# b\n",
+                "[next]\nk = 1\n",
+            )
+        );
+        let reparsed: toml::Value = toml::from_str(&rendered).unwrap();
+        let ids: Vec<_> = reparsed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["n", "c", "a"]);
+        assert!(reparsed["rows"][2].get("sub").is_some());
+
+        // A removed table with only a blank line above it parks nothing.
+        let source = "[[rows]]\nid = 'a'\n\n[[rows]]\nid = 'b'\n\n[next]\nk = 1\n";
+        let mut document = TomlDocument::parse(source).unwrap();
+        document
+            .rearrange_root_array("rows", &[Some(0)], &[toml::Value::Integer(0)])
+            .unwrap();
+        assert_eq!(
+            document.to_string(),
+            "[[rows]]\nid = 'a'\n\n[next]\nk = 1\n"
+        );
+
+        let mut document = TomlDocument::parse("rows = [1, 2, 3] # kept\n").unwrap();
+        let after = [toml::Value::Integer(3), toml::Value::Integer(1)];
+        document
+            .rearrange_root_array("rows", &[Some(2), Some(0)], &after)
+            .unwrap();
+        assert_eq!(document.to_string(), "rows = [3, 1] # kept\n");
+
+        let mut document = TomlDocument::parse("rows = [1, 2]\n").unwrap();
+        let after = [toml::Value::Integer(0), toml::Value::Integer(0)];
+        assert!(
+            document
+                .rearrange_root_array("rows", &[Some(0), Some(0)], &after)
+                .is_err()
+        );
+        assert!(
+            document
+                .rearrange_root_array("rows", &[Some(2), None], &after)
+                .is_err()
+        );
+        assert!(
+            document
+                .rearrange_root_array("rows", &[Some(0)], &after)
+                .is_err()
+        );
+        assert_eq!(document.to_string(), "rows = [1, 2]\n");
     }
 
     #[test]

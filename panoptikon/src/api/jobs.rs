@@ -1,4 +1,7 @@
-use axum::{Json, http::StatusCode};
+use axum::{
+    Json,
+    http::{HeaderMap, StatusCode, header},
+};
 // axum's own Query (serde_urlencoded) cannot deserialize repeated params
 // (?inference_ids=a&inference_ids=b) into a Vec; axum-extra's can, matching
 // FastAPI's List[str] query parameter behavior.
@@ -21,7 +24,7 @@ use crate::db::job_failures::{
 };
 use crate::db::ledger::ERROR_CLASSES;
 use crate::db::scan_errors::{ScanErrorFilters, count_scan_errors, list_scan_errors};
-use crate::db::system_config::{SystemConfig, SystemConfigStore};
+use crate::db::system_config::{ConfigIfMatch, SystemConfig, SystemConfigStore};
 use crate::db::vector_quants::{RECONCILE_JOB_TAG, VectorQuantStatus};
 use crate::db::{DbConnection, ReadOnly};
 use crate::jobs::continuous_scan;
@@ -45,6 +48,18 @@ pub(crate) struct InferenceQuery {
     /// Confidence Threshold
     #[param(nullable)]
     threshold: Option<f64>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct ConfigUpdateQuery {
+    /// Indices into the stored `cron_jobs` of the entries this save removes.
+    /// The body's `cron_jobs` must be the stored list without exactly these
+    /// entries (409 otherwise). Names which of several entries with equal
+    /// fields goes, with its own TOML comments and unknown keys; without it
+    /// a save that drops one of them keeps the first.
+    #[serde(default)]
+    remove_cron_jobs: Vec<usize>,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -443,22 +458,70 @@ pub(crate) async fn get_extraction_history(
     Ok(Json(logs))
 }
 
+/// If-Match uses strong comparison. A comma can be part of an opaque tag,
+/// and multiple field lines form one list. Weak tags never qualify.
+fn config_if_match(headers: &HeaderMap) -> Result<ConfigIfMatch<'_>, ApiError> {
+    let values = headers.get_all(header::IF_MATCH);
+    let Some(first) = values.iter().next() else {
+        return Ok(ConfigIfMatch::Unconditional);
+    };
+    if first.as_bytes().trim_ascii() == b"*" && values.iter().count() == 1 {
+        return Ok(ConfigIfMatch::Exists);
+    }
+
+    let invalid = || ApiError::bad_request("Invalid If-Match header");
+    let mut tags = Vec::new();
+    for value in values {
+        let mut rest = value.as_bytes().trim_ascii();
+        while !rest.is_empty() {
+            if let Some(tail) = rest.strip_prefix(b",") {
+                rest = tail.trim_ascii_start();
+                continue;
+            }
+            let weak = rest.strip_prefix(b"W/");
+            let tag = weak.unwrap_or(rest);
+            let opaque = tag.strip_prefix(b"\"").ok_or_else(invalid)?;
+            let end = opaque.iter().position(|&b| b == b'"').ok_or_else(invalid)?;
+            if opaque[..end].iter().any(|&b| b < 0x21 || b == 0x7f) {
+                return Err(invalid());
+            }
+            if weak.is_none() {
+                tags.push(&tag[..end + 2]);
+            }
+            rest = opaque[end + 1..].trim_ascii_start();
+            if !rest.is_empty() && !rest.starts_with(b",") {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(ConfigIfMatch::Tags(tags))
+}
+
 #[utoipa::path(
     put,
     operation_id = "update_config",
     path = "/api/jobs/config",
     tag = "jobs",
     summary = "Update the system configuration",
-    params(DbQueryParams),
+    params(DbQueryParams, ConfigUpdateQuery,
+        ("If-Match" = Option<String>, Header, description = "Strong ETag from GET /api/jobs/config. Accepts a list of tags or * for an existing file. Omit for an unconditional save.")
+    ),
     request_body(content = SystemConfig, description = "The new system configuration"),
     responses(
-        (status = 200, description = "Updated system configuration", body = SystemConfig)
+        (status = 200, description = "Updated system configuration", body = SystemConfig),
+        (status = 403, description = "Server is in read-only mode", body = crate::api_error::ErrorBody),
+        (status = 409, description = "`remove_cron_jobs` does not match the stored schedule; nothing was written", body = crate::api_error::ErrorBody),
+        (status = 412, description = "The stored configuration no longer matches If-Match. Nothing was written.", body = crate::api_error::ErrorBody)
     )
 )]
 pub(crate) async fn update_config(
+    Query(query): Query<ConfigUpdateQuery>,
     conn: DbConnection<ReadOnly>,
+    headers: HeaderMap,
     Json(config): Json<SystemConfig>,
 ) -> Result<Json<SystemConfig>, ApiError> {
+    let store = SystemConfigStore::from_env();
+    store.ensure_writable()?;
     // Python accepts unparseable cron strings and fails invisibly inside the
     // scheduler forever; reject them here so typos surface at save time.
     if let Err(err) = cron::validate_cron_schedule(&config.cron_schedule) {
@@ -469,8 +532,8 @@ pub(crate) async fn update_config(
     }
     // External-input validation is scoped to the cron-job models this save
     // ADDS, so an unreachable upstream never fails an unrelated save.
-    let store = SystemConfigStore::from_env();
-    let before = store.load_readonly(&conn.index_db)?;
+    let condition = config_if_match(&headers)?;
+    let before = store.load_for_update(&conn.index_db, &condition)?;
     let added = newly_scheduled_inference_ids(&before, &config);
     validate_external_inputs(&job_inference_context().primary, &added).await?;
     // Normalize retired quantizer kinds in the saved section; rejecting them
@@ -487,7 +550,7 @@ pub(crate) async fn update_config(
             return Err(ApiError::bad_request(message));
         }
     }
-    store.save(&conn.index_db, &config)?;
+    store.save_if_matching(&conn.index_db, &config, &query.remove_cron_jobs, &condition)?;
     let config = store.load(&conn.index_db)?;
     let _ = continuous_scan::notify_config_change(&conn.index_db).await;
     let _ = cron::notify_config_change(&conn.index_db).await;
@@ -590,15 +653,23 @@ async fn validate_external_inputs(
     summary = "Get the current system configuration",
     params(DbQueryParams),
     responses(
-        (status = 200, description = "Current system configuration", body = SystemConfig)
+        (status = 200, description = "Current system configuration", body = SystemConfig,
+            headers(("ETag" = String, description = "Strong validator of the stored configuration. Send unchanged as If-Match on PUT to detect concurrent edits."))
+        )
     )
 )]
 pub(crate) async fn get_config(
     conn: DbConnection<ReadOnly>,
-) -> Result<Json<SystemConfig>, ApiError> {
+) -> Result<(HeaderMap, Json<SystemConfig>), ApiError> {
     let store = SystemConfigStore::from_env();
-    let config = store.load(&conn.index_db)?;
-    Ok(Json(config))
+    let (config, etag) = store.load_with_etag(&conn.index_db)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ETAG, etag.parse().expect("quoted hexadecimal ETag"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok((headers, Json(config)))
 }
 
 #[utoipa::path(
@@ -749,8 +820,13 @@ pub(crate) struct ScanFailure {
 pub(crate) struct JobItemFailure {
     /// Row id, stable for as long as the row lives.
     id: i64,
-    /// The `data_jobs` id of the job that failed the item; see `FailedJob`.
+    /// The internal `data_jobs` ID of the job that failed the item. It can
+    /// differ from the History ID.
     job_id: i64,
+    /// The History ID (`data_log.id`) shared with Job History and
+    /// `FailedJobRecord.log_id`. This links the item to its job on any page.
+    /// Null only when no history row names the job.
+    log_id: Option<i64>,
     sha256: String,
     /// A representative path of the item; null if none remain.
     path: Option<String>,
@@ -877,6 +953,7 @@ pub(crate) async fn get_extraction_failures(
             .map(|row| JobItemFailure {
                 id: row.id,
                 job_id: row.job_id,
+                log_id: row.log_id,
                 sha256: row.item_sha256,
                 path: row.path,
                 mime_type: row.mime_type,
@@ -1010,14 +1087,16 @@ pub(crate) async fn get_vector_quants(
 ) -> Result<Json<VectorQuantStatus>, ApiError> {
     // Invalid config is inert everywhere else (no reconcile action); here it
     // is worth surfacing, since the card is exactly where the user would fix
-    // it.
-    let desired =
-        crate::db::vector_quants::load_desired_state(&conn.index_db).ok_or_else(|| {
-            ApiError::bad_request(
-                "The [vector_quants] section of this database's config.toml is invalid; \
-             fix it to manage quant profiles.",
-            )
-        })?;
+    // it. A config.toml that cannot be read or parsed fails as on
+    // `GET /jobs/config`.
+    let config = SystemConfigStore::from_env().load(&conn.index_db)?;
+    let quants = crate::db::system_config::effective_vector_quants(&config);
+    let desired = crate::db::vector_quants::resolve_desired(&quants).map_err(|reason| {
+        ApiError::bad_request(format!(
+            "The [vector_quants] section of this database's config.toml is invalid: {reason}. \
+             Fix it to manage quant profiles."
+        ))
+    })?;
     // Drift alone doesn't mean the user has to do anything: every action that
     // creates drift also enqueues the reconcile that resolves it. Report the
     // in-flight job so the card can say "converging" instead of "act now".
@@ -1319,6 +1398,40 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn config_if_match_parses_strong_lists_and_ignores_weak_tags() {
+        let mut headers = HeaderMap::new();
+        assert!(matches!(
+            config_if_match(&headers).unwrap(),
+            ConfigIfMatch::Unconditional
+        ));
+        headers.insert(header::IF_MATCH, "*".parse().unwrap());
+        assert!(matches!(
+            config_if_match(&headers).unwrap(),
+            ConfigIfMatch::Exists
+        ));
+        headers.insert(header::IF_MATCH, r#"W/"stale", "a,b""#.parse().unwrap());
+        headers.append(header::IF_MATCH, r#""current""#.parse().unwrap());
+        let ConfigIfMatch::Tags(tags) = config_if_match(&headers).unwrap() else {
+            panic!("expected tags")
+        };
+        assert_eq!(tags, [br#""a,b""#.as_slice(), br#""current""#.as_slice()]);
+        headers.insert(header::IF_MATCH, r#"W/"current""#.parse().unwrap());
+        assert!(
+            matches!(config_if_match(&headers).unwrap(), ConfigIfMatch::Tags(tags) if tags.is_empty())
+        );
+        for invalid in [
+            r#"*, "a""#,
+            "unquoted",
+            r#""open"#,
+            r#""a" "b""#,
+            r#""a b""#,
+        ] {
+            headers.insert(header::IF_MATCH, invalid.parse().unwrap());
+            assert!(config_if_match(&headers).is_err(), "{invalid}");
+        }
+    }
+
     fn config_scheduling(inference_ids: &[&str]) -> SystemConfig {
         SystemConfig {
             cron_jobs: inference_ids
@@ -1383,7 +1496,7 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::inferio_client::tests::loopback_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -1415,9 +1528,7 @@ mod tests {
         // A server that is not listening at all (the "inference server is
         // down" deployment) behaves the same way: silent for an empty set,
         // an error once there is something to validate.
-        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = dead.local_addr().unwrap();
-        drop(dead);
+        let (_held, dead_addr) = crate::inferio_client::tests::closed_port();
         let dead_url = format!("http://{dead_addr}");
         let unreachable =
             crate::inferio_client::InferenceApiClient::new_with_metadata_cache(&dead_url, false)
@@ -1466,6 +1577,16 @@ mod tests {
         let uri: Uri = "/x?queue_ids=3".parse().unwrap();
         let Query(q) = Query::<QueueCancelQuery>::try_from_uri(&uri).unwrap();
         assert_eq!(q.queue_ids, vec![3]);
+
+        // Optional: an old client's PUT carries only the DB names.
+        let uri: Uri = "/api/jobs/config?index_db=a".parse().unwrap();
+        let Query(q) = Query::<ConfigUpdateQuery>::try_from_uri(&uri).unwrap();
+        assert!(q.remove_cron_jobs.is_empty());
+        let uri: Uri = "/api/jobs/config?index_db=a&remove_cron_jobs=2&remove_cron_jobs=0"
+            .parse()
+            .unwrap();
+        let Query(q) = Query::<ConfigUpdateQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.remove_cron_jobs, vec![2, 0]);
     }
 
     /// Every failures filter is optional, so a bare request must parse into
@@ -1639,6 +1760,85 @@ mod tests {
         );
     }
 
+    /// Each job failure names its job's History ID itself, so the UI does not
+    /// have to find the job in `failed_jobs`, which pages separately. Here the
+    /// `data_jobs` and `data_log` ids all differ, the one-row page of
+    /// `failed_jobs` holds a different job, and a job with no history row
+    /// still lists its failure with a null History ID.
+    #[tokio::test]
+    async fn a_job_failure_carries_its_history_id_across_pages() {
+        use crate::db::job_failures::{JobItemFailureRecord, record_job_failures};
+        use crate::db::migrations::setup_test_databases;
+
+        let mut dbs = setup_test_databases().await;
+        for sql in [
+            "INSERT INTO items (id, sha256, md5, type, time_added) VALUES \
+             (1, 'sha_one', 'md5_one', 'image/png', '2026-09-01T00:00:00'), \
+             (2, 'sha_two', 'md5_two', 'image/png', '2026-09-01T00:00:00')",
+            "INSERT INTO setters (id, name) VALUES (1, 'clip/model-a')",
+            "INSERT INTO data_jobs (id, completed) VALUES (5, 1), (9, 1), (12, 1)",
+            // Job 12 has no history row (a pre-history DB, or a hand edit).
+            "INSERT INTO data_log (id, job_id, start_time, end_time, type, setter, \
+             batch_size, errors, completed, outcome) VALUES \
+             (41, 5, '2026-09-01T00:00:00', '2026-09-01T01:00:00', 'clip', \
+              'clip/model-a', 0, 1, 1, 'partial'), \
+             (42, 9, '2026-09-02T00:00:00', '2026-09-02T01:00:00', 'clip', \
+              'clip/model-a', 0, 1, 1, 'partial')",
+        ] {
+            sqlx::query(sql).execute(&mut dbs.index_conn).await.unwrap();
+        }
+        let failure = |sha: &str, at: &str| JobItemFailureRecord {
+            item_sha256: sha.to_string(),
+            setter_name: "clip/model-a".to_string(),
+            stage: crate::db::extraction_errors::STAGE_INFERENCE.to_string(),
+            error: "worker died".to_string(),
+            requeued: false,
+            occurred_at: at.to_string(),
+        };
+        // Newest failure first: job 5's, though job 9 is the newer job.
+        for (job_id, sha, at) in [
+            (5, "sha_one", "2026-09-03T00:00:00"),
+            (9, "sha_two", "2026-09-02T00:30:00"),
+            (12, "sha_one", "2026-08-01T00:00:00"),
+        ] {
+            let written = record_job_failures(&mut dbs.index_conn, job_id, &[failure(sha, at)])
+                .await
+                .unwrap();
+            assert_eq!(written, 1);
+        }
+
+        // No history row: still listed, with no History ID.
+        let all = crate::db::job_failures::list_job_failures(
+            &mut dbs.index_conn,
+            &crate::db::job_failures::JobFailureFilters::default(),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<(i64, Option<i64>)> = all.iter().map(|row| (row.job_id, row.log_id)).collect();
+        assert_eq!(ids, [(5, Some(41)), (9, Some(42)), (12, None)]);
+
+        let crate::db::migrations::InMemoryDatabases {
+            index_conn,
+            storage_conn,
+            user_data_conn,
+        } = dbs;
+        let _attached = (storage_conn, user_data_conn);
+        let db = DbConnection::<ReadOnly>::for_tests(index_conn, "test", "test");
+
+        let uri: Uri = "/api/jobs/data/failures?limit=1".parse().unwrap();
+        let query = Query::<ExtractionFailuresQuery>::try_from_uri(&uri).unwrap();
+        let Json(page) = get_extraction_failures(query, db).await.expect("failures");
+        assert_eq!(page.job_failures.len(), 1);
+        let row = &page.job_failures[0];
+        assert_eq!((row.job_id, row.log_id), (5, Some(41)));
+        let paged_jobs: Vec<i64> = page.failed_jobs.iter().map(|job| job.log_id).collect();
+        assert_eq!(
+            paged_jobs,
+            [42],
+            "the row's job is not on this failed_jobs page"
+        );
+    }
+
     /// A filter that can only describe a recorded verdict must not be
     /// answered with unfiltered job failures. The two job-side lists are
     /// omitted instead — documented on the schema, so an empty list is never
@@ -1716,6 +1916,63 @@ mod tests {
         // The vocabulary is offered back, so the caller can fix the typo.
         for class in ERROR_CLASSES {
             assert!(detail.contains(class), "{class} missing from: {detail}");
+        }
+    }
+
+    /// The quants card names what is wrong with config.toml: a file that
+    /// cannot be read or parsed fails as on `GET /jobs/config`, and an
+    /// invalid `[vector_quants]` section says what is invalid.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_quants_status_names_why_config_toml_cannot_be_used() {
+        use sqlx::Connection as _;
+        let _env = crate::test_utils::test_data_dir();
+        let duplicate = "[vector_quants]\ndefault = \"a\"\n\n\
+                         [[vector_quants.profiles]]\nname = \"a\"\nquantizer = \"int8\"\n\n\
+                         [[vector_quants.profiles]]\nname = \"a\"\nquantizer = \"int8\"\n";
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        for (index_db, contents, mode, status, detail) in [
+            (
+                "quants-unparsable",
+                "readonly = [\n",
+                0o644,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to parse system configuration",
+            ),
+            (
+                "quants-unreadable",
+                "",
+                0o000,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read system configuration",
+            ),
+            (
+                "quants-duplicate",
+                duplicate,
+                0o644,
+                StatusCode::BAD_REQUEST,
+                "The [vector_quants] section of this database's config.toml is invalid: \
+                 Duplicate vector quant profile name: a. Fix it to manage quant profiles.",
+            ),
+        ] {
+            if root && mode == 0o000 {
+                continue;
+            }
+            let path = SystemConfigStore::from_env().config_path(index_db);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+                .await
+                .unwrap();
+            let conn = DbConnection::<ReadOnly>::for_tests(conn, index_db, "test");
+            let query = Query(VectorQuantStatusQuery { counts: false });
+            let error = get_vector_quants(conn, query).await.err().unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(error.detail(), detail, "{index_db}");
+            assert_eq!(error.into_response().status(), status, "{index_db}");
         }
     }
 

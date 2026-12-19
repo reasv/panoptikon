@@ -3,7 +3,7 @@ use sqlx::Row;
 use utoipa::ToSchema;
 
 use crate::api_error::ApiError;
-use crate::db::job_failures::OUTCOME_SQL;
+use crate::db::job_failures::JobOutcomeSchema;
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
@@ -104,11 +104,13 @@ pub(crate) struct LogRecord {
     pub completed: i64,
     pub status: Option<i64>,
     /// How the job ended: `completed`, `partial`, `failed`, `cancelled` or
-    /// `running`; derived for rows from before the column ([`OUTCOME_SQL`]).
+    /// `running`; derived for rows from before the column, and for a DB not yet
+    /// migrated to it ([`JobOutcomeSchema`]).
     pub outcome: String,
     /// Attempted items with no verdict (`errors` minus `input_errors`).
     pub failed_items: i64,
-    /// Why the job ended as it did (`partial`, `failed`, `cancelled`).
+    /// Why the job ended as it did (`partial`, `failed`, `cancelled`). Always
+    /// null on a DB not yet migrated to the column.
     pub failure_reason: Option<String>,
 }
 
@@ -123,6 +125,8 @@ pub(crate) async fn get_all_data_logs(
     } else {
         0
     };
+    let schema = JobOutcomeSchema::read(conn).await?;
+    let outcome = schema.outcome_sql();
     let mut query = format!(
         r#"
         SELECT
@@ -144,16 +148,16 @@ pub(crate) async fn get_all_data_logs(
             data_load_time,
             inference_time,
             CASE
-                WHEN {OUTCOME_SQL} IN ('failed', 'cancelled') THEN 1
+                WHEN {outcome} IN ('failed', 'cancelled') THEN 1
                 WHEN data_log.completed = 1 THEN 0
                 WHEN data_log.job_id IS NULL THEN 1
                 ELSE 0
             END AS failed,
             data_log.completed,
             data_jobs.completed AS status,
-            {OUTCOME_SQL} AS outcome,
+            {outcome} AS outcome,
             MAX(data_log.errors - data_log.input_errors, 0) AS failed_items,
-            data_log.failure_reason
+            {failure_reason} AS failure_reason
         FROM data_log
         LEFT JOIN item_data 
             ON item_data.job_id = data_log.job_id
@@ -164,6 +168,7 @@ pub(crate) async fn get_all_data_logs(
         GROUP BY data_log.id
         ORDER BY start_time DESC
         "#,
+        failure_reason = schema.failure_reason_sql(),
     );
     if page_size.is_some() {
         query.push_str(" LIMIT ? OFFSET ?");
@@ -313,6 +318,8 @@ pub(crate) async fn delete_data_job_by_log_id(
                 ApiError::internal("Failed to delete data job")
             })?
             .rows_affected();
+        // Not a foreign key (see the migration), so its audit rows go here.
+        crate::db::job_failures::delete_job_failures(&mut *conn, job_id).await?;
     }
 
     Ok(deleted)
@@ -547,6 +554,113 @@ mod tests {
         assert_eq!(outcome(11), ("failed".to_string(), 1));
         assert_eq!(outcome(12), ("running".to_string(), 0));
         assert_eq!(outcome(13), ("cancelled".to_string(), 1));
+    }
+
+    /// A read-only server skips the startup migrations, so until a writable
+    /// start it serves an index DB from before the job-outcome migration,
+    /// through the read-only connection every history read uses. History and
+    /// the failures surface must still read it, without writing to it.
+    #[tokio::test]
+    async fn a_pre_upgrade_db_reads_through_a_read_only_connection() {
+        use sqlx::Connection;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        crate::db::migrations::migrate_index_db_file(&path)
+            .await
+            .unwrap();
+        let options = SqliteConnectOptions::new().filename(&path);
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        crate::db::job_failures::revert_job_outcome_migration(&mut conn).await;
+        for sql in [
+            "INSERT INTO data_jobs (id, completed) VALUES (1, 1), (2, -1)",
+            "INSERT INTO items (id, sha256, md5, type, time_added) \
+             VALUES (1, 'sha_one', 'md5_one', 'image/png', '2024-01-01T00:00:00')",
+            "INSERT INTO setters (id, name) VALUES (1, 'alpha')",
+            "INSERT INTO item_data \
+             (id, item_id, setter_id, data_type, idx, is_origin, is_placeholder, job_id) \
+             VALUES (1, 1, 1, 'tags', 0, 1, 0, 1)",
+            r#"INSERT INTO data_log
+                (id, job_id, start_time, end_time, type, setter, threshold, batch_size,
+                 image_files, video_files, other_files, total_segments, errors, input_errors,
+                 total_remaining, data_load_time, inference_time, completed)
+            VALUES
+                (10, 1, '2024-01-01T00:00:00', '2024-01-01T00:10:00', 'tags', 'alpha', 0.5, 32,
+                 1, 0, 0, 1, 0, 0, 0, 1.5, 2.5, 1),
+                (11, NULL, '2024-01-02T00:00:00', '2024-01-02T00:10:00', 'tags', 'alpha', 0.5, 32,
+                 1, 0, 0, 1, 4, 1, 0, 1.5, 2.5, 0),
+                (12, 1, '2024-01-03T00:00:00', '2024-01-03T00:00:00', 'tags', 'alpha', 0.5, 32,
+                 0, 0, 0, 0, 0, 0, 1, 0.0, 0.0, 0),
+                (13, 2, '2024-01-04T00:00:00', '2024-01-04T00:10:00', 'tags', 'alpha', 0.5, 32,
+                 1, 0, 0, 1, 0, 0, 3, 1.5, 2.5, 0)"#,
+        ] {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+
+        let before = std::fs::read(&path).unwrap();
+        let options = SqliteConnectOptions::new().filename(&path).read_only(true);
+        let mut ro = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+
+        let mut logs = get_all_data_logs(&mut ro, 1, Some(3)).await.unwrap();
+        logs.extend(get_all_data_logs(&mut ro, 2, Some(3)).await.unwrap());
+        let read: Vec<(i64, &str, i64, i64, i64)> = logs
+            .iter()
+            .map(|log| {
+                let outcome = log.outcome.as_str();
+                (
+                    log.id,
+                    outcome,
+                    log.failed,
+                    log.failed_items,
+                    log.items_in_db,
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (13, "cancelled", 1, 0, 0),
+                (12, "running", 0, 0, 1),
+                (11, "failed", 1, 3, 0),
+                (10, "completed", 0, 0, 1),
+            ]
+        );
+        assert!(logs.iter().all(|log| log.failure_reason.is_none()));
+        assert_eq!(logs[0].status, Some(-1));
+
+        use crate::db::job_failures::{self, JobFailureFilters};
+        let filters = JobFailureFilters::default();
+        assert_eq!(
+            job_failures::count_job_failures(&mut ro, &filters)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            job_failures::list_job_failures(&mut ro, &filters)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(job_failures::count_failed_jobs(&mut ro).await.unwrap(), 2);
+        let jobs = job_failures::list_failed_jobs(&mut ro, None, 0)
+            .await
+            .unwrap();
+        let ids: Vec<i64> = jobs.iter().map(|job| job.log_id).collect();
+        assert_eq!(ids, [13, 11]);
+
+        ro.close().await.unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the read wrote nothing"
+        );
     }
 
     // Ensures setter totals return counts per setter.
