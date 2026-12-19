@@ -7,7 +7,7 @@ bytes of a single msgpack-encoded map. See docs/inferio-worker-protocol.md.
 from __future__ import annotations
 
 import struct
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 import msgpack
 
@@ -54,23 +54,34 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
     return bytes(buf)
 
 
-def read_frame(stream: BinaryIO) -> dict | None:
-    """Read one frame. Returns None on clean EOF at a frame boundary."""
+def read_frame(
+    stream: BinaryIO, *, on_header: Callable[[int], None] | None = None
+) -> dict | None:
+    """Read a frame. A receipt acknowledges its bounded header only.
+
+    Clean EOF between frames returns None without invoking the callback.
+    """
     header = _read_exact(stream, 4)
     if len(header) == 0:
         return None
     if len(header) < 4:
         raise ProtocolError("EOF in the middle of a frame header")
     (length,) = struct.unpack("<I", header)
+    if length == 0:
+        raise ProtocolError("Empty frame payload")
     if length > MAX_FRAME_BYTES:
         raise ProtocolError(
             f"Declared frame length {length} exceeds the {MAX_FRAME_BYTES} limit"
         )
+    if on_header is not None:
+        on_header(length)
     payload = _read_exact(stream, length)
     if len(payload) < length:
         raise ProtocolError("EOF in the middle of a frame payload")
     try:
         message = msgpack.unpackb(payload, raw=False)
+    except MemoryError:
+        raise
     except Exception as e:
         raise ProtocolError(f"Frame payload is not valid msgpack: {e}") from e
     if not isinstance(message, dict):

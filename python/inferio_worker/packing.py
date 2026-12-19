@@ -166,6 +166,15 @@ SHRINK_RESIDUAL_HOLD_S = 30.0
 # `MIN_RELEASE_MB` past it.
 _unreleased_slack: tuple[int, float] | None = None
 
+# Free readings of a discrete GPU's own memory: not host RAM, Metal, or an
+# APU's figure, whose GTT term is backed by RAM.
+DISCRETE_FREE_SOURCES = ("nvml", "amdgpu-sysfs", "torch")
+
+# `(free_mb, monotonic time)` before the last mid-window pressure release. For
+# `SHRINK_RESIDUAL_HOLD_S` no other runs unless free falls `MIN_RELEASE_MB`
+# below that figure.
+_pressure_release: tuple[int, float] | None = None
+
 
 class WindowFailure(Exception):
     """A packed batch failed. Carries the measurements of the batches that ran,
@@ -193,9 +202,11 @@ def reset_comparator() -> None:
 def reset_shrink_state() -> None:
     """Forget the reactive-shrink hysteresis."""
     global _under_grant_windows, _blind_released, _unreleased_slack
+    global _pressure_release
     _under_grant_windows = 0
     _blind_released = False
     _unreleased_slack = None
+    _pressure_release = None
 
 
 def note_trimmed() -> None:
@@ -425,6 +436,51 @@ def impl_canvas_pixels(instance: Any) -> int | None:
         return None
 
 
+class _TileGrid(NamedTuple):
+    """The processor's dynamic grid. Keep in sync with cost.rs::TileGrid."""
+
+    size: int
+    max_tiles: int
+    thumbnail: bool
+
+    @property
+    def canvas(self) -> int:
+        return (self.max_tiles + int(self.thumbnail and self.max_tiles > 1)) * self.size**2
+
+    def pixels(self, shape: tuple[int, int] | None) -> int:
+        if shape is None:
+            return self.canvas
+        width, height = shape
+        aspect, area = width / height, width * height
+        tile = self.size**2
+        best, score = 1, -1.0
+        for cols in range(1, self.max_tiles + 1):
+            for rows in range(1, self.max_tiles // cols + 1):
+                count, target = cols * rows, cols / rows
+                coverage = min(count * tile / area, 0.6)
+                value = coverage * min(target / aspect, aspect / target)
+                # The processor tests smaller grids first and keeps ties.
+                if value > score or (value == score and count < best):
+                    best, score = count, value
+        return tile * (best + int(self.thumbnail and best > 1))
+
+
+def _tile_grid(value: Any, cap: int | None) -> _TileGrid | None:
+    if not isinstance(value, dict) or value.keys() != {"size", "max_tiles", "thumbnail"}:
+        return None
+    size, limit, thumbnail = value["size"], value["max_tiles"], value["thumbnail"]
+    if (
+        type(size) is not int or not 1 <= size <= 65_535
+        or type(limit) is not int or not 1 <= limit <= 64
+        or not isinstance(thumbnail, bool)
+    ):
+        return None
+    grid = _TileGrid(size, limit, thumbnail)
+    if grid.canvas > 2**32 - 1 or (cap is not None and cap != grid.canvas):
+        return None
+    return grid
+
+
 def resolve_canvas_pixels(grant: dict[str, Any], instance: Any, unit: str) -> int | None:
     """The per-item pixel cap for this window: the grant, then the impl's own
     input resolution, then uncapped. `pixel` inputs only; logged once.
@@ -432,6 +488,10 @@ def resolve_canvas_pixels(grant: dict[str, Any], instance: Any, unit: str) -> in
     if unit != "pixel":
         return None
     declared = _positive_int(grant.get("canvas_pixels"))
+    grid = _tile_grid(grant.get("tile_grid"), declared)
+    if grid is not None:
+        _log_canvas_once("the processor's tile grid", grid.canvas, grid)
+        return grid.canvas
     if declared is not None:
         _log_canvas_once("the orchestrator's grant", declared)
         return declared
@@ -446,11 +506,16 @@ def resolve_canvas_pixels(grant: dict[str, Any], instance: Any, unit: str) -> in
 _canvas_logged = False
 
 
-def _log_canvas_once(source: str | None, pixels: int | None) -> None:
+def _log_canvas_once(
+    source: str | None, pixels: int | None, grid: _TileGrid | None = None
+) -> None:
     global _canvas_logged
     if _canvas_logged:
         return
     _canvas_logged = True
+    if grid is not None:
+        logger.info("pricing each input by its processor's tile grid %s", grid)
+        return
     if source is None:
         logger.info(
             "no per-item pixel canvas declared or discoverable; pricing raw "
@@ -598,6 +663,7 @@ def price_window(
     unit: str,
     canvas_pixels: int | None = None,
     max_tokens: int | None = None,
+    tile_grid: Any = None,
 ) -> PricedWindow:
     """`price_inputs` plus the uncapped prices, reading each header once.
     `shapes` is None for a non-`pixel` window."""
@@ -610,6 +676,11 @@ def price_window(
         return PricedWindow(units, units, None)
     shapes = _shape_readings(inputs)
     readings = _areas(shapes)
+    grid = _tile_grid(tile_grid, cap)
+    if grid is not None:
+        return PricedWindow(
+            [grid.pixels(shape) for shape in shapes], _pixel_units(readings, None), shapes
+        )
     if cap is None:
         units = _pixel_units(readings, None)
         return PricedWindow(units, units, shapes)
@@ -805,14 +876,15 @@ def price_inputs(
     unit: str,
     canvas_pixels: int | None = None,
     max_tokens: int | None = None,
+    tile_grid: Any = None,
 ) -> list[int]:
     """Per-input units in the model's cost dimension. Never zero, never raises.
+    `tile_grid` prices the processor's output, where declared. Otherwise
     `canvas_pixels` and `max_tokens` cap the per-item price.
     """
     units: list[int] = []
     if unit == "pixel":
-        cap = canvas_pixels if canvas_pixels and canvas_pixels > 0 else None
-        return _pixel_units(_areas(_shape_readings(inputs)), cap)
+        return price_window(inputs, unit, canvas_pixels, max_tokens, tile_grid).units
     if unit == "token":
         return _token_units(_raw_token_units(inputs), max_tokens)
     if unit == "audio-second":
@@ -898,6 +970,8 @@ class LiveBudget(NamedTuple):
     ram_mb: tuple[int | None, int | None] | None
     clamped: dict[str, Any] | None
     gtt_mb: tuple[int, int] | None = None
+    # MiB of `fixed_mb` credited as already held.
+    held_mb: int = 0
 
 
 # `clamped.reason` when host RAM, not the device, shrank a GPU worker's batch.
@@ -922,6 +996,29 @@ def _scaled(
     return min(unit_budget, max(1, int(unit_budget * left_mb / per_units_mb + 0.5)))
 
 
+def _wire_mb(grant: dict[str, Any], key: str) -> int | None:
+    """A nonnegative integer grant field, or None when absent or malformed
+    (an older orchestrator sends none of the newer fields)."""
+    value = grant.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _held_credit_mb(
+    fixed_mb: int, fixed_allocated_mb: int | None, held_mb: int
+) -> int:
+    """How much of the grant's `fixed_mb` (driver MiB) the `held_mb` the
+    worker still holds allocated since load (tensor MiB) covers. With the
+    grant's `fixed_allocated_mb`, the fixed part before the pool margin,
+    held MiB count at the grant's own ratio; without it, one for one."""
+    if fixed_mb <= 0 or held_mb <= 0:
+        return 0
+    if fixed_allocated_mb and fixed_allocated_mb <= fixed_mb:
+        return min(fixed_mb, held_mb * fixed_mb // fixed_allocated_mb)
+    return min(fixed_mb, held_mb)
+
+
 def clamp_to_live_memory(
     unit_budget: int,
     grant_mb: int | None,
@@ -931,6 +1028,8 @@ def clamp_to_live_memory(
     keep_pool: bool = False,
     ram_held_mb: int = 0,
     ram_fixed_mb: int = 0,
+    fixed_allocated_mb: int | None = None,
+    device_reserve_mb: int = 0,
 ) -> LiveBudget:
     """Shrink the budget if the memory this batch can spend has fallen below
     what the grant assumed.
@@ -940,8 +1039,12 @@ def clamp_to_live_memory(
     allocation, and a grant may include it. The grant's `fixed_mb` is what a
     batch costs whatever its size: only the rest of both figures scales, and
     what the worker still holds allocated of it since load counts as
-    spendable, since the batch does not allocate that again. The reading is
-    taken even for a memory-blind grant (`mb <= 0`), so it is always reported.
+    spendable, since the batch does not allocate that again. On a discrete
+    GPU's reading, a grant's `fixed_allocated_mb` converts the held MiB to
+    the fixed part's driver MiB; elsewhere they count one for one. The
+    reading is taken even for a memory-blind grant (`mb <= 0`), so it is
+    always reported. A discrete GPU's free memory counts only above the
+    grant's `device_reserve_mb`; `free_mb` is reported as read.
 
     Free host RAM counts only above `ram_reserve_mb`, which the orchestrator
     keeps free: in a RAM-priced worker's reading, in the RAM an MPS reading
@@ -952,7 +1055,8 @@ def clamp_to_live_memory(
     same way above its own fixed cost, rounding down to keep the reserve.
     Run at the smaller of the two budgets.
     While above the reserve, count the part of this booking the worker
-    already holds from earlier batches of this window.
+    already holds from earlier batches of this window; on a RAM-priced
+    worker, likewise up to `fixed_mb` of the device budget.
     """
     reading = memory.free_total_reading()
     free_mb, free_source = reading.free_mb, reading.source
@@ -964,7 +1068,7 @@ def clamp_to_live_memory(
     gtt_mb = None
     if reading.gtt_free_mb is not None and reading.ram_available_mb is not None:
         gtt_mb = (reading.gtt_free_mb, reading.ram_available_mb)
-    shrunk, clamped = unit_budget, None
+    shrunk, clamped, held_mb = unit_budget, None, 0
     if grant_mb and grant_mb > 0 and free_mb is not None:
         if gtt_mb is not None:
             # Free VRAM, plus the GTT that RAM above the reserve backs.
@@ -984,9 +1088,21 @@ def clamp_to_live_memory(
                 room_mb = max(room_mb, 0)
         else:
             reserve_mb = ram_reserve_mb if free_source == "ram" else 0
+            if free_source in DISCRETE_FREE_SOURCES:
+                # The grant's own device reserve, kept for other programs.
+                reserve_mb = device_reserve_mb
             room_mb = max(free_mb - reserve_mb, 0)
         pool_mb = memory.releasable_pool_mb() or 0
-        held_mb = min(fixed_mb, memory.held_since_load_mb())
+        discrete = free_source in DISCRETE_FREE_SOURCES and gtt_mb is None
+        held_mb = _held_credit_mb(
+            fixed_mb,
+            fixed_allocated_mb if discrete else None,
+            memory.held_since_load_mb(),
+        )
+        if free_source == "ram" and room_mb > 0:
+            # A RAM-priced worker's held memory is what earlier batches of
+            # this window left resident: the grant priced it in the fixed part.
+            held_mb = min(fixed_mb, ram_held_mb)
         spendable_mb = max(room_mb + pool_mb + held_mb, 0)
         shrunk = _scaled(unit_budget, spendable_mb, grant_mb, fixed_mb)
         if shrunk < unit_budget:
@@ -1046,7 +1162,73 @@ def clamp_to_live_memory(
                     "free_mb": host_free_mb,
                     "reason": HOST_RAM_REASON,
                 }
-    return LiveBudget(shrunk, free_mb, free_source, ram_mb, clamped, gtt_mb)
+    return LiveBudget(shrunk, free_mb, free_source, ram_mb, clamped, gtt_mb, held_mb)
+
+
+def release_under_pressure(
+    live: LiveBudget,
+    previous_free_mb: int | None,
+    device_reserve_mb: int | None,
+    grant_mb: int | None,
+    fixed_mb: int,
+    granted: int,
+    priced: int,
+) -> bool:
+    """Release the pool between two batches of a window when the device's
+    free memory crossed below the grant's `device_reserve_mb` since the
+    previous batch's reading, `previous_free_mb` (another program took
+    it), and the releasable pool exceeds this batch's own need by at least
+    `MIN_RELEASE_MB`; returns whether it ran. The caller runs it at most
+    once a window; pressure at a window's start is the ledger's.
+
+    The need is the grant's price of `priced` units: its fixed part less what
+    is held, and the per-unit rest pro rata. The batch then regrows only
+    that, so the next batch of the same size finds no excess. A discrete
+    GPU's reading only. For `SHRINK_RESIDUAL_HOLD_S` after a release no other
+    runs unless free falls `MIN_RELEASE_MB` below where it was before it.
+    """
+    global _pressure_release
+    free_mb = live.free_mb
+    if (
+        not device_reserve_mb
+        or not grant_mb
+        or grant_mb <= 0
+        or free_mb is None
+        or previous_free_mb is None
+        or not free_mb < device_reserve_mb <= previous_free_mb
+        or live.free_source not in DISCRETE_FREE_SOURCES
+        or live.gtt_mb is not None
+    ):
+        return False
+    if (
+        _pressure_release is not None
+        and free_mb > _pressure_release[0] - MIN_RELEASE_MB
+        and time.monotonic() - _pressure_release[1] < SHRINK_RESIDUAL_HOLD_S
+    ):
+        return False
+    pool_mb = memory.releasable_pool_mb()
+    if pool_mb is None:
+        return False
+    slack_mb = max(0, pool_mb - (memory.unreturnable_split_mb() or 0))
+    per_unit_mb = max(grant_mb - fixed_mb, 0)
+    need_mb = max(fixed_mb - live.held_mb, 0)
+    need_mb += -(-per_unit_mb * priced // max(granted, 1))
+    if slack_mb - need_mb < MIN_RELEASE_MB:
+        return False
+    if not memory.empty_cache(memory.SHRINK_RELEASE):
+        return False
+    note_trimmed()
+    _pressure_release = (free_mb, time.monotonic())
+    logger.info(
+        "free GPU memory fell to %d MiB, below the %d MiB reserve, while this "
+        "worker's pool held %d MiB more than its next batch needs (%d MiB); "
+        "released the pool (empty_cache) so another program can use it",
+        free_mb,
+        device_reserve_mb,
+        slack_mb - need_mb,
+        need_mb,
+    )
+    return True
 
 
 # --- Running a window ---
@@ -1060,6 +1242,72 @@ def _input_size(entry: Any) -> int:
     if shape is not None:
         return shape[0] * shape[1]
     return _text_bytes(file if file is not None else getattr(entry, "data", None))
+
+
+def _input_slots(
+    instance: Any,
+    inputs: Sequence[Any],
+    unit: str,
+    units: list[int],
+    limit: int | None,
+) -> tuple[list[int], list[int], list[Any]]:
+    """One input may exceed the packing target. A fitted per-input limit
+    instead describes what fits alone. Keep each refusal in its original
+    output slot and leave it out of the measured work. Only Metal raises
+    the host's byte estimate to the processed token length."""
+    outputs: list[Any] = [None] * len(inputs)
+    on_mac = memory.device_kind() == "mps"
+    if unit == "token" and on_mac:
+        units = _metal_token_units(instance, inputs, units)
+    pending = []
+    for index, price in enumerate(units):
+        if limit is not None and price > limit:
+            where, advice = (
+                ("memory on this Mac", "Close other applications or check the GPU-MPS limit")
+                if on_mac
+                else ("host RAM", "Close other applications")
+            )
+            outputs[index] = {
+                "__error__": {
+                    "class": "transient",
+                    "message": (
+                        f"This input is too large for the available {where}. "
+                        f"Estimated size in {unit}s is {price:,}, with room for {limit:,}. "
+                        f"{advice} and retry."
+                    ),
+                }
+            }
+        else:
+            pending.append(index)
+    return units, pending, outputs
+
+
+def run_unbatched_window(
+    instance: Any, inputs: Sequence[Any], grant: dict[str, Any]
+) -> dict[str, Any]:
+    """With batching disabled, pass all eligible inputs to one predict call.
+    The per-input memory limit still applies, even without a packing budget.
+    """
+    limit = grant.get("max_input_units")
+    if limit is None:
+        return run_grantless_window(instance, inputs)
+    unit = str(grant.get("unit") or "item")
+    prices = price_inputs(
+        inputs, unit,
+        resolve_canvas_pixels(grant, instance, unit),
+        resolve_max_tokens(grant, instance, unit),
+        grant.get("tile_grid"),
+    )
+    _, pending, outputs = _input_slots(instance, inputs, unit, prices, limit)
+    if not pending:
+        return {"outputs": outputs, "measurements": []}
+    if len(pending) == len(inputs):
+        return run_grantless_window(instance, inputs)
+    payload = run_grantless_window(instance, [inputs[i] for i in pending])
+    for index, result in zip(pending, payload["outputs"], strict=True):
+        outputs[index] = result
+    payload["outputs"] = outputs
+    return payload
 
 
 def run_grantless_window(instance: Any, inputs: Sequence[Any]) -> dict[str, Any]:
@@ -1450,7 +1698,8 @@ def run_window(
 
     `emit_memory` (handshake `batch_memory_frames`) receives a fresh memory
     sample after every batch but the last, so the orchestrator sees the pool
-    grow mid-window."""
+    grow mid-window. With negotiated receipts the frame also announces
+    the next attempted batch, including the first one and retries."""
     unit = str(grant.get("unit") or "item")
     aggregation = str(grant.get("aggregation") or "count")
     budget = grant.get("unit_budget")
@@ -1469,6 +1718,8 @@ def run_window(
     fixed_mb = grant.get("fixed_mb")
     fixed_mb = max(0, int(fixed_mb)) if isinstance(fixed_mb, int) else 0
     keep_pool = grant.get("keep_pool") is True
+    fixed_allocated_mb = _wire_mb(grant, "fixed_allocated_mb")
+    device_reserve_mb = _wire_mb(grant, "device_reserve_mb")
 
     # Reactive shrink: the one point where nothing is in flight.
     trimmed = maybe_shrink(grant_mb)
@@ -1476,7 +1727,7 @@ def run_window(
     # Priced once, outside every timed section.
     canvas = resolve_canvas_pixels(grant, instance, unit)
     max_tokens = resolve_max_tokens(grant, instance, unit)
-    prices = price_window(inputs, unit, canvas, max_tokens)
+    prices = price_window(inputs, unit, canvas, max_tokens, grant.get("tile_grid"))
     units, raw_units = prices.units, prices.raw
     watch_mixing = canvas is not None and _pads_without_a_canvas(instance)
     # A non-`pixel` window read none of the headers the shape ceiling needs.
@@ -1484,31 +1735,15 @@ def run_window(
     if shapes is None and callable(getattr(instance, MAX_BATCH_ATTR, None)):
         shapes = _shape_readings(inputs)
 
-    outputs: list[Any] = [None] * len(inputs)
-    measurements: list[dict[str, Any]] = []
-    # One input can legally exceed the packing target. A fitted Metal
-    # limit instead describes what would fit if that input ran alone.
-    # Preserve slot order and never train the ledger on work we skipped.
     limit = grant.get("max_input_units")
-    if unit == "token" and (limit is not None or memory.device_kind() == "mps"):
-        units = _metal_token_units(instance, inputs, units)
-    pending = []
-    for index, price in enumerate(units):
-        if limit is not None and price > limit:
-            outputs[index] = {
-                "__error__": {
-                    "class": "transient",
-                    "message": (
-                        "This input is too large for the available memory on this Mac. "
-                        f"Estimated size in {unit}s is {price:,}, with room for {limit:,}. "
-                        "Close other applications or check the GPU-MPS limit and retry."
-                    ),
-                }
-            }
-        else:
-            pending.append(index)
+    units, pending, outputs = _input_slots(instance, inputs, unit, units, limit)
+    measurements: list[dict[str, Any]] = []
+    announce = grant.get("batch_starts") is True
+    previous_sample: dict[str, Any] | None = None
     # The smallest priced units of a batch that failed on a shape ceiling.
     split_from: int | None = None
+    # After an absorbed OOM in a `sum` window: units proven to fit, at most.
+    unit_cap: int | None = None
     # The priced units of every batch in this window that ran whole.
     ran_whole: list[int] = []
     # The one clamp this window reports for its splits: `to_units` is the
@@ -1538,8 +1773,13 @@ def run_window(
     # The grant already nets out earlier windows' resident growth. Like
     # the ledger, estimate reuse from RSS (which can include live outputs).
     # Count only growth left by a successful batch and still resident now.
-    rss_start = memory.ram_pool_mb()[1] if ram_grant_mb > 0 else None
+    resident = ram_grant_mb > 0 or memory.device_kind() == memory.DEVICE_KIND_CPU
+    rss_start = memory.ram_pool_mb()[1] if resident else None
     rss_after = None
+    # The last batch's pre-batch reading, and whether this window released
+    # its pool for another program (`release_under_pressure`).
+    previous: LiveBudget | None = None
+    pressure_released = False
     while pending:
         # Re-plan per batch: the clamp can shrink the budget mid-window.
         ram_held_mb = 0
@@ -1551,15 +1791,20 @@ def run_window(
         live = clamp_to_live_memory(
             budget, grant_mb, ram_reserve_mb, ram_grant_mb, fixed_mb, keep_pool,
             ram_held_mb=ram_held_mb, ram_fixed_mb=ram_fixed_mb,
+            fixed_allocated_mb=fixed_allocated_mb,
+            device_reserve_mb=device_reserve_mb or 0,
         )
         # A dense sequence can fit on its own and still overrun the grant
         # when every neighbour is padded to the same length.
         remaining_units = [units[index] for index in pending]
         remaining_raw = [raw_units[index] for index in pending]
+        target = min(live.units, limit) if limit is not None else live.units
+        if unit_cap is not None:
+            target = min(target, unit_cap)
         plan = plan_batches(
             remaining_units,
             aggregation,
-            min(live.units, limit) if limit is not None else live.units,
+            target,
             cap_items,
             tiebreak=remaining_raw,
         )
@@ -1587,17 +1832,36 @@ def run_window(
         # allocator never frees its cache to retry, so a larger batch would
         # add fresh blocks beside cached ones too small to reuse.
         spill_host = memory.spill_capable()
-        if (
+        released = (
             spill_host
             and memory.outgrows_pool(priced)
             and memory.empty_cache(memory.GROWTH_RELEASE)
-        ):
-            # The pre-batch free reading must include what was released. The
-            # throughput comparator is kept: every growing batch here regrows
-            # from a release, so they stay comparable.
+        )
+        # The throughput comparator is kept: every growing batch on a spill
+        # host regrows from a release, so they stay comparable.
+        if not released and not pressure_released and previous is not None:
+            # A delta is only meaningful within one free source.
+            same_source = previous.free_source == live.free_source
+            released = pressure_released = release_under_pressure(
+                live,
+                previous.free_mb if same_source else None,
+                device_reserve_mb, grant_mb, fixed_mb, granted, priced,
+            )
+        if released:
+            # The pre-batch free reading must include what was released.
             reading = memory.free_total_reading()
             live = live._replace(free_mb=reading.free_mb, free_source=reading.source)
+        previous = live
 
+        if announce and emit_memory is not None:
+            # One frame per attempt, no extra device read or acknowledgment.
+            # A failed batch need not have left any allocator sample at all.
+            emit_memory({
+                **(previous_sample or {}),
+                "next_batch_units": priced,
+                "next_batch_items": len(batch),
+            })
+            previous_sample = None
         memory.count_paging_from_last_reading(True)
         state = memory.begin_batch()
         # The `finally` stops this batch's sampler on any raise.
@@ -1793,6 +2057,11 @@ def run_window(
                 # without turning a transient failure into a shape ceiling.
                 if executed and executed < len(batch):
                     cap_items = executed
+                    if aggregation == "sum":
+                        # Some `executed` of these items ran together; no
+                        # such set costs less than the cheapest of them.
+                        proven = sum(sorted(units[i] for i in batch)[:executed])
+                        unit_cap = proven if unit_cap is None else min(unit_cap, proven)
                 logger.warning(
                     "the impl's own halving loop absorbed %d out-of-memory "
                     "condition(s) inside a batch of %d inputs; reporting it as a "
@@ -1822,8 +2091,6 @@ def run_window(
         remaining = set(pending) - set(batch)
         pending = [index for index in pending if index in remaining]
 
-        # Per-batch memory frame while work remains (the reply carries the
-        # last). A fresh reading, so free and pool describe the same instant.
         if measurement.get("spilled"):
             reserved_mb = sample["reserved_mb"]
             released = _release_spilled_pool()
@@ -1834,10 +2101,14 @@ def run_window(
             after_mb = pool_off_device_mb(sample)
             halved = budget < before and bool(pending)
             _log_spill(reserved_mb, off_device_mb, released, halved, after_mb)
+        # Share the fresh reading with the next batch announcement when
+        # supported. The final reply carries the last reading.
         if emit_memory is not None and pending:
             if sample is None:
                 sample = memory.device_memory_sample()
-            if sample is not None:
+            if announce:
+                previous_sample = sample
+            elif sample is not None:
                 emit_memory(sample)
 
     payload: dict[str, Any] = {"outputs": outputs, "measurements": measurements}

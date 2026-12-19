@@ -38,6 +38,7 @@ class FasterWhisperModel(InferenceModel):
 
     def load(self) -> None:
         import ctranslate2
+        import torch
         from faster_whisper import WhisperModel
 
         if self._model_loaded:
@@ -47,11 +48,12 @@ class FasterWhisperModel(InferenceModel):
         self.devices = [
             self.devices[0]
         ]  # Disable multi-GPU due to https://github.com/SYSTRAN/faster-whisper/issues/149
-        # The resolved device decides, not CTranslate2's probe. A `cuda`
-        # device runs on the CPU when this CT2 build sees no GPU (the PyPI
-        # wheel has no ROCm backend).
+        # ROCm torch also spells an AMD device "cuda". The PyPI CT2
+        # wheel has no ROCm backend and its probe on a mixed host would
+        # find an unrelated NVIDIA card outside the HIP pin.
         cuda = (
             self.devices[0].type == "cuda"
+            and not getattr(torch.version, "hip", None)
             and ctranslate2.get_cuda_device_count() > 0
         )
         kind = "cuda" if cuda else "cpu"
@@ -67,6 +69,13 @@ class FasterWhisperModel(InferenceModel):
             # num_workers=len(self.devices),
             **self.init_args,
         )
+        # CT2 owns its CUDA allocations. Its resolved device is the
+        # authority because "auto" can fall back to the CPU.
+        engine = getattr(self.model, "model", None)
+        actual = getattr(engine, "device", None)
+        if actual not in ("cpu", "cuda"):
+            actual = None if cuda else "cpu"
+        self._inferio_external_device_kind = actual
         self._model_loaded = True
 
     def unload(self) -> None:

@@ -26,7 +26,10 @@ State machine (protocol v2):
 - A failed handshake is the one error the worker does not survive (exit
   non-zero).
 - With the handshake's `batch_memory_frames` flag, a granted `predict` writes
-  a `memory` frame (with the request id) after each batch but the last.
+  a `memory` frame (with the request id) between batches.
+- If both peers opt into `request_receipts`, one small receipt precedes each
+  post-handshake request body. Granted windows can also announce batch starts
+  through the memory frames. Neither is a response to the request.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ EXIT_OK = 0
 EXIT_HANDSHAKE_FAILED = 1
 EXIT_PROTOCOL_ERROR = 2
 EXIT_INTERNAL_ERROR = 3
+EXIT_OUT_OF_MEMORY = 4
 
 logger = logging.getLogger("inferio_worker")
 
@@ -56,7 +60,7 @@ def rocr_torch_problem() -> str | None:
     inherited `ROCR_VISIBLE_DEVICES`, or None. An empty `HIP_VISIBLE_DEVICES`
     or `CUDA_VISIBLE_DEVICES` is set. A replica on the CPU device
     (`INFERIO_DEVICE=cpu`) never uses the GPU. Read from the package
-    metadata, before anything imports torch."""
+    metadata, before the model's first GPU use during load."""
     if os.environ.get("INFERIO_DEVICE") == "cpu":
         return None
     if not os.environ.get("ROCR_VISIBLE_DEVICES"):
@@ -81,6 +85,42 @@ def rocr_torch_problem() -> str | None:
         "2.6 or newer in the inference_local python interpreter, or start "
         "the gateway without ROCR_VISIBLE_DEVICES"
     )
+
+
+def permission_owner_hint(error: BaseException) -> str:
+    """For a `PermissionError` naming a path, anywhere in the chain, who owns
+    that path (or its nearest existing parent) when it is not the effective
+    user: a cache volume left by another uid. Empty where there is no uid
+    (Windows), for root, or when the user owns it (the mode is at fault).
+    """
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        return ""
+    seen: set[int] = set()
+    try:
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            if isinstance(error, PermissionError) and error.filename:
+                path = os.path.abspath(os.fsdecode(error.filename))
+                while True:
+                    try:
+                        owner = os.stat(path).st_uid
+                        break
+                    except OSError:
+                        if os.path.dirname(path) == path:
+                            return ""
+                        path = os.path.dirname(path)
+                uid = os.geteuid()
+                if owner == uid:
+                    return ""
+                return (
+                    f" ('{path}' is owned by uid {owner}, not the current "
+                    f"user (uid {uid}))"
+                )
+            error = error.__cause__ or error.__context__
+    except Exception:
+        # Never let the hint replace the load error it explains.
+        return ""
+    return ""
 
 
 def _setup_stdio() -> tuple[BinaryIO, BinaryIO]:
@@ -152,11 +192,35 @@ def _memory_frame_emitter(
     return emit
 
 
+def _use_worker_temp_dir(path: Any) -> None:
+    """Keep disposable files under the supervisor's private directory."""
+    if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isdir(path):
+        return
+
+    import getpass
+    import tempfile
+
+    # TorchInductor otherwise roots its shared, per-user compiler cache at
+    # tempfile.gettempdir(). Keep that default outside disposable scratch.
+    if "TORCHINDUCTOR_CACHE_DIR" not in os.environ:
+        try:
+            username = re.sub(r'[\\/:*?"<>|]', "_", getpass.getuser())
+            os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(
+                tempfile.gettempdir(), "torchinductor_" + username
+            )
+        except (OSError, KeyError, ImportError):
+            # A minimal container may have no account database.
+            pass
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        os.environ[name] = path
+    tempfile.tempdir = path
+
+
 def _handshake(
     proto_in: BinaryIO, proto_out: BinaryIO
-) -> tuple[type | None, bool]:
-    """Process the handshake frame; returns `(impl class, per-batch memory
-    frames wanted)`, the class being None on any failure.
+) -> tuple[type | None, bool, bool]:
+    """Return (impl class, per-batch memory frames, request receipts).
+    A failed handshake returns no class and enables no optional frames.
 
     v2: the handshake carries identity only (impl_class + impl_dirs). The
     class is located but not instantiated — `configure` does that later.
@@ -168,7 +232,7 @@ def _handshake(
     msg = protocol.read_frame(proto_in)
     if msg is None:
         logger.error("EOF before handshake; exiting.")
-        return None, False
+        return None, False, False
     req_id = msg.get("id", 0)
     if msg.get("type") != "handshake":
         _send_error(
@@ -176,7 +240,7 @@ def _handshake(
             req_id,
             f"Expected handshake as first frame, got {msg.get('type')!r}",
         )
-        return None, False
+        return None, False, False
     version = msg.get("protocol_version")
     if version != protocol.PROTOCOL_VERSION:
         _send_error(
@@ -185,12 +249,10 @@ def _handshake(
             f"Unsupported protocol version {version!r}; this worker speaks "
             f"{protocol.PROTOCOL_VERSION}",
         )
-        return None, False
+        return None, False, False
     batch_memory_frames = msg.get("batch_memory_frames") is True
-    problem = rocr_torch_problem()
-    if problem is not None:
-        _send_error(proto_out, req_id, problem)
-        return None, False
+    request_receipts = msg.get("request_receipts") is True
+    _use_worker_temp_dir(msg.get("worker_temp_dir"))
 
     # cuDNN path setup before any impl module import; failure is only a
     # warning.
@@ -210,18 +272,26 @@ def _handshake(
     except Exception as e:
         logger.error("handshake failed: %s", e, exc_info=True)
         _send_error(proto_out, req_id, str(e), traceback.format_exc())
-        return None, False
+        return None, False, False
 
     logger.info("Handshake ok for impl class %s", impl_class_name)
-    _send_ok(proto_out, req_id, protocol_version=protocol.PROTOCOL_VERSION)
-    return impl_cls, batch_memory_frames
+    # On Windows the direct child can be a venv launcher. A host RAM
+    # probe needs the process that actually owns the model's buffers.
+    _send_ok(
+        proto_out,
+        req_id,
+        protocol_version=protocol.PROTOCOL_VERSION,
+        process_id=os.getpid(),
+        **({"request_receipts": True} if request_receipts else {}),
+    )
+    return impl_cls, batch_memory_frames, request_receipts
 
 
 def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
     from inferio_worker import memory, packing, protocol
     from inferio_worker.inputs import prediction_input_from_frame
 
-    impl_cls, batch_memory_frames = _handshake(proto_in, proto_out)
+    impl_cls, batch_memory_frames, request_receipts = _handshake(proto_in, proto_out)
     if impl_cls is None:
         return EXIT_HANDSHAKE_FAILED
 
@@ -230,12 +300,22 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
     prewarmed = False
     loaded = False
     batching_off_logged = False
+
+    def receipt(length: int) -> None:
+        # The id lives inside the body. There is only one outstanding frame,
+        # so the bounded payload length is the only confirmation needed here.
+        protocol.write_frame(proto_out, {"type": "receipt", "length": length})
+
     while True:
-        msg = protocol.read_frame(proto_in)
+        msg = protocol.read_frame(proto_in, on_header=receipt if request_receipts else None)
         if msg is None:
             # Parent closed our stdin (orchestrator gone); exit quietly.
             logger.info("stdin EOF; exiting.")
             return EXIT_OK
+        if request_receipts:
+            request_id = msg.get("id")
+            if type(request_id) is not int or not 0 <= request_id < 2**64:
+                raise protocol.ProtocolError("Expected an unsigned request id")
         req_id = msg.get("id", 0)
         mtype = msg.get("type")
 
@@ -301,6 +381,12 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
                     "load before configure",
                 )
                 continue
+            # A handshake failure would make an eager prewarm slot respawn
+            # every sweep. A load failure reaches the model's cooldown.
+            problem = rocr_torch_problem()
+            if problem is not None:
+                _send_error(proto_out, req_id, problem)
+                continue
             before: dict = {}
             try:
                 # Bracket the load for the footprint the orchestrator charges.
@@ -325,10 +411,11 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
             except Exception as e:
                 # Stops the context probe `begin_load` started.
                 memory.abort_load(before)
+                message = str(e) + permission_owner_hint(e)
                 logger.error(
-                    "%s - load failed: %s", inference_id, e, exc_info=True
+                    "%s - load failed: %s", inference_id, message, exc_info=True
                 )
-                _send_error(proto_out, req_id, str(e), traceback.format_exc())
+                _send_error(proto_out, req_id, message, traceback.format_exc())
 
         elif mtype == "predict":
             if instance is None:
@@ -348,18 +435,6 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
             grant = msg.get("grant")
             if not isinstance(grant, dict):
                 grant = None
-            if grant is not None:
-                # An impl with batching off takes the grantless path.
-                if packing.batching_disabled(instance):
-                    if not batching_off_logged:
-                        batching_off_logged = True
-                        logger.info(
-                            "%s - this impl has its own batching disabled; "
-                            "ignoring memory grants and running each window in "
-                            "one predict call (no calibration units reported)",
-                            inference_id,
-                        )
-                    grant = None
             try:
                 inputs = [
                     prediction_input_from_frame(entry)
@@ -372,7 +447,21 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
                         req_id,
                         **packing.run_grantless_window(instance, inputs),
                     )
+                elif packing.batching_disabled(instance):
+                    if not batching_off_logged:
+                        batching_off_logged = True
+                        logger.info(
+                            "%s - batching disabled, running eligible inputs in "
+                            "one predict call (no calibration units reported)",
+                            inference_id,
+                        )
+                    _send_ok(
+                        proto_out,
+                        req_id,
+                        **packing.run_unbatched_window(instance, inputs, grant),
+                    )
                 else:
+                    grant["batch_starts"] = request_receipts and batch_memory_frames
                     _send_ok(
                         proto_out,
                         req_id,
@@ -461,6 +550,132 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
             )
 
 
+# Set by the gateway on Linux, where every worker leads its own process group.
+GROUP_GUARD_ENV = "PANOPTIKON_WORKER_GROUP_GUARD"
+
+# Run as `python -I -S -B -c GROUP_GUARD_PROGRAM <pidfd> <pgid>`: waits on a
+# pidfd for the worker itself, then SIGKILLs its own process group. Leaves on
+# anything else (a moved group, an invalid fd, an interrupt) without a kill.
+GROUP_GUARD_PROGRAM = """\
+# panoptikon worker group guard: kills this process group once its leader exits
+import os, select, sys
+fd, group = int(sys.argv[1]), int(sys.argv[2])
+if os.getpgrp() != group:
+    raise SystemExit
+poll = select.poll()
+poll.register(fd, select.POLLIN)
+while True:
+    events = 0
+    for _, mask in poll.poll():
+        events |= mask
+    if events & (select.POLLNVAL | select.POLLERR):
+        raise SystemExit
+    if events & (select.POLLIN | select.POLLHUP):
+        break
+if os.getpgrp() == group:
+    os.kill(0, 9)
+"""
+
+# The running guard. Held for the worker's life, so it is never collected
+# (and reaped) while it guards.
+_group_guard: Any = None
+
+
+def _pidfd_open(pid: int) -> int:
+    """`os.pidfd_open`, or the C library's `pidfd_open` (glibc 2.36+) for a
+    Python built without it: portable builds made against old kernel headers
+    omit it. The descriptor is close-on-exec either way. Raises `OSError`
+    when neither exists or the kernel refuses (older than 5.3, seccomp)."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    import errno
+
+    try:
+        import ctypes
+
+        call = ctypes.CDLL(None, use_errno=True).pidfd_open
+    except (ImportError, AttributeError, OSError):
+        raise OSError(
+            errno.ENOSYS, "neither os.pidfd_open nor libc pidfd_open exists"
+        ) from None
+    call.argtypes = (ctypes.c_int, ctypes.c_uint)
+    call.restype = ctypes.c_int
+    fd = call(pid, 0)
+    if fd < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return fd
+
+
+def _arm_group_guard() -> None:
+    """Make helpers this worker starts (ffmpeg, DataLoader workers) die with it.
+
+    When the gateway dies without cleanup, the kernel kills the worker alone
+    (`PR_SET_PDEATHSIG`), and nothing signals a process group whose leader
+    exits. A small guard process in this group therefore waits on a pidfd
+    for exactly this process. Once the worker has exited, however that
+    happened, the guard SIGKILLs its own group with `kill(0)`. No stored pid
+    or pgid is ever signalled, and descendants that left the group (`setsid`)
+    are not followed.
+
+    The guard is armed only on the gateway's request (`GROUP_GUARD_ENV`,
+    consumed here so impl children never see it) and only when this process
+    leads its own group, never under a PID 1 parent. Without pidfds, or if
+    the spawn fails, the worker runs without it, as before.
+    """
+    global _group_guard
+    if os.environ.pop(GROUP_GUARD_ENV, None) != "1":
+        return
+    if sys.platform != "linux":
+        return
+    if not sys.executable:
+        return
+    if os.getppid() == 1:
+        # A PID 1 gateway (a container without an init; it does not ask) or
+        # one already gone: nothing would reap the guard.
+        return
+    pid = os.getpid()
+    if os.getpgrp() != pid:
+        logger.warning(
+            "not arming the worker group guard: this worker does not lead its "
+            "own process group"
+        )
+        return
+    import subprocess
+
+    try:
+        fd = _pidfd_open(pid)
+    except OSError as e:
+        logger.warning(
+            "worker group guard unavailable (pidfd_open: %s); helper processes "
+            "this worker starts can outlive it",
+            e,
+        )
+        return
+    try:
+        _group_guard = subprocess.Popen(
+            [
+                sys.executable,
+                *("-I", "-S", "-B", "-c", GROUP_GUARD_PROGRAM),
+                *(str(fd), str(pid)),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(fd,),
+            close_fds=True,
+            cwd="/",
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        logger.warning(
+            "worker group guard could not start (%s); helper processes this "
+            "worker starts can outlive it",
+            e,
+        )
+    finally:
+        os.close(fd)
+
+
 def main() -> int:
     proto_in, proto_out = _setup_stdio()
     logging.basicConfig(
@@ -468,8 +683,13 @@ def main() -> int:
         level=os.getenv("INFERIO_WORKER_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    # Before any model import or subprocess work, so no helper predates it.
+    _arm_group_guard()
     try:
         return _serve(proto_in, proto_out)
+    except MemoryError:
+        logger.error("Fatal worker error: host RAM exhausted")
+        return EXIT_OUT_OF_MEMORY
     except Exception as e:
         # ProtocolError (oversized/garbled frames, EOF mid-frame) and any
         # other unrecoverable failure: log and exit non-zero; the

@@ -1,9 +1,8 @@
 """A fake inferio worker that writes whatever the mid-request stream test
 under examination needs, and nothing else.
 
-The real harness only emits per-batch `memory` frames when it has an
-accelerator to measure, so it cannot drive the orchestrator's reader on a
-test host. This fake speaks the framing directly and writes the exact
+The real harness only emits allocator samples when it has an accelerator
+to measure, so it cannot drive all reader paths on a test host. This fake speaks the framing directly and writes the exact
 sequence named by INFERIO_FAKE_FRAMES before each `predict` reply:
 
     memory   N `memory` frames for the request in flight, each carrying a
@@ -18,6 +17,8 @@ sequence named by INFERIO_FAKE_FRAMES before each `predict` reply:
     require  as `memory`, but the handshake FAILS unless the orchestrator
              announced `batch_memory_frames: true` — so a spawn that
              succeeds is the assertion that it did
+    receipt-*  opt in to header receipts, then violate that contract on
+             predict. Other modes exercise peers predating the extension.
 
 INFERIO_FAKE_REPLY_MEMORY=0 drops the response-level sample from the reply,
 which is how a test reads what the frames alone left behind.
@@ -44,9 +45,9 @@ def _read_exact(stream, size: int) -> bytes:
     return bytes(buf)
 
 
-def _read_frame(stream) -> dict:
+def _read_frame(stream) -> tuple[int, dict]:
     (length,) = struct.unpack("<I", _read_exact(stream, 4))
-    return msgpack.unpackb(_read_exact(stream, length), raw=False)
+    return length, msgpack.unpackb(_read_exact(stream, length), raw=False)
 
 
 def _write_frame(stream, message: dict) -> None:
@@ -97,9 +98,30 @@ def main() -> None:
     proto_out = os.fdopen(out_fd, "wb", buffering=0)
 
     while True:
-        msg = _read_frame(proto_in)
+        length, msg = _read_frame(proto_in)
         req_id = msg.get("id", 0)
         mtype = msg.get("type")
+        receipts = mode.startswith("receipt-")
+        if receipts and mtype != "handshake":
+            receipt = {"type": "receipt", "length": length}
+            if mtype == "predict":
+                if mode == "receipt-stall":
+                    continue
+                if mode == "receipt-long":
+                    proto_out.write(struct.pack("<I", 65))
+                    continue
+                if mode == "receipt-wrong-size":
+                    receipt["length"] += 1
+                if mode == "receipt-absent":
+                    _write_frame(proto_out, {"type": "ok", "id": req_id})
+                    continue
+            _write_frame(proto_out, receipt)
+            if mtype == "predict":
+                reply = {"type": "ok"}
+                if mode != "receipt-no-id":
+                    reply["id"] = req_id + 1
+                _write_frame(proto_out, reply)
+                continue
         if mtype == "handshake":
             if mode == "require" and msg.get("batch_memory_frames") is not True:
                 _write_frame(
@@ -115,7 +137,12 @@ def main() -> None:
                 raise SystemExit(1)
             _write_frame(
                 proto_out,
-                {"type": "ok", "id": req_id, "protocol_version": 2},
+                {
+                    "type": "ok",
+                    "id": req_id,
+                    "protocol_version": 2,
+                    **({"request_receipts": True} if receipts else {}),
+                },
             )
         elif mtype == "predict":
             _mid_request_frames(proto_out, req_id, mode, count)

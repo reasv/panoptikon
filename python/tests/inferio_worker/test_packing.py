@@ -13,7 +13,7 @@ import io
 import logging
 import re
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -421,6 +421,61 @@ def test_a_token_price_is_capped_at_the_window():
     # 512 units buys two capped texts; uncapped it buys the longest alone.
     assert packing.plan_batches(priced.units, "max-times-count", 512) == [[0, 1], [2]]
     assert packing.plan_batches(priced.raw, "max-times-count", 512) == [[0], [1], [2]]
+
+
+def test_pixel_prices_follow_the_processors_dynamic_grid(monkeypatch):
+    cases = [
+        (256, 256, 1),
+        (512, 512, 1),
+        (640, 480, 7),
+        (300, 150, 3),
+        (150, 300, 3),
+        (128, 384, 4),
+        (1024, 1024, 5),
+        (6000, 500, 7),
+    ]
+    grid = {"size": 512, "max_tiles": 6, "thumbnail": True}
+    shapes = [(w, h) for w, h, _ in cases] + [None]
+    monkeypatch.setattr(packing, "_shape_readings", lambda _: shapes)
+    window = packing.price_window([], "pixel", tile_grid=grid)
+    assert window.units == [n * 512**2 for _, _, n in cases] + [7 * 512**2]
+    assert window.raw[:-1] == [w * h for w, h, _ in cases]
+    no_thumbnail = {**grid, "thumbnail": False}
+    assert packing.price_inputs([], "pixel", tile_grid=no_thumbnail)[:3] == [
+        512**2, 512**2, 6 * 512**2
+    ]
+
+
+def test_a_malformed_tile_grid_keeps_ordinary_pixel_pricing():
+    grid = {"size": 512, "max_tiles": 6, "thumbnail": True}
+    inputs = [PredictionInput(file=png_bytes(40, 30))]
+    for bad in [
+        None, [], {}, {**grid, "max_tiles": 65}, {**grid, "size": 0},
+        {**grid, "size": 65535}, {**grid, "thumbnail": 1}, {**grid, "size": True},
+    ]:
+        assert packing.price_inputs(inputs, "pixel", tile_grid=bad) == [1200]
+    assert packing.price_inputs(inputs, "pixel", canvas_pixels=100, tile_grid=grid) == [100]
+
+
+def test_nemotron_tiles_reach_the_window(fake_torch):
+    """Two 640×480 images need two sets of six tiles plus a thumbnail."""
+    model = Recorder()
+    canvas = 7 * 512**2
+    inputs = image_items(2, 640, 480)
+    window = grant(
+        unit_budget=canvas, unit="pixel", aggregation="sum", canvas_pixels=canvas,
+        tile_grid={"size": 512, "max_tiles": 6, "thumbnail": True},
+    )
+    payload = packing.run_window(model, inputs, window)
+    assert [len(batch) for batch in model.batches] == [1, 1]
+    assert [m["units"] for m in payload["measurements"]] == [canvas, canvas]
+    # Disabling batching keeps the individual size guard.
+    model = Recorder()
+    payload = packing.run_unbatched_window(
+        model, inputs, {**window, "max_input_units": canvas - 1}
+    )
+    assert model.batches == []
+    assert all(o["__error__"]["class"] == "transient" for o in payload["outputs"])
 
 
 def test_a_granted_canvas_reaches_the_window(fake_torch):
@@ -877,6 +932,38 @@ def test_a_window_runs_under_the_reserve_its_grant_carries():
     for measurement in payload["measurements"]:
         assert measurement["clamped"]["to_units"] == 4
         assert measurement["rss_after_mb"] == 1_000
+
+
+@pytest.mark.parametrize(
+    "kept_mb, still_held_mb, expected",
+    [
+        (2_000, 2_000, 8),  # Reused by the next batch: 6 000 + 2 000 of 8 000.
+        (4_000, 4_000, 6),  # Only the 3 000 fixed part: (4 000 + 3 000 - 3 000) / 5 000.
+        (2_000, 0, 8),  # Released again: the free reading has it back.
+        (0, 0, 8),
+    ],
+)
+def test_a_cpu_window_reuses_the_fixed_part_its_first_batch_kept(
+    kept_mb, still_held_mb, expected
+):
+    """The grant prices the 3 000 MiB fixed part once. RAM a batch keeps
+    resident leaves the free reading, and the next batch of this window
+    reuses it up to that part instead of allocating it again, as a GPU
+    worker's held allocation does."""
+    ram = FakeRam(total_mb=64_000, available_mb=10_000, rss_mb=1_000)
+
+    def keep(_):
+        if len(model.batches) == 1:
+            ram.grow(kept_mb)
+            ram.release(kept_mb - still_held_mb)
+
+    model = Recorder(on_batch=keep)
+    with cpu_host(ram):
+        payload = run_items(
+            model, 16, unit_budget=8, mb=8_000, fixed_mb=3_000, ram_reserve_mb=2_000
+        )
+    assert [len(batch) for batch in model.batches[:2]] == [8, expected]
+    assert ("clamped" in payload["measurements"][1]) is (expected < 8)
 
 
 @pytest.mark.parametrize(
@@ -1386,25 +1473,46 @@ def test_the_clamp_shrinks_the_batches_actually_run(fake_torch):
 # --- Running a window ---
 
 
+@pytest.mark.parametrize("device", ["cuda", "mps"])
 @pytest.mark.parametrize("limit", [0, 100, None])
-def test_one_oversized_input_does_not_run_or_poison_its_neighbours(fake_torch, limit):
+@pytest.mark.parametrize("batching", [True, False])
+def test_one_oversized_input_does_not_run_or_poison_its_neighbours(
+    request, device, limit, batching
+):
+    """A Mac's refusal names its GPU-MPS limit; elsewhere the limit is host
+    RAM's."""
+    if device == "cuda":
+        request.getfixturevalue("fake_torch")
+    host = mps_host(available_mb=8_000) if device == "mps" else nullcontext()
     model = Recorder()
     inputs = [PredictionInput(data=label, file=png_bytes(n, n))
               for label, n in [("a", 10), ("b", 20), ("c", 10)]]
-    payload = packing.run_window(
-        model, inputs, grant(unit_budget=50, unit="pixel", aggregation="sum",
-                             max_input_units=limit)
-    )
+    model.enable_batching = batching
+    run = packing.run_window if batching else packing.run_unbatched_window
+    with host:
+        payload = run(
+            model, inputs, grant(unit_budget=50, unit="pixel", aggregation="sum",
+                                 max_input_units=limit)
+        )
     accepted = []
     for entry, result in zip(inputs, payload["outputs"], strict=True):
         if limit == 0 or (limit == 100 and entry.data == "b"):
             assert result["__error__"]["class"] == "transient"
-            assert "GPU-MPS" in result["__error__"]["message"]
+            message = result["__error__"]["message"]
+            assert ("GPU-MPS" in message) is (device == "mps")
+            assert ("available host RAM" in message) is (device == "cuda")
         else:
             assert result == entry.data
             accepted.append(entry)
     assert [entry for batch in model.batches for entry in batch] == accepted
-    assert len(payload["measurements"]) == len(accepted)
+    if batching:
+        assert len(payload["measurements"]) == len(accepted)
+    else:
+        assert model.batches == ([accepted] if accepted else [])
+        assert [m["items"] for m in payload["measurements"]] == [
+            len(batch) for batch in model.batches
+        ]
+        assert all("units" not in m for m in payload["measurements"])
 
 
 def test_a_window_is_split_into_batches_and_order_is_restored(fake_torch):
@@ -2806,6 +2914,28 @@ def test_a_granted_window_reports_its_pool_after_every_batch_but_the_last(
         assert sample["total_mb"] is not None
 
 
+def test_batch_starts_share_one_frame_with_the_previous_pool_sample(fake_torch):
+    emitted = []
+    calls = []
+
+    def ran(count):
+        assert len(emitted) == len(calls) + 1, "announce before running, once"
+        calls.append(count)
+        fake_torch.grow_pool(100 * count)
+
+    packing.run_window(
+        Recorder(on_batch=ran),
+        items(24),
+        {**grant(unit_budget=16), "batch_starts": True},
+        emitted.append,
+    )
+    assert calls == [16, 8]
+    assert [sample["next_batch_items"] for sample in emitted] == calls
+    assert [sample["next_batch_units"] for sample in emitted] == calls
+    assert "reserved_mb" not in emitted[0]
+    assert emitted[1]["reserved_mb"] == 1600
+
+
 def test_a_window_runs_identically_with_and_without_the_emitter(fake_torch):
     """The old-orchestrator direction of the skew: no emitter, no frames, and
     a payload that is the same object graph either way."""
@@ -3165,7 +3295,7 @@ def test_a_spill_that_outlives_its_release_releases_nothing_until_one_fits(
 
 
 @pytest.mark.parametrize("counts", [[3, 400, None], RuntimeError("tokenizer"), [1]])
-def test_the_metal_guard_raises_a_token_price_to_the_processed_length(fake_torch, counts):
+def test_the_metal_guard_raises_a_token_price_to_the_processed_length(counts):
     """Dense text (digits, OCR noise) tokenizes at up to 4x its byte price.
     The guard never lowers the price. A missing count keeps the estimate."""
 
@@ -3177,11 +3307,12 @@ def test_the_metal_guard_raises_a_token_price_to_the_processed_length(fake_torch
 
     model = Counted()
     inputs = [PredictionInput(data={"text": "x" * 400}) for _ in range(3)]
-    payload = packing.run_window(
-        model, inputs,
-        grant(unit_budget=10_000, unit="token", aggregation="max-times-count",
-              max_input_units=200),
-    )
+    with mps_host(available_mb=8_000):
+        payload = packing.run_window(
+            model, inputs,
+            grant(unit_budget=10_000, unit="token", aggregation="max-times-count",
+                  max_input_units=200),
+        )
     refused = [isinstance(out, dict) and "__error__" in out for out in payload["outputs"]]
     assert refused == [False, counts == [3, 400, None], False]
     ran = [entry for batch in model.batches for entry in batch]
@@ -3206,3 +3337,378 @@ def test_metal_packs_dense_text_at_the_padded_length(limit):
     # Each input fits. Padding a neighbour to the longest one would cost 800.
     assert model.batches == [[inputs[1]], [inputs[0], inputs[2]]]
     assert [m["units"] for m in payload["measurements"]] == [400, 360]
+
+
+def test_off_a_mac_the_input_limit_compares_the_hosts_byte_price(fake_torch):
+    """The host prices tokens by bytes and so does its `max_input_units` off
+    a Mac: the processed-length refinement is Metal's only. 411 bytes are
+    102 tokens and run; 1211 are 302, over 200, and are refused."""
+
+    class Counted(Recorder):
+        def processed_tokens(self, inputs):
+            return [400 for _ in inputs]
+
+    model = Counted()
+    inputs = [PredictionInput(data={"text": "x" * n}) for n in (400, 1_200)]
+    payload = packing.run_window(
+        model, inputs,
+        grant(unit_budget=10_000, unit="token", aggregation="max-times-count",
+              max_input_units=200),
+    )
+    assert payload["outputs"][0] == inputs[0].data
+    refused = payload["outputs"][1]["__error__"]
+    assert refused["class"] == "transient"
+    assert refused["message"].startswith(
+        "This input is too large for the available host RAM. Estimated size "
+        "in tokens is 302, with room for 200."
+    )
+    assert [m["units"] for m in payload["measurements"]] == [102]
+
+
+# --- Grant fields `fixed_allocated_mb` and `device_reserve_mb` ---
+
+
+@pytest.mark.parametrize(
+    "fixed_allocated_mb, held_mb, units",
+    [
+        (800, 800, 10),
+        (800, 400, 6),
+        (None, 800, 8),
+        (0, 800, 8),
+        (1_200, 800, 8),
+        (True, 800, 8),
+        (-800, 800, 8),
+    ],
+)
+def test_a_gpu_worker_credits_its_held_fixed_part_at_the_grants_margin(
+    fake_torch, monkeypatch, fixed_allocated_mb, held_mb, units
+):
+    """WP2-6f. The grant prices an 800 MiB fixed part at 1000 driver MiB
+    (margin 1.25). Holding all 800 since load, with no pool slack and exactly
+    the 1250 MiB the ten units add free, the batch is not cut. Holding 400
+    covers 500: 1750 spendable, 6 units. Without a usable
+    `fixed_allocated_mb` (an older orchestrator, 0, above `fixed_mb`,
+    malformed) the held MiB count one for one, as before: 1050 of 1250, 8.
+    """
+    monkeypatch.setattr(memory, "_allocated_at_load_mb", 300)
+    fake_torch.allocated = fake_torch.reserved = (300 + held_mb) * MIB
+    fake_torch.free = 1_250 * MIB
+    wire = grant(unit_budget=10, mb=2_250, fixed_mb=1_000)
+    if fixed_allocated_mb is not None:
+        wire["fixed_allocated_mb"] = fixed_allocated_mb
+    model = Recorder()
+    payload = packing.run_window(model, items(10), wire)
+    assert len(model.batches[0]) == units
+    assert ("clamped" in payload["measurements"][0]) is (units < 10)
+
+
+@pytest.mark.parametrize(
+    "source, gtt_free_mb, converts",
+    [
+        ("nvml", None, True),
+        ("torch", None, True),
+        ("amdgpu-sysfs", None, True),
+        ("amdgpu-sysfs", 4_000, False),
+        ("mps", None, False),
+        ("ram", None, False),
+    ],
+)
+def test_only_a_discrete_gpu_reading_converts_the_held_fixed_part(
+    monkeypatch, source, gtt_free_mb, converts
+):
+    """An APU (GTT backed by RAM), a Mac and a RAM-priced worker keep the one
+    for one credit (CPU keeps its window-RSS credit): the field changes
+    nothing there."""
+    unified = source == "mps" or gtt_free_mb is not None
+    reading = memory.FreeReading(
+        1_250, 24_000, source,
+        ram_total_mb=64_000 if source == "mps" else None,
+        ram_available_mb=64_000 if unified else None,
+        gtt_free_mb=gtt_free_mb,
+    )
+    monkeypatch.setattr(memory, "free_total_reading", lambda: reading)
+    monkeypatch.setattr(memory, "releasable_pool_mb", lambda: 0)
+    monkeypatch.setattr(memory, "held_since_load_mb", lambda: 800)
+    monkeypatch.setattr(memory, "mac_pages_at_last_reading", lambda: False)
+    without = packing.clamp_to_live_memory(10, 2_250, fixed_mb=1_000)
+    with_field = packing.clamp_to_live_memory(
+        10, 2_250, fixed_mb=1_000, fixed_allocated_mb=800
+    )
+    assert with_field.units == (10 if converts else without.units)
+    assert without.units < 10
+
+
+def pressure_window(fake_torch, monkeypatch, *, count, take_mb, free_mb=6_000, **wire):
+    """A worker holding a 12000 MiB pool around a 2000 MiB model (10000 of
+    slack), 6000 MiB free, 2000 MiB per item. After the first batch another
+    program takes `take_mb`. A batch reuses slack before growing the pool,
+    and what `empty_cache` returns shows up as free memory."""
+    fake_torch.allocated = 2_000 * MIB
+    fake_torch.reserved = fake_torch.peak_reserved = 12_000 * MIB
+    fake_torch.free = free_mb * MIB
+    release = fake_torch.empty_cache
+
+    def empty_cache():
+        before = fake_torch.reserved
+        release()
+        fake_torch.free += before - fake_torch.reserved
+
+    monkeypatch.setattr(fake_torch, "empty_cache", empty_cache)
+    seen = []
+
+    def batch(n):
+        grow = max(0, 2_000 * n * MIB - (fake_torch.reserved - fake_torch.allocated))
+        fake_torch.reserved += grow
+        fake_torch.peak_reserved = max(fake_torch.peak_reserved, fake_torch.reserved)
+        fake_torch.free -= grow
+        if not seen:
+            fake_torch.free -= take_mb * MIB
+        seen.append(n)
+
+    model = Recorder(on_batch=batch)
+    payload = run_items(model, count, **wire)
+    return model, payload
+
+
+@pytest.mark.parametrize("reserve_mb, free_mb, take_mb", [(2_000, 6_000, 5_000), (8_000, 9_000, 8_000)])
+def test_a_window_returns_its_idle_pool_when_another_program_takes_the_reserve(
+    fake_torch, monkeypatch, reserve_mb, free_mb, take_mb
+):
+    """WP2-7c. Another program takes memory after the first batch: free
+    crosses from at or above the reserve to 1000, below it. Before the second
+    batch the pool holds 6000 more than that batch's 4000, so it is released;
+    the batch regrows 4000 and free ends at 7000 instead of 1000. Batch sizes
+    are unchanged, and the third batch, with no excess left in the pool,
+    releases nothing, even while free (7000) is still below an 8000 reserve:
+    the 4000 the pool keeps covers it."""
+    model, payload = pressure_window(
+        fake_torch, monkeypatch, count=6, take_mb=take_mb, free_mb=free_mb,
+        unit_budget=2, mb=4_000, device_reserve_mb=reserve_mb,
+    )
+    assert [len(batch) for batch in model.batches] == [2, 2, 2]
+    assert fake_torch.empty_cache_calls == 1
+    first, second, third = payload["measurements"]
+    assert second["regrow_after"] == "shrink" and second["regrow_mb"] == 4_000
+    assert second["free_mb"] == 11_000, "the reading includes what was released"
+    assert "regrow_after" not in third
+    assert all("clamped" not in m for m in payload["measurements"])
+    assert fake_torch.free == 7_000 * MIB
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no field", "zero", "at the reserve", "below from the start", "one batch",
+     "small excess", "blind"],
+)
+def test_the_pressure_release_needs_a_crossing_an_excess_and_a_second_batch(
+    fake_torch, monkeypatch, case
+):
+    """Without the field (an older orchestrator) or with 0, nothing changes.
+    Free at the reserve is no pressure. Free already below it when the window
+    started (and the first batch of any window) is the ledger's, which
+    debounces its own trims. A pool only 100 MiB over the next batch's need,
+    or a memory-blind grant, keeps it."""
+    wire = {"unit_budget": 2, "mb": 4_000, "device_reserve_mb": 2_000}
+    count, take_mb, free_mb = 6, 5_000, 6_000
+    if case == "no field":
+        del wire["device_reserve_mb"]
+    elif case == "zero":
+        wire["device_reserve_mb"] = 0
+    elif case == "at the reserve":
+        take_mb = 4_000
+    elif case == "below from the start":
+        take_mb, free_mb = 0, 1_000
+    elif case == "one batch":
+        count, free_mb = 2, 0
+    elif case == "small excess":
+        wire["mb"] = 9_900
+    elif case == "blind":
+        wire["mb"] = 0
+    model, payload = pressure_window(
+        fake_torch, monkeypatch, count=count, take_mb=take_mb, free_mb=free_mb,
+        **wire,
+    )
+    assert fake_torch.empty_cache_calls == 0
+    assert all("regrow_after" not in m for m in payload["measurements"])
+
+
+def test_a_window_releases_for_another_program_once(fake_torch, monkeypatch):
+    """Free crosses below the reserve, the pool is released; free recovers,
+    the pool grows 4000 past the next batch's need, and free crosses below
+    again, 500 MiB deeper than the first time (past the cross-window hold):
+    the window does not release twice."""
+    fake_torch.allocated = 2_000 * MIB
+    fake_torch.reserved = 12_000 * MIB
+    fake_torch.free = 6_000 * MIB
+    steps = iter([1_000, 9_000, 500, 500])
+
+    def batch(n):
+        fake_torch.reserved = max(fake_torch.reserved, fake_torch.allocated + 2_000 * MIB)
+        free = next(steps)
+        if free == 500:
+            fake_torch.reserved = fake_torch.allocated + 6_000 * MIB
+        fake_torch.free = free * MIB
+
+    run_items(Recorder(on_batch=batch), 4, unit_budget=1, mb=2_000, device_reserve_mb=2_000)
+    assert fake_torch.empty_cache_calls == 1
+
+
+@pytest.mark.parametrize("second_source, releases", [("nvml", True), ("torch", False)])
+def test_a_crossing_is_read_within_one_free_source(
+    fake_torch, monkeypatch, second_source, releases
+):
+    """9000 MiB free by NVML, then 1000: a crossing below the 2000 reserve.
+    The same 1000 from `mem_get_info` after NVML stopped answering compares
+    two sources, which is no crossing."""
+    fake_torch.allocated = 2_000 * MIB
+    fake_torch.reserved = 12_000 * MIB
+    readings = iter([
+        memory.FreeReading(9_000, 24_000, "nvml"),
+        memory.FreeReading(1_000, 24_000, second_source),
+        memory.FreeReading(11_000, 24_000, second_source),
+    ])
+    monkeypatch.setattr(memory, "free_total_reading", lambda: next(readings))
+    run_items(Recorder(), 4, unit_budget=2, mb=4_000, device_reserve_mb=2_000)
+    assert fake_torch.empty_cache_calls == (1 if releases else 0)
+
+
+def test_a_discrete_gpu_counts_free_memory_above_the_device_reserve(fake_torch):
+    """3000 MiB free against a 2000 MiB reserve leaves 1000 for a 2000 MiB
+    grant of 4 units: 2. The reported free is the reading itself. Without the
+    field the budget stands, as before."""
+    fake_torch.free = 3_000 * MIB
+    live = packing.clamp_to_live_memory(4, 2_000, device_reserve_mb=2_000)
+    assert live.units == 2
+    assert live.free_mb == 3_000 and live.clamped["free_mb"] == 3_000
+    assert packing.clamp_to_live_memory(4, 2_000).units == 4
+    payload = run_items(Recorder(), 4, mb=2_000, device_reserve_mb=2_000)
+    assert payload["measurements"][0]["free_mb"] == 3_000
+    assert payload["measurements"][0]["clamped"]["to_units"] == 2
+
+
+@pytest.mark.parametrize("source, gtt", [("mps", None), ("ram", None), ("amdgpu-sysfs", 4_000)])
+def test_the_device_reserve_is_a_discrete_gpus_only(monkeypatch, source, gtt):
+    """A Mac, a RAM-priced worker and an APU keep their own reserve rules:
+    `device_reserve_mb` leaves their clamp as it was."""
+    reading = memory.FreeReading(
+        3_000, 24_000, source,
+        ram_total_mb=64_000 if source == "mps" else None,
+        ram_available_mb=64_000 if source == "mps" or gtt else None,
+        gtt_free_mb=gtt,
+    )
+    monkeypatch.setattr(memory, "free_total_reading", lambda: reading)
+    monkeypatch.setattr(memory, "releasable_pool_mb", lambda: 0)
+    monkeypatch.setattr(memory, "held_since_load_mb", lambda: 0)
+    monkeypatch.setattr(memory, "mac_pages_at_last_reading", lambda: False)
+    assert packing.clamp_to_live_memory(4, 2_000, device_reserve_mb=2_000).units == 4
+
+
+def test_free_memory_below_the_device_reserve_does_not_come_off_the_pool(monkeypatch):
+    """1000 MiB free under a 2000 MiB device reserve counts as no free
+    memory, not as 1000 owed: the 3000 MiB releasable pool still buys 3 of
+    4 units of a 4000 MiB grant (2 if the shortfall came off the pool)."""
+    reading = memory.FreeReading(1_000, 24_000, "nvml")
+    monkeypatch.setattr(memory, "free_total_reading", lambda: reading)
+    monkeypatch.setattr(memory, "releasable_pool_mb", lambda: 3_000)
+    monkeypatch.setattr(memory, "held_since_load_mb", lambda: 0)
+    assert packing.clamp_to_live_memory(4, 4_000, device_reserve_mb=2_000).units == 3
+
+
+def test_a_pressure_release_is_not_repeated_until_the_pressure_deepens(
+    fake_torch, monkeypatch
+):
+    """After a release made at 1000 MiB free, a later window starts at 9000,
+    above an 8000 reserve, and crosses below it after its first batch. Its
+    one-item second batch (1700 of a 3400 MiB grant for two) finds 2300 MiB
+    of excess in a 6000 MiB pool. For 30 s that is not released unless free
+    falls 256 below 1000 (745 is not enough, 744 is); after 30 s it is. The
+    grant stays above 80 % of the slack, so the window-start shrink never
+    runs."""
+    pressure_window(
+        fake_torch, monkeypatch, count=6, take_mb=8_000, free_mb=9_000,
+        unit_budget=2, mb=4_000, device_reserve_mb=8_000,
+    )
+    assert fake_torch.empty_cache_calls == 1
+    assert packing._pressure_release[0] == 1_000
+
+    def window(drop_mb):
+        fake_torch.reserved = 6_000 * MIB
+        fake_torch.free = 9_000 * MIB
+
+        def batch(n):
+            fake_torch.free = drop_mb * MIB
+
+        run_items(
+            Recorder(on_batch=batch), 3, unit_budget=2, mb=3_400,
+            device_reserve_mb=8_000,
+        )
+        return fake_torch.empty_cache_calls
+
+    assert window(7_000) == 1, "held: the same pressure"
+    assert window(745) == 1, "held: 255 deeper"
+    assert window(744) == 2, "free fell 256 below the last release"
+    assert packing._pressure_release[0] == 744
+    assert window(4_000) == 2
+    floor, stamp = packing._pressure_release
+    packing._pressure_release = (floor, stamp - packing.SHRINK_RESIDUAL_HOLD_S)
+    assert window(4_000) == 3, "the hold expired"
+
+
+@pytest.mark.parametrize("held_mb, releases", [(1_000, True), (0, False)])
+def test_the_pressure_release_prices_the_next_batch_less_its_held_fixed_part(
+    monkeypatch, held_mb, releases
+):
+    """A 3000 MiB grant for two units with 1000 fixed. Holding that fixed
+    part, the next two-unit batch needs 2000 of a 2300 MiB pool: 300 to spare,
+    released. Holding nothing, it needs all 3000 and the pool stays."""
+    monkeypatch.setattr(memory, "releasable_pool_mb", lambda: 2_300)
+    monkeypatch.setattr(memory, "unreturnable_split_mb", lambda: 0)
+    monkeypatch.setattr(memory, "empty_cache", lambda trigger: True)
+    live = packing.LiveBudget(2, 500, "nvml", None, None, None, held_mb)
+    assert packing.release_under_pressure(
+        live, 2_000, 2_000, 3_000, 1_000, 2, 2
+    ) is releases
+
+
+@pytest.mark.parametrize("source, gtt", [("mps", None), ("ram", None), ("amdgpu-sysfs", (4_000, 64_000))])
+def test_the_pressure_release_is_a_discrete_gpus_only(monkeypatch, source, gtt):
+    """A Mac, a RAM-priced worker and an APU keep their own reserve rules."""
+    monkeypatch.setattr(memory, "releasable_pool_mb", lambda: 10_000)
+    monkeypatch.setattr(memory, "unreturnable_split_mb", lambda: 0)
+    calls = []
+    monkeypatch.setattr(memory, "empty_cache", lambda trigger: calls.append(trigger) or True)
+    live = packing.LiveBudget(2, 1_000, source, None, None, gtt)
+    assert not packing.release_under_pressure(live, 6_000, 2_000, 4_000, 0, 2, 2)
+    discrete = live._replace(free_source="nvml", gtt_mb=None)
+    assert packing.release_under_pressure(discrete, 6_000, 2_000, 4_000, 0, 2, 2)
+    assert calls == [memory.SHRINK_RELEASE]
+
+
+def test_a_sum_window_after_a_partial_oom_runs_no_costlier_set(fake_torch):
+    """L1. Room for 500 units. The first batch (100+100+400+400) loses 1000
+    and 800 to OOM and runs in pairs and singles, so some pair ran: none
+    costs less than 200. Bounding the rest of the window at 200 runs each 400
+    alone. Counting items only, the next pair (400+400) fails again."""
+
+    class Model:
+        def chunk(self, inputs):
+            if sum(entry.data for entry in inputs) > 500:
+                raise RuntimeError("allocation failed")
+            return [entry.data for entry in inputs]
+
+        def predict(self, inputs):
+            return impl_utils.run_with_oom_retry(
+                self.chunk, inputs, oom_exceptions=RuntimeError
+            )
+
+    sides = [10, 10, 20, 20, 20, 20, 10, 10]
+    inputs = [PredictionInput(data=n * n, file=png_bytes(n, n)) for n in sides]
+    payload = packing.run_window(
+        Model(), inputs,
+        grant(unit_budget=1_000, unit="pixel", aggregation="sum"),
+    )
+    assert payload["outputs"] == [n * n for n in sides]
+    first, *rest = payload["measurements"]
+    assert first["oom"] and first["items"] == 4
+    assert [m["items"] for m in rest] == [1, 1, 2]
+    assert all("oom" not in m for m in rest)

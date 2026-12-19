@@ -13,6 +13,7 @@ asserted is the argument each impl passes, on any box.
 """
 
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -20,9 +21,13 @@ import pytest
 import torch
 
 
+@contextmanager
 def _mocked_module(name: str, **attrs):
-    """Inject a stand-in for a heavy third-party module."""
-    return mock.patch.dict(sys.modules, {name: SimpleNamespace(**attrs)})
+    """Restore only the stub. A lazy import can load a native extension
+    such as safetensors that cannot be imported a second time."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, name, SimpleNamespace(**attrs))
+        yield
 
 
 class TestSentenceTransformersDevice:
@@ -118,7 +123,7 @@ class TestEasyOcrDevice:
 
 
 class TestWhisperDevice:
-    def _load(self, devices, ct2_gpus):
+    def _load(self, devices, ct2_gpus, *, hip=None, actual=None):
         from inferio.impl.whisper import FasterWhisperModel
 
         captured = {}
@@ -126,16 +131,15 @@ class TestWhisperDevice:
 
         def WhisperModel(**kwargs):
             captured.update(kwargs)
-            return SimpleNamespace()
+            return SimpleNamespace(model=SimpleNamespace(device=actual))
 
         def select_ct2_compute_type(preferred="float16", **kwargs):
             compute_type_args.update(kwargs)
             return "float32"
 
         model = FasterWhisperModel(model_name="fake/whisper")
-        ct2 = _mocked_module(
-            "ctranslate2", get_cuda_device_count=lambda: ct2_gpus
-        )
+        count = mock.Mock(return_value=ct2_gpus)
+        ct2 = _mocked_module("ctranslate2", get_cuda_device_count=count)
         with _mocked_module("faster_whisper", WhisperModel=WhisperModel), ct2:
             with mock.patch(
                 "inferio.impl.whisper.get_device", return_value=devices
@@ -144,7 +148,11 @@ class TestWhisperDevice:
                     "inferio.impl.whisper.select_ct2_compute_type",
                     side_effect=select_ct2_compute_type,
                 ):
-                    model.load()
+                    with mock.patch.object(torch.version, "hip", hip, create=True):
+                        model.load()
+        if hip or devices[0].type != "cuda":
+            count.assert_not_called()
+        captured["external_kind"] = model._inferio_external_device_kind
         return captured, compute_type_args
 
     def test_a_device_ct2_cannot_use_is_named_as_the_cpu(self):
@@ -164,3 +172,16 @@ class TestWhisperDevice:
         captured, compute_args = self._load([torch.device("cuda")], 1)
         assert captured["device"] == "auto"
         assert compute_args["device_kind"] == "cuda"
+
+    def test_a_hip_worker_never_probes_another_vendors_cuda_device(self):
+        # A mixed host can have CUDA visible to CT2 even though torch's
+        # "cuda" names a different card, pinned with HIP_VISIBLE_DEVICES.
+        captured, compute_args = self._load([torch.device("cuda")], 1, hip="6.3")
+        assert captured["device"] == "cpu"
+        assert compute_args["device_kind"] == "cpu"
+        assert captured["external_kind"] == "cpu"
+
+    @pytest.mark.parametrize("actual", ["cpu", "cuda", None])
+    def test_ct2_reports_the_engine_auto_actually_selected(self, actual):
+        captured, _ = self._load([torch.device("cuda")], 1, actual=actual)
+        assert captured["external_kind"] == actual

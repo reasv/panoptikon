@@ -30,10 +30,10 @@ logger = logging.getLogger("inferio_worker.memory")
 _MIB = 1024 * 1024
 
 # Accelerator-context allowance when this process could not measure its own,
-# at least the largest context measured on each backend (CUDA 668 MiB, HIP
-# 286 MiB). 700 is the default for every backend without a figure of its own.
+# on every backend: at least the largest context measured (CUDA 668 MiB, HIP
+# 286 MiB on 120 CUs) or extrapolated (about 690 MiB on a 304-CU MI300X). Too
+# small is the unsafe direction, so no backend gets a smaller figure.
 CONTEXT_ESTIMATE_MB = 700
-HIP_CONTEXT_ESTIMATE_MB = 300
 
 # Plausible band (MiB) for a measured context; outside it the estimate is used.
 CONTEXT_MIN_MB = 64
@@ -109,6 +109,10 @@ DEVICE_ENV_VAR = "INFERIO_DEVICE"
 # `device_kind` and calibration architecture key of a CPU worker.
 DEVICE_KIND_CPU = "cpu"
 
+# One model per worker. An engine outside torch can report its actual
+# device after load, including an explicit CPU fallback on a GPU host.
+_external_device_kind: str | None = None
+
 # The MPS allocator's ceiling as a fraction of the recommended maximum, which
 # the spawner pins to 1.0 (`accelerator_env.rs`). Read, never written, here.
 MPS_WATERMARK_ENV_VAR = "PYTORCH_MPS_HIGH_WATERMARK_RATIO"
@@ -120,6 +124,9 @@ _MPS_SAMPLE_JOIN_SECONDS = 1.0
 
 # Where Linux publishes this process's peak resident set.
 PROC_STATUS = "/proc/self/status"
+
+# Writing "5" here resets `VmHWM` to the current resident set (Linux 4.0+).
+PROC_CLEAR_REFS = "/proc/self/clear_refs"
 
 # Where Linux publishes the machine's memory statistics.
 PROC_MEMINFO = "/proc/meminfo"
@@ -435,7 +442,7 @@ def device_identity() -> tuple[str | None, str | None]:
         return (None, ram_gpu_name())
     props = _device_props()
     if props is None:
-    # MPS: no UUID, one device per host.
+        # MPS has no UUID and only one device per host.
         return (None, mps_gpu_name() if _torch_mps() is not None else None)
     uuid = _prop(props, "uuid")
     name = _prop(props, "name")
@@ -514,12 +521,13 @@ def _mps_arch() -> str | None:
 
 
 def device_kind() -> str | None:
-    """Which device torch put this model on (`cpu`, `cuda`, `rocm`, `mps`); the
-    host prices the replica by it. None when torch was never imported, or when
-    an accelerator is reachable but the load has not touched it yet.
-    """
+    """Where the model runs, as reported by its engine or inferred from
+    torch. An unknown device stays unpriced. An explicit CPU pin applies
+    even before the engine loads."""
     if _forced_cpu():
         return DEVICE_KIND_CPU
+    if _external_device_kind is not None:
+        return _external_device_kind
     torch = _torch()
     if torch is None:
         return None
@@ -742,6 +750,8 @@ def _fdinfo_texts(root: str) -> list[str]:
 
 def _identity_bdf() -> str | None:
     """`device_bdf`, memoized once resolved, or None (retried on every call)."""
+    if _external_device_kind == DEVICE_KIND_CPU:
+        return None
     cached = _bdf_state["bdf"]
     if cached is not None:
         return cached
@@ -1118,9 +1128,9 @@ def mac_available_bytes() -> int | None:
 def _mac_available(facts: tuple[int, ...], read_at: float) -> int:
     """Total RAM minus wired, compressed and anonymous pages, and at warning
     the file cache too: macOS then makes room by compressing and swapping
-    other memory, not only by dropping it. 0 at critical memory pressure, and
-    at warning while the kernel is paging (`_mac_paging`). Same as
-    `mps.rs::available_bytes`.
+    other memory. At critical pressure or at warning while the kernel
+    is paging (`_mac_paging`), no RAM is available. The worker applies
+    this test at the current pressure level on each reading.
     """
     ram, wired, compressed, anonymous, pressure, swapouts, file_backed = facts
     paging = _mac_paging(swapouts, read_at)
@@ -1140,7 +1150,9 @@ def _mac_paging(swapouts: int, read_at: float) -> bool:
     `read_at`, the monotonic time taken before reading `swapouts`, or after
     `_swapouts["since"]` (`count_paging_from_last_reading`). A rise is dated
     by the earlier reading of the pair that saw it: it happened after that
-    reading. Same as `mps.rs::Swapouts`.
+    reading. The worker compares the rise with the current pressure
+    level. The server also remembers rises observed at warning or worse
+    during an outstanding grant, even after the pressure subsides.
     """
     if _swapouts["count"] is not None and swapouts > _swapouts["count"]:
         _swapouts["rose_after"] = _swapouts["read_at"]
@@ -1153,9 +1165,8 @@ def _mac_paging(swapouts: int, read_at: float) -> bool:
 
 
 def mac_pages_at_last_reading() -> bool:
-    """Whether the latest macOS memory reading was at the orchestrator's
-    paging level (`mps.rs::MemoryPressure::paging`): warning while the
-    kernel pages, or critical."""
+    """Whether the worker last read critical pressure, or warning while
+    the kernel was paging."""
     return bool(_swapouts["pages"])
 
 
@@ -1333,10 +1344,8 @@ def _sysctl_u32(name: str) -> int | None:
 
 
 def _ram_currency() -> bool:
-    """Whether this worker's memory is host RAM: `INFERIO_DEVICE=cpu`, or torch
-    is imported and reaches no accelerator. Never inferred from torch being
-    absent (a remote-API worker).
-    """
+    """A CPU pin, an engine running on CPU or a torch build reaching no
+    accelerator. A remote API without torch has no known memory device."""
     return device_kind() == DEVICE_KIND_CPU
 
 
@@ -1413,6 +1422,38 @@ def _reclaimable_slab_bytes() -> int:
     except (OSError, ValueError):
         pass
     return 0
+
+
+def _commit_left_bytes() -> int | None:
+    """`CommitLimit - Committed_AS` from `/proc/meminfo` in bytes, at least 0,
+    under Linux strict overcommit (`vm.overcommit_memory = 2`, read beside
+    `PROC_MEMINFO`), where a private allocation fails past the commit limit
+    while RAM is still free. None in any other mode, off Linux, or when either
+    row is unreadable. Same as `cpu.rs`.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    mode_path = os.path.join(
+        os.path.dirname(PROC_MEMINFO), "sys", "vm", "overcommit_memory"
+    )
+    rows: dict[str, int] = {}
+    try:
+        with open(mode_path, encoding="utf-8", errors="replace") as mode:
+            if mode.read().strip() != "2":
+                return None
+        with open(PROC_MEMINFO, encoding="utf-8", errors="replace") as meminfo:
+            for line in meminfo:
+                key, _, rest = line.partition(":")
+                if key in ("CommitLimit", "Committed_AS"):
+                    value, unit = rest.split()
+                    if unit != "kB":
+                        return None
+                    rows[key] = int(value) * 1024
+    except (OSError, ValueError):
+        return None
+    if len(rows) != 2:
+        return None
+    return max(rows["CommitLimit"] - rows["Committed_AS"], 0)
 
 
 def windows_available_bytes() -> int | None:
@@ -1502,6 +1543,9 @@ def _ram_bounds_bytes(root: str | None = None) -> tuple[int | None, int | None]:
         if limit is not None:
             total = min(total, limit)
             available = min(available, max(limit - used, 0))
+    commit_left = _commit_left_bytes()
+    if commit_left is not None:
+        available = min(available, commit_left)
     return (total, available)
 
 
@@ -1577,16 +1621,50 @@ def _rusage_peak_bytes() -> int | None:
     return peak if sys.platform == "darwin" else peak * 1024
 
 
+# The highest `VmHWM` read before a per-batch reset, in bytes: the lifetime
+# peak the reset takes out of `/proc/self/status`.
+_high_water_before_resets = 0
+
+
+def _vm_high_water_bytes() -> int | None:
+    """`VmHWM` in bytes on Linux (since the last reset), else None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open(PROC_STATUS, encoding="utf-8", errors="replace") as status:
+            return parse_vm_high_water(status.read())
+    except Exception:
+        return None
+
+
+def _reset_high_water() -> bool:
+    """Reset Linux's `VmHWM` to the current resident set, keeping the
+    lifetime peak in `_high_water_before_resets`. False where it cannot
+    (off Linux, an unreadable `VmHWM`, a refused `clear_refs` write); the
+    batch then has only the sampler's peak.
+    """
+    global _high_water_before_resets
+    peak = _vm_high_water_bytes()
+    if peak is None:
+        return False
+    try:
+        with open(PROC_CLEAR_REFS, "w", encoding="ascii") as clear_refs:
+            clear_refs.write("5")
+    except Exception:
+        return False
+    _high_water_before_resets = max(_high_water_before_resets, peak)
+    return True
+
+
 def _peak_rss_bytes() -> int | None:
     """The OS's lifetime high-water mark for this process's resident set, or
-    None. Not resettable, so it is reported as the pool ("reserved")."""
+    None. Reported as the pool ("reserved"); on Linux it includes the peaks
+    the per-batch resets took out of `VmHWM`."""
     peak: int | None = None
     if sys.platform.startswith("linux"):
-        try:
-            with open(PROC_STATUS, encoding="utf-8", errors="replace") as status:
-                peak = parse_vm_high_water(status.read())
-        except Exception:
-            peak = None
+        peak = _vm_high_water_bytes()
+        if _high_water_before_resets:
+            peak = max(peak or 0, _high_water_before_resets)
     elif sys.platform == "win32":
         try:
             import psutil
@@ -2162,8 +2240,6 @@ def context_allowance_mb() -> tuple[int, str]:
     measured = _context_state["measured_mb"]
     if measured is not None:
         return (int(measured), "measured")
-    if _is_hip(_torch()):
-        return (HIP_CONTEXT_ESTIMATE_MB, "estimate")
     return (CONTEXT_ESTIMATE_MB, "estimate")
 
 
@@ -2194,6 +2270,8 @@ def begin_load() -> dict[str, Any]:
     """Snapshot what `finish_load` needs to price the load. Never raises. The
     free reading comes before any torch.cuda call, so the context the load
     creates falls inside the measured window."""
+    global _external_device_kind
+    _external_device_kind = None
     try:
         free_mb, free_source = _free_mb()
         # Before the peak reset: the baseline must predate the CUDA context.
@@ -2205,6 +2283,9 @@ def begin_load() -> dict[str, Any]:
             "free_source": free_source,
             "reserved_mb": reserved,
             "allocated_mb": allocated,
+            # The engine may select CPU only after this snapshot. Its
+            # RSS delta needs an RSS baseline, even on a GPU worker.
+            "resident_mb": allocated if free_source == "ram" else _mb(_rss_bytes()),
             "context_probe": probe,
         }
     except Exception as exc:  # pragma: no cover - defensive
@@ -2239,6 +2320,14 @@ def after_load(price: Callable[[], Any]) -> tuple[Any, dict[str, str] | str]:
 def _finish_load(before: dict[str, Any], instance: Any) -> dict[str, Any]:
     # First: everything below may use the context figure.
     _collect_context_probe(before.get("context_probe"))
+    global _external_device_kind
+    engine = getattr(instance, "_inferio_external_device_kind", None)
+    if isinstance(engine, str) and engine in ("cuda", DEVICE_KIND_CPU):
+        _external_device_kind = engine
+    if _external_device_kind == DEVICE_KIND_CPU and before.get("free_source") != "ram":
+        # Discard the prior device readings. They may describe a live
+        # accelerator unrelated to this engine.
+        before = {"allocated_mb": before.get("resident_mb"), "free_source": "ram"}
     # The resident figures below then hold the loaded model and nothing the
     # load freed.
     return_freed_memory()
@@ -2261,6 +2350,7 @@ def _finish_load(before: dict[str, Any], instance: Any) -> dict[str, Any]:
         reserved_delta=reserved_delta,
         alloc_floor=alloc_floor,
         touched_gpu=touched_gpu,
+        external_cuda_allocator=_external_device_kind == "cuda",
     )
 
     payload: dict[str, Any] = {}
@@ -2280,6 +2370,20 @@ def _finish_load(before: dict[str, Any], instance: Any) -> dict[str, Any]:
         payload["dtype"] = dtype
         payload["dtype_method"] = dtype_method
     uuid, name = device_identity()
+    if method == "nvml_process":
+        # CT2 can initialize CUDA without initializing torch. Attribute
+        # the measurement to NVML's already-resolved handle in that case.
+        nvml = _nvml()
+        if nvml is not None:
+            pynvml, handle = nvml
+            try:
+                measured_uuid = pynvml.nvmlDeviceGetUUID(handle)
+                if isinstance(measured_uuid, bytes):
+                    measured_uuid = measured_uuid.decode("ascii")
+                if isinstance(measured_uuid, str) and measured_uuid.startswith(("GPU-", "MIG-")):
+                    uuid = measured_uuid
+            except Exception:
+                pass
     if uuid is not None:
         payload["gpu_uuid"] = uuid
     if name is not None:
@@ -2322,16 +2426,25 @@ def _resolve_base(
     reserved_delta: int | None,
     alloc_floor: int | None,
     touched_gpu: bool,
+    external_cuda_allocator: bool,
 ) -> tuple[int | None, str | None]:
     """`(base_mb, base_method)`, or `(None, None)`.
 
-    1. A process that did not allocate through torch reports nothing.
+    1. An engine using its own CUDA allocator may report its verified
+       process footprint. Otherwise a load without torch growth reports nothing.
     2. A per-process figure wins: NVML, KFD or fdinfo (ROCm), or MPS
        `driver_allocated_memory()`.
     3. Otherwise the free-memory delta, if positive and not implausibly larger
        than the pool's growth (`reserved_delta`) plus the context and slack.
     4. A free delta below the allocator floor loses to the floor.
     """
+    if external_cuda_allocator and not _ram_currency():
+        # Never attribute another program's free-memory delta to this
+        # worker. CT2 has no torch pool for corroborating an estimate.
+        own = _nvml_own_process_mb(holding_mb=reserved_mb)
+        if own is not None and own > 0:
+            return (own, "nvml_process")
+        return (None, None)
     if not touched_gpu:
         return (None, None)
     # CPU-priced: RSS growth across the load window (`alloc_floor` is RSS here).
@@ -2639,14 +2752,17 @@ class _MpsPeakSampler(_PeakSampler):
 
 class _RssPeakSampler(_PeakSampler):
     """The highest live RSS seen while a batch runs, on a RAM-priced or GPU
-    worker. The OS high-water mark cannot be reset, so it would hide the
-    batch's cost behind the load's own peak.
+    worker. The OS high-water mark is resettable only on Linux (where
+    `measure_batch` also takes it); elsewhere it would hide the batch's cost
+    behind the load's own peak. It misses a peak shorter than its interval.
     """
 
     _thread_name = "inferio-rss-peak"
 
-    def __init__(self, interval: float = MPS_SAMPLE_SECONDS) -> None:
-        self._peak = _rss_bytes() or 0
+    def __init__(
+        self, interval: float = MPS_SAMPLE_SECONDS, start: int | None = None
+    ) -> None:
+        self._peak = (start if start is not None else _rss_bytes()) or 0
         super().__init__(interval)
 
     def observe(self) -> None:
@@ -2671,12 +2787,13 @@ def _mps_peak_sampler() -> _MpsPeakSampler | None:
         return None
 
 
-def _rss_peak_sampler() -> _RssPeakSampler | None:
-    """A running sampler on a CPU-priced or GPU worker, None anywhere else."""
+def _rss_peak_sampler(start: int | None = None) -> _RssPeakSampler | None:
+    """A running sampler on a CPU-priced or GPU worker, None anywhere else.
+    `start` is the resident set already read at batch start."""
     if not (_ram_currency() or _books_host_ram()):
         return None
     try:
-        return _RssPeakSampler()
+        return _RssPeakSampler(start=start)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("the RSS peak sampler did not start: %s", exc)
         return None
@@ -2718,6 +2835,12 @@ def begin_batch() -> dict[str, Any]:
     released_mb = _release_state["released_mb"] if regrow else None
     release_trigger = _release_state["trigger"] if regrow else None
     _release_state["armed"] = False
+    host_ram = _books_host_ram()
+    resident = host_ram or _ram_currency()
+    # Reset the OS high-water first, so it covers exactly this batch; the
+    # resident set read next is both `rss_before_mb` and the sampler's start.
+    high_water_reset = resident and _reset_high_water()
+    rss_before = _rss_bytes() if resident else None
     return {
         "reserved_before_mb": reserved,
         "allocated_before_mb": allocated,
@@ -2727,8 +2850,10 @@ def begin_batch() -> dict[str, Any]:
         "release_trigger": release_trigger,
         "started": time.perf_counter(),
         "mps_sampler": _mps_peak_sampler(),
-        "rss_sampler": _rss_peak_sampler(),
-        "host_ram": _books_host_ram(),
+        "rss_sampler": _rss_peak_sampler(rss_before),
+        "host_ram": host_ram,
+        "rss_before_mb": _mb(rss_before),
+        "high_water_reset": high_water_reset,
     }
 
 
@@ -2761,6 +2886,12 @@ def measure_batch(
     """
     sampled_pool, sampled_allocated = _mps_peak_mb(state)
     sampled_rss = _rss_peak_mb(state)
+    if state.get("high_water_reset"):
+        # The OS's own peak since `begin_batch`: it sees what the 20 ms
+        # sampler misses.
+        high_water = _mb(_vm_high_water_bytes())
+        if high_water is not None:
+            sampled_rss = max(sampled_rss or 0, high_water)
     try:
         reserved_after, _, peak_reserved, peak_allocated = _allocator_stats()
         if sampled_pool is not None:
@@ -2838,6 +2969,10 @@ def measure_batch(
     # The level the batch left: a GPU worker's host RAM, and a RAM-priced
     # worker's footprint (its `reserved` is a peak that never falls).
     if state.get("host_ram") or _ram_currency():
+        rss_before = state.get("rss_before_mb")
+        if rss_before is not None:
+            # The level at batch start, before anything the batch frees.
+            measurement["rss_before_mb"] = rss_before
         rss_after = _mb(_rss_bytes())
         if rss_after is not None:
             measurement["rss_after_mb"] = rss_after

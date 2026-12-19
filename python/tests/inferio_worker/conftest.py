@@ -23,3 +23,16 @@ def _no_sampler_survives_the_test():
     yield
     leaked = _live_samplers()
     assert not leaked, f"this test left peak samplers running: {leaked}"
+
+
+@pytest.fixture(autouse=True)
+def _no_real_high_water_reset(monkeypatch):
+    """`begin_batch` resets Linux's `VmHWM` and `measure_batch` reads it back:
+    against the real `/proc/self` the suite's own resident set would enter
+    every faked measurement. A test that exercises the reset points both
+    paths at fake files."""
+    from inferio_worker import memory
+
+    monkeypatch.setattr(
+        memory, "PROC_CLEAR_REFS", "/nonexistent/clear_refs", raising=False
+    )

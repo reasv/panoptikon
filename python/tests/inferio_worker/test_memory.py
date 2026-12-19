@@ -235,6 +235,7 @@ def isolated(torch_module=None):
             ),
             mock.patch.dict(memory._logged, {}, clear=False),
             mock.patch.object(memory, "_allocated_at_load_mb", None),
+            mock.patch.object(memory, "_external_device_kind", None),
         ):
             for key in memory._logged:
                 memory._logged[key] = False
@@ -341,13 +342,101 @@ def test_load_that_initializes_cuda_is_still_measured() -> None:
 
 def test_no_base_when_the_process_never_allocated(fake_torch) -> None:
     # Torch present and CUDA live, but this load put nothing in the allocator
-    # (a CTranslate2 engine, a CPU-fallback impl, a remote API).
+    # (a CPU-fallback impl or a remote API).
     before = memory.begin_load()
     fake_torch.free -= 2048 * MIB  # another process, not us
     report = memory.finish_load(before, object())
     assert "base_mb" not in report and "base_method" not in report, report
     assert report["reserved_at_load_mb"] == 0
     assert report["torch_version"] == "2.7.1+cu128"
+
+
+def test_an_external_cuda_allocator_needs_an_own_process_measurement(fake_torch) -> None:
+    engine = SimpleNamespace(_inferio_external_device_kind="cuda")
+    remote = SimpleNamespace()
+    unknown = SimpleNamespace(_inferio_external_device_kind=None)
+    for instance, pid, measured, expected in (
+        (engine, os.getpid(), 3072, 3072),
+        (engine, os.getpid() + 1, 3072, None),
+        (engine, os.getpid(), 0, None),
+        (unknown, os.getpid(), 3072, None),
+        (remote, os.getpid(), 3072, None),
+    ):
+        procs = [SimpleNamespace(pid=pid, usedGpuMemory=measured * MIB)]
+        with with_nvml(fake_pynvml_for(fake_torch, procs)):
+            before = memory.begin_load()
+            fake_torch.free -= 100 * MIB  # unrelated change in free memory
+            report = memory.finish_load(before, instance)
+        assert report.get("base_mb") == expected
+        assert report.get("base_method") == ("nvml_process" if expected else None)
+        assert report["reserved_at_load_mb"] == 0
+    before = memory.begin_load()
+    fake_torch.free -= 2048 * MIB
+    assert "base_mb" not in memory.finish_load(before, engine)
+
+
+def test_an_external_cuda_engine_can_leave_torch_uninitialized() -> None:
+    cuda = FakeCuda(initialized=False)
+    engine = SimpleNamespace(_inferio_external_device_kind="cuda")
+    procs = [SimpleNamespace(pid=os.getpid(), usedGpuMemory=2048 * MIB)]
+    nvml = fake_pynvml_for(cuda, procs)
+    nvml.nvmlDeviceGetUUID = lambda _: b"GPU-engine"
+    with isolated(fake_torch_module(cuda)), with_nvml(nvml):
+        report = memory.finish_load(memory.begin_load(), engine)
+        assert report["gpu_uuid"] == "GPU-engine"
+        assert report["device_kind"] == "cuda"
+        assert report["base_mb"] == 2048
+        assert not cuda.initialized
+        assert "rss_at_load_mb" in report
+
+
+@pytest.mark.parametrize("with_torch", [False, True])
+def test_external_cuda_tracks_host_ram_without_torch_or_nvml(with_torch: bool) -> None:
+    """No known VRAM pool is needed to measure the engine's live host RAM."""
+    engine = SimpleNamespace(_inferio_external_device_kind="cuda")
+    torch = fake_torch_module(FakeCuda(initialized=False)) if with_torch else None
+    with cpu_host(torch_module=torch, pinned=False) as ram:
+        before = memory.begin_load()
+        ram.grow(700)
+        report = memory.finish_load(before, engine)
+        assert report["device_kind"] == "cuda"
+        assert "base_mb" not in report and "base_method" not in report
+        assert report["rss_at_load_mb"] == 900
+        state = memory.begin_batch()
+        ram.grow(400)
+        state["rss_sampler"].observe()
+        ram.release(200)
+        measurement = memory.measure_batch(state, items=1)
+        assert measurement["rss_before_mb"] == 900
+        assert measurement["peak_rss_mb"] == 1_300
+        assert measurement["rss_after_mb"] == 1_100
+        assert measurement["peak_allocated_mb"] is None
+
+
+def test_external_cpu_fallback_uses_rss_despite_a_live_hip_device() -> None:
+    """The actual engine is on the CPU. The preceding GPU allocation and
+    cached PCI address must stay out of its load and batch measurements."""
+    cuda = FakeCuda()
+    cuda.allocate(40)
+    engine = SimpleNamespace(_inferio_external_device_kind="cpu")
+    with cpu_host(torch_module=fake_torch_module(cuda, hip="7.2.0"), pinned=False) as ram:
+        assert memory.device_kind() == "rocm"
+        assert memory._identity_bdf() is not None
+        before = memory.begin_load()
+        ram.grow(500)
+        report = memory.finish_load(before, engine)
+        assert report["device_kind"] == "cpu"
+        assert report["base_method"] == "rss" and report["base_mb"] == 500
+        assert report["gpu_arch"] == "cpu" and "gpu_bdf" not in report
+        assert "gpu_uuid" not in report and "rss_at_load_mb" not in report
+        assert report["memory"]["free_source"] == "ram"
+        state = memory.begin_batch()
+        ram.grow(30)
+        measurement = memory.measure_batch(state, items=1)
+        assert measurement["allocated_before_mb"] == 700
+        assert measurement["peak_allocated_mb"] == 730
+        assert measurement["rss_after_mb"] == 730
+        assert "peak_rss_mb" not in measurement
 
 
 def test_the_base_tier_and_the_provenance_it_reports() -> None:
@@ -591,10 +680,23 @@ def test_the_fixed_estimate_is_the_last_resort_and_names_itself(fake_torch) -> N
     report = memory.finish_load(before, object())
     assert report["base_method"] == "alloc_delta"
     assert report["base_mb"] == 800 + memory.CONTEXT_ESTIMATE_MB
-    with isolated(fake_torch_module(FakeCuda(), hip="7.2.0")):
-        assert memory.context_allowance_mb() == (
-            memory.HIP_CONTEXT_ESTIMATE_MB, "estimate"
-        )
+
+
+def test_an_unmeasured_context_costs_the_same_on_every_backend(fake_torch) -> None:
+    # A ROCm first load has no pre-load driver reading (the address comes
+    # from HIP itself), so its context is never measured and the estimate
+    # prices it whenever neither KFD nor fdinfo answers. It must cover the
+    # largest context measured or extrapolated anywhere: CUDA 668 MiB, about
+    # 690 MiB on a 304-CU MI300X. HIP used to get 300.
+    largest_known_context_mb = 690
+    for torch_module in (
+        fake_torch_module(FakeCuda()),
+        fake_torch_module(FakeCuda(), hip="7.2.0"),
+    ):
+        with isolated(torch_module):
+            mb, source = memory.context_allowance_mb()
+            assert source == "estimate"
+            assert mb == memory.CONTEXT_ESTIMATE_MB >= largest_known_context_mb
 
 
 def test_an_unmeasured_context_is_logged_once_with_its_reason(
@@ -609,9 +711,7 @@ def test_an_unmeasured_context_is_logged_once_with_its_reason(
         memory.CONTEXT_INITIALISED_BEFORE,
         memory.CONTEXT_INIT_UNSEEN,
     )
-    cuda_estimate, hip_estimate = (
-        memory.CONTEXT_ESTIMATE_MB, memory.HIP_CONTEXT_ESTIMATE_MB
-    )
+    cuda_estimate = hip_estimate = memory.CONTEXT_ESTIMATE_MB
     ours = [fdinfo("0000:03:00.0", 1, "1536 MiB")]
     # The probe polls only when the test says, so whether it saw the GPU come
     # up is not a race.
@@ -1160,6 +1260,7 @@ def test_an_unreadable_allocator_keeps_what_the_caller_already_knew(
         "free_source": "nvml",
         "clamped": {"from_units": 8, "to_units": 3, "free_mb": 1234},
         "peak_rss_mb": 3_000,
+        "rss_before_mb": 3_000,
         "rss_after_mb": 3_000,
     }, "the peaks are what failed; nothing the caller knew is dropped"
 
@@ -2831,11 +2932,13 @@ def test_a_gpu_worker_reports_its_host_ram_beside_the_device_figures(
     # The device figures stay the allocator's.
     ram = FakeRam(rss_mb=3_000)
     monkeypatch.setattr(memory, "_rss_bytes", lambda: ram.rss_mb * MIB)
+    # The load's transient left the OS high-water far above the live level.
+    monkeypatch.setattr(memory, "_peak_rss_bytes", lambda: 9_000 * MIB)
     cuda = FakeCuda()
     with isolated(fake_torch_module(cuda, hip=hip)):
         report = memory.finish_load(memory.begin_load(), object())
         assert report["device_kind"] == ("rocm" if hip else "cuda")
-        assert report["rss_at_load_mb"] == 3_000
+        assert report["rss_at_load_mb"] == 3_000, "the live level, not the peak"
         state = memory.begin_batch()
         cuda.allocate(400, reserved_mb=900)
         ram.grow(700)
@@ -2843,6 +2946,7 @@ def test_a_gpu_worker_reports_its_host_ram_beside_the_device_figures(
         ram.release(500)
         measurement = memory.measure_batch(state, items=8, units=8)
     assert measurement["peak_rss_mb"] == 3_700
+    assert measurement["rss_before_mb"] == 3_000
     assert measurement["rss_after_mb"] == 3_200
     assert measurement["peak_allocated_mb"] == 400, "the allocator's figure"
 
@@ -2873,6 +2977,97 @@ def test_a_cpu_worker_reports_the_resident_set_a_batch_left() -> None:
     assert measurement["reserved_after_mb"] == 5_200, "the peak"
     assert measurement["peak_allocated_mb"] == 5_200
     assert measurement["rss_after_mb"] == 600, "what it still holds"
+
+
+@pytest.mark.parametrize("gpu", [True, False], ids=["cuda", "cpu"])
+def test_a_batch_without_its_rss_sampler_still_reports_both_levels(
+    gpu, monkeypatch
+) -> None:
+    # The sampler gives only the in-batch peak; the levels at the batch's
+    # two ends are read without it.
+    monkeypatch.setattr(
+        memory, "_RssPeakSampler", mock.Mock(side_effect=RuntimeError("no thread"))
+    )
+    ram = FakeRam(rss_mb=3_000)
+    if gpu:
+        monkeypatch.setattr(memory, "_rss_bytes", lambda: ram.rss_mb * MIB)
+        host = isolated(fake_torch_module(FakeCuda()))
+    else:
+        host = cpu_host(ram)
+    with host:
+        state = memory.begin_batch()
+        assert state["rss_sampler"] is None
+        ram.grow(700)
+        ram.release(500)
+        measurement = memory.measure_batch(state, items=8, units=8)
+    assert "peak_rss_mb" not in measurement
+    assert (measurement["rss_before_mb"], measurement["rss_after_mb"]) == (3_000, 3_200)
+
+
+@pytest.mark.parametrize("reset", [True, False], ids=["reset", "refused"])
+@pytest.mark.parametrize("gpu", [True, False], ids=["cuda", "cpu"])
+def test_linux_takes_the_batch_peak_from_a_reset_high_water(
+    gpu, reset, tmp_path, monkeypatch
+) -> None:
+    # A peak shorter than the sampler's 20 ms interval reaches only the OS
+    # high-water. Reset at batch start, it is this batch's; where the reset is
+    # refused, the sampler's peak stands. The lifetime peak is kept either way.
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(memory, "_high_water_before_resets", 0)
+    status, clear_refs = tmp_path / "status", tmp_path / "clear_refs"
+    if not reset:
+        clear_refs = tmp_path / "missing" / "clear_refs"
+
+    def high_water(mb: int) -> None:
+        status.write_text(f"VmRSS:\t1 kB\nVmHWM:\t{mb * 1024} kB\n")
+
+    high_water(9_000)  # the load's transient
+    monkeypatch.setattr(memory, "PROC_STATUS", str(status))
+    monkeypatch.setattr(memory, "PROC_CLEAR_REFS", str(clear_refs))
+    ram = FakeRam(rss_mb=3_000)
+    if gpu:
+        monkeypatch.setattr(memory, "_rss_bytes", lambda: ram.rss_mb * MIB)
+        host = isolated(fake_torch_module(FakeCuda()))
+    else:
+        host = cpu_host(ram)
+    with host:
+        state = memory.begin_batch()
+        assert state["high_water_reset"] is reset
+        if reset:
+            assert clear_refs.read_text() == "5"
+            high_water(3_000)  # what the kernel's reset leaves
+        high_water(3_900 if reset else 9_000)  # 900 MiB the sampler never saw
+        measurement = memory.measure_batch(state, items=8, units=8)
+    peak = measurement["peak_rss_mb"] if gpu else measurement["peak_allocated_mb"]
+    assert peak == (3_900 if reset else 3_000)
+    if gpu:
+        assert memory._peak_rss_bytes() == 9_000 * MIB, "the lifetime peak"
+
+
+def test_strict_overcommit_bounds_free_ram_by_the_commit_left(
+    tmp_path, monkeypatch
+) -> None:
+    # Under `vm.overcommit_memory = 2` an allocation fails past CommitLimit
+    # with RAM still free. Same cases as `cpu.rs`.
+    monkeypatch.setattr(sys, "platform", "linux")
+    meminfo = tmp_path / "meminfo"
+    mode = tmp_path / "sys" / "vm" / "overcommit_memory"
+    mode.parent.mkdir(parents=True)
+    ram = FakeRam(total_mb=64 * 1024, available_mb=10 * 1024)
+    with cpu_host(ram, meminfo=str(meminfo)):
+        meminfo.write_text("CommitLimit: 12582912 kB\nCommitted_AS: 10485760 kB\n")
+        assert memory.ram_free_total_mb()[0] == 10 * 1024, "no mode file"
+        for value in ("0", "1", "unknown"):
+            mode.write_text(value)
+            assert memory.ram_free_total_mb()[0] == 10 * 1024, value
+        mode.write_text("2\n")
+        assert memory.ram_free_total_mb() == (2 * 1024, 64 * 1024)
+        meminfo.write_text("CommitLimit: 12582912 kB\nCommitted_AS: 14680064 kB\n")
+        assert memory.ram_free_total_mb()[0] == 0, "over-committed already"
+        meminfo.write_text("CommitLimit: 12582912 kB\nCommitted_AS: 1024 kB\n")
+        assert memory.ram_free_total_mb()[0] == 10 * 1024, "RAM is the bound"
+        meminfo.write_text("CommitLimit: 12582912 kB\n")
+        assert memory.ram_free_total_mb()[0] == 10 * 1024, "a missing row"
 
 
 def test_linux_free_ram_leaves_out_reclaimable_slab(

@@ -192,6 +192,10 @@ def test_full_lifecycle_happy_path(worker: WorkerProcess) -> None:
     assert resp["type"] == "ok"
     assert resp["id"] == 1
     assert resp["protocol_version"] == 2
+    # The venv launcher on Windows can have its own process ID.
+    assert isinstance(resp["process_id"], int) and resp["process_id"] > 0
+    if os.name != "nt":
+        assert resp["process_id"] == worker.proc.pid
 
     worker.send(configure_msg(req_id=2))
     resp = worker.recv()
@@ -226,6 +230,95 @@ def test_full_lifecycle_happy_path(worker: WorkerProcess) -> None:
     assert resp["type"] == "ok"
     assert resp["id"] == 6
     assert worker.wait() == 0
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_private_worker_scratch_preserves_shared_torch_caches(
+    tmp_path: Path, explicit: bool
+) -> None:
+    import tempfile
+    from unittest.mock import patch
+
+    from inferio_worker.__main__ import _use_worker_temp_dir
+
+    scratch = tmp_path / "private"
+    scratch.mkdir()
+    shared = tmp_path / "shared"
+    with patch.dict(os.environ), patch.object(tempfile, "tempdir", str(tmp_path)):
+        os.environ["TORCH_HOME"] = str(shared)
+        os.environ["TRITON_CACHE_DIR"] = str(shared)
+        if explicit:
+            os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(shared)
+        else:
+            os.environ.pop("TORCHINDUCTOR_CACHE_DIR", None)
+        _use_worker_temp_dir(str(tmp_path / "missing"))
+        assert tempfile.gettempdir() == str(tmp_path)
+        # Match the per-user TorchInductor cache even with a Windows domain.
+        with patch("getpass.getuser", return_value=r"DOMAIN\worker:user"):
+            _use_worker_temp_dir(str(scratch))
+        with tempfile.TemporaryFile() as temp:
+            temp.write(b"ok")
+        assert tempfile.gettempdir() == str(scratch)
+        assert all(os.environ[key] == str(scratch) for key in ("TMPDIR", "TMP", "TEMP"))
+        expected = shared if explicit else tmp_path / "torchinductor_DOMAIN_worker_user"
+        assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(expected)
+        assert os.environ["TORCH_HOME"] == os.environ["TRITON_CACHE_DIR"] == str(shared)
+
+
+def test_negotiated_receipt_precedes_the_body_and_never_replaces_the_reply(
+    worker: WorkerProcess,
+) -> None:
+    worker.send({**handshake_msg(), "request_receipts": True})
+    assert worker.recv()["request_receipts"] is True
+    payload = msgpack.packb({"type": "ping", "id": 9}, use_bin_type=True)
+    stream = worker.proc.stdin
+    assert stream is not None
+    stream.write(struct.pack("<I", len(payload)))
+    stream.flush()
+    assert worker.recv() == {"type": "receipt", "length": len(payload)}
+    stream.write(payload)
+    stream.flush()
+    assert worker.recv() == {"type": "ok", "id": 9}
+    worker.send({"type": "unload", "id": 11})
+    assert worker.recv()["type"] == "receipt"
+    assert worker.recv() == {"type": "ok", "id": 11}
+    assert worker.wait() == 0
+
+
+def test_receipt_requires_a_complete_bounded_frame_header() -> None:
+    from inferio_worker import protocol
+
+    headers = [b"a", struct.pack("<I", 0), struct.pack("<I", protocol.MAX_FRAME_BYTES + 1)]
+    for header in headers:
+        seen = []
+        with pytest.raises(protocol.ProtocolError):
+            protocol.read_frame(io.BytesIO(header), on_header=seen.append)
+        assert not seen
+
+
+@pytest.mark.parametrize("req_id", [None, False, -1, "7"])
+def test_a_receipt_does_not_accept_an_invalid_request_id(
+    worker: WorkerProcess, req_id: object
+) -> None:
+    worker.send({**handshake_msg(), "request_receipts": True})
+    assert worker.recv()["request_receipts"] is True
+    msg = {"type": "ping"}
+    if req_id is not None:
+        msg["id"] = req_id
+    worker.send(msg)
+    assert worker.recv()["type"] == "receipt"
+    assert worker.wait() == 2, worker.stderr_text
+
+
+def test_unhandled_memory_error_exits_with_the_host_memory_status(monkeypatch) -> None:
+    from inferio_worker import __main__ as worker_main
+
+    def exhausted(*_args):
+        raise MemoryError()
+
+    monkeypatch.setattr(worker_main, "_setup_stdio", lambda: (io.BytesIO(), io.BytesIO()))
+    monkeypatch.setattr(worker_main, "_serve", exhausted)
+    assert worker_main.main() == 4
 
 
 def test_a_failed_handshake_is_fatal() -> None:
@@ -551,6 +644,34 @@ def test_an_impl_with_batching_off_ignores_the_grant(
     )
 
     worker.send({"type": "unload", "id": 5})
+    assert worker.recv()["type"] == "ok"
+    assert worker.wait() == 0
+
+
+def test_batching_off_keeps_the_per_input_memory_limit(worker: WorkerProcess) -> None:
+    """A custom priced impl can choose how to batch without opting oversized
+    inputs back in. Only the two accepted slots reach its single call."""
+    bring_up(worker, impl_class="nobatching_test")
+    grant = {
+        "unit": "token", "aggregation": "max-times-count",
+        "unit_budget": 1, "max_input_units": 100,
+    }
+    inputs = [{"data": "x" * size, "file": None} for size in (400, 404, 8)]
+    worker.send({"type": "predict", "id": 4, "inputs": inputs, "grant": grant})
+    resp = worker.recv()
+    assert resp["type"] == "ok", resp
+    first, refused, last = resp["outputs"]
+    assert first == last == {"batch": 2}
+    assert refused["__error__"]["class"] == "transient"
+    assert "101, with room for 100" in refused["__error__"]["message"]
+    measurement, = resp["measurements"]
+    assert measurement["items"] == 2 and "units" not in measurement
+
+    worker.send({"type": "predict", "id": 5, "inputs": inputs[1:2], "grant": grant})
+    resp = worker.recv()
+    assert resp["type"] == "ok" and resp["outputs"] == [refused]
+    assert resp["measurements"] == []
+    worker.send({"type": "unload", "id": 6})
     assert worker.recv()["type"] == "ok"
     assert worker.wait() == 0
 
@@ -939,7 +1060,8 @@ def test_the_batch_memory_frames_capability_is_read_off_the_handshake() -> None:
         protocol.write_frame(request, {**handshake_msg(req_id=1), **extra})
         request.seek(0)
         reply = io.BytesIO()
-        impl_cls, wanted = worker_main._handshake(request, reply)
+        impl_cls, wanted, receipts = worker_main._handshake(request, reply)
+        assert receipts is False
         return impl_cls is not None, wanted
 
     assert negotiated() == (True, False), "absent: the pre-frames orchestrator"
@@ -948,17 +1070,18 @@ def test_the_batch_memory_frames_capability_is_read_off_the_handshake() -> None:
         assert negotiated(batch_memory_frames=hostile) == (True, False), hostile
 
 
-def test_a_rocm_torch_before_2_6_fails_the_handshake_under_rocr(
+def test_rocm_torch_before_2_6_under_rocr_refuses_load_without_respawning_prewarm(
     monkeypatch,
 ) -> None:
-    """Such a torch fails at its first GPU use while `ROCR_VISIBLE_DEVICES`
-    is set without `HIP_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES`, so the
-    handshake fails first and names the cause."""
+    """A warm worker can be parked and pinged. The actual load names the
+    incompatible runtime before first GPU use and can enter load cooldown."""
     import importlib.metadata
 
     from inferio_worker import __main__ as worker_main
-    from inferio_worker import protocol
+    from inferio_worker import memory, protocol
 
+    monkeypatch.setattr(memory, "after_load", lambda _finish: ({}, None))
+    monkeypatch.setenv("NO_CUDNN", "true")
     for version, rocr, hip, cuda, device, fails in (
         ("2.5.1+rocm6.2", "0", None, None, None, True),
         ("2.5.1+rocm6.2", "0", "0", None, None, False),
@@ -982,17 +1105,35 @@ def test_a_rocm_torch_before_2_6_fails_the_handshake_under_rocr(
                 monkeypatch.delenv(name, raising=False)
             else:
                 monkeypatch.setenv(name, value)
+        loads = []
+        monkeypatch.setattr(memory, "begin_load", lambda: loads.append(True) or {})
         request, reply = io.BytesIO(), io.BytesIO()
-        protocol.write_frame(request, handshake_msg(req_id=1))
+        for message in (
+            {**handshake_msg(), "request_receipts": True},
+            {"type": "prewarm", "id": 2},
+            {"type": "ping", "id": 3},
+            configure_msg(req_id=4),
+            {"type": "load", "id": 5},
+            {"type": "unload", "id": 6},
+        ):
+            protocol.write_frame(request, message)
         request.seek(0)
-        impl_cls, _ = worker_main._handshake(request, reply)
+        assert worker_main._serve(request, reply) == worker_main.EXIT_OK
         reply.seek(0)
-        frame = protocol.read_frame(reply)
-        assert (impl_cls is None) == fails, (version, rocr, hip, cuda, device)
-        if fails:
-            assert frame["type"] == "error"
-            assert version in frame["message"]
-            assert "ROCR_VISIBLE_DEVICES" in frame["message"]
+        assert protocol.read_frame(reply)["request_receipts"] is True
+        for req_id in range(2, 7):
+            assert protocol.read_frame(reply)["type"] == "receipt"
+            frame = protocol.read_frame(reply)
+            assert frame["id"] == req_id
+            if req_id == 5 and fails:
+                assert frame["type"] == "error"
+                assert version in frame["message"]
+                assert "ROCR_VISIBLE_DEVICES" in frame["message"]
+                assert "install torch 2.6 or newer" in frame["message"]
+            else:
+                assert frame["type"] == "ok", (version, rocr, hip, cuda, device, frame)
+        assert bool(loads) is not fails
+        assert protocol.read_frame(reply) is None
 
 
 def test_a_worker_that_can_measure_nothing_answers_the_capability_in_silence(
