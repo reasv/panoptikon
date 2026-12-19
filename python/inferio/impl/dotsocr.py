@@ -53,6 +53,9 @@ class DotsOCRModel(InferenceModel):
 
         import torch
         from transformers import AutoModelForCausalLM, AutoProcessor
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         # get_device() may drop CUDA devices the torch build has no
         # kernels for; use_gpu must follow its verdict, or device_map

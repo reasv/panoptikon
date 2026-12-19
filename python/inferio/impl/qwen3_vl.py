@@ -101,6 +101,9 @@ class Qwen3VLEmbeddingModel(InferenceModel):
         if self._model_loaded:
             return
         from inferio.impl.deps.qwen_3_vl_embedding import Qwen3VLEmbedder
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         # The checkpoints ship bf16. Left unset, transformers would load
         # them in fp32 at twice the memory.

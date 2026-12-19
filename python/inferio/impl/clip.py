@@ -147,6 +147,9 @@ class ClipModel(InferenceModel):
         if self._model_loaded:
             return
         import open_clip
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         self.devices = get_device()
         self.device = (

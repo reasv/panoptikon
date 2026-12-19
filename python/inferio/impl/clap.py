@@ -34,6 +34,9 @@ class ClapModel(InferenceModel):
         if self._model_loaded:
             return
         from transformers import AutoTokenizer, ClapModel, ClapProcessor
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         self.model = ClapModel.from_pretrained(self.model_name)  # type: ignore
         processor = ClapProcessor.from_pretrained(

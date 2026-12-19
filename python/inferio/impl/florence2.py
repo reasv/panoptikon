@@ -67,6 +67,9 @@ class Florence2(InferenceModel):
 
         import torch
         from transformers import AutoProcessor, Florence2ForConditionalGeneration
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         self.devices = get_device()
         self._device = self.devices[0]

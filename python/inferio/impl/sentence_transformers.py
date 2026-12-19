@@ -30,6 +30,9 @@ class SentenceTransformersModel(InferenceModel):
 
     def load(self) -> None:
         from sentence_transformers import SentenceTransformer
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         if self._model_loaded:
             return

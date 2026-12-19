@@ -58,6 +58,9 @@ class NemotronEmbedVLModel(InferenceModel):
         if self._model_loaded:
             return
         from transformers import AutoModel
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         self.device = get_device()[0]
         self.dtype = select_dtype(
