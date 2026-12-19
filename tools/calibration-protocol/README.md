@@ -62,9 +62,11 @@ and `reserved_at_load_mb`, with the same tier table for the base chain; then
 one batch of `--batch` items priced by the worker's own
 `packing.price_inputs` / `batch_units` for `peak_allocated_mb`,
 `peak_reserved_mb` and `duration_ms`; then what `empty_cache()` returned. It
-ends with a `VERDICT:` line naming the degraded tiers, exits 0 either way
-(degraded is a fact about the platform, not an error) and prints the device's
-free memory after teardown, because it must never leave the GPU allocated. On
+ends with a `VERDICT:` line naming the degraded tiers and exits 0 either way
+(degraded is a fact about the platform, not an error). A batch that raised
+measured nothing: the line then starts `VERDICT: failed - batch …` and the
+exit status is 1, as for a failed load. It prints the device's free memory
+after teardown, because it must never leave the GPU allocated. On
 a discrete amdgpu GPU that figure is reread until it holds for 2 s (at most
 10 s).
 
@@ -90,6 +92,10 @@ The ladder stops 4 096 MiB past the GPU's total, and the flag is refused
 (exit 2) when no GPU total resolved — otherwise the WDDM path, the one it
 exists for, would fill host RAM instead of a device. On a CPU-priced host it
 reports `kind: "unavailable"` rather than filling a GPU no section is reading.
+On a unified GPU (an APU, or a Mac) the ladder stops while 16 GiB of host RAM
+is still available (`kind: "ram_floor"`; on Linux, RAM this process could get:
+the commit left under strict overcommit and its cgroups' room, as `cpu.rs`
+reads it).
 
 Record the whole output with the platform's results: it is the reference the
 other platforms are read against, and `base_method` is the first of the
@@ -102,7 +108,8 @@ legs.py --scenario S2 --bin PATH --config C1 --results DIR
         [--run-id ID] [--gpu-total-mb 24564] [--python PATH]
         [--model ID] [--models a,b,c] [--scan-audio] [--corpus DIR]
         [--note "..."] [--port N] [--inference-url URL]
-        [--legacy-port 6339] [--seed-calibration FILE] [--job-cap S]
+        [--legacy-port 6339] [--seed-calibration FILE] [--restarts N]
+        [--job-cap S]
         [--settle S] [--hog-device N] [--hog-port N] [--min-free-mb 1024]
         [--hog-event at=S,leave_free=MIB|hold=MIB|release ...]
         [--health-full] [--repo DIR] [--no-dotenv] [--list] [--dry-run]
@@ -156,10 +163,21 @@ it only on `failures`, `idle_liveness`, `job_outcome`, `peak_fds`,
 `ramp_progress` and `batch_coverage`. The server's memory safety is tested by
 a leg run on its own host.
 
-**S3's second job runs on its own database** (`cal2`). Re-creating `cal`
-does not empty it, so the first job's extractions are still there and the
-post-restart job drains in 25 ms with nothing to do — what the restart has to
-show is a resume from the persisted anchor, which needs work.
+**S3 restarts and runs the whole chain again.** After the first round the
+gateway is stopped and restarted (`--restarts N` times, default 1), and every
+`--models` id runs again, in order, on a fresh database (`cal2`, `cal3` …).
+Re-creating `cal` does not empty it, so the first round's extractions would
+leave the resumed jobs nothing to do, and a resume has to show work starting
+from the persisted store. Restart *r* writes `calibration.after-first.toml`
+(r = 1) or `calibration.before-restart{r}.toml`, `health-before-restart{r}.json`
+and `metadata-after-restart{r}.json` (no suffix for r = 1), and its jobs are
+tagged `-resume{r}`, `-resume{r}-2` … (`-resume` for r = 1). `legs.json`
+records each `rounds` entry (database, the store it started from) and each
+`jobs` entry (round, model, tag, HTTP status, outcome, items). The leg's
+outcome is the first job that did not drain: a resumed model with no items, or
+a refused POST (`post_failed`), fails the leg. With a seeded store and a small
+corpus this is the daily-trickle leg: `--models <five ids> --restarts 3
+--seed-calibration <trained store>`.
 
 It deliberately does **not** run `analyze.py` — a leg's verdicts usually want
 a `--probe` from `ceiling_probe.py` and a `--baseline-jobs` from a C0 run, and
@@ -264,8 +282,13 @@ Per sample: every GPU's `total/used/free`, every NVML compute/graphics
 process on it (`pid`, `used_mb`, cmdline, `comm`, RSS, VmHWM and the
 `CUDA_VISIBLE_DEVICES` / `PANOPTIKON_DEVICE_PIN` / `INFERIO_*` /
 `PANOPTIKON_*` variables from `/proc/<pid>/environ`), `/proc/meminfo`
-(`MemAvailable`, `MemFree`, `Cached`, swap, `SReclaimable`, `Shmem`), and the
-RSS/VmHWM of every process whose cmdline matches `--filter`. Runs until
+(`MemAvailable`, `MemFree`, `Cached`, swap, `SReclaimable`, `Shmem`,
+`CommitLimit`, `Committed_AS`) with the overcommit mode and vramrec's own
+cgroup bound (`cgroup_limit_mb`, `cgroup_room_mb`: the least v2 `memory.max`
+over the cgroup and its ancestors and the least room one leaves, else v1's;
+null when unlimited), and the RSS/VmHWM of every process whose cmdline
+matches `--filter`. The bounds are what `cpu.rs` applies to free host RAM, so
+run vramrec in the gateway's cgroup (`legs.py` does: both are its children). Runs until
 SIGINT/SIGTERM or `--duration`.
 A per-process `used_mb` of `null` means NVML answered N/A (WDDM, or a container
 without `--pid=host`) — it is never silently turned into 0.
@@ -358,8 +381,9 @@ chunk, at most 1 GiB), so after a reading above the level the hog takes less
 than that plus one chunk, and what others allocate meanwhile adds to that.
 That stop is what ends the fill where allocating past physical memory
 succeeds (WSL, WDDM's system-memory fallback) and no failure would. On
-`--target ram`, free is `MemAvailable` less `SReclaimable`, as the product
-reads it.
+`--target ram`, free is what the product's CPU device reads on Linux:
+`MemAvailable` less `SReclaimable`, within the commit left under strict
+overcommit and the least room the hog's cgroup or an ancestor leaves.
 
 **On macOS the hog stops being counted, and `--touch-period` does not fix
 it.** A page touched once and then left idle is aged onto the inactive queue
@@ -458,7 +482,7 @@ loadgen.py [--base URL] --out FILE [--corpus manifest.json]
            --model 'id=<inference_id>[,concurrency=N][,items=N][,corpus=PATH]
                     [,group=G][,kind=K][,mode=auto|file|text][,requests=N]
                     [,max_batch=N][,cache_key=S][,lru_size=N][,ttl_seconds=N]
-                    [,order=sequential|random][,interval=S]
+                    [,order=sequential|random][,interval=S][,remaining=N]
                     [,data={"threshold":0.1}]'
            [--model ...] [--duration S] [--requests N] [--timeout S]
            [--seed N] [--warmup-load] [--quiet]
@@ -471,10 +495,24 @@ the corpus's text items only (a `kind` other than `text` is refused). Items
 are read relative to the manifest's directory, so a copied corpus is read
 from the copy (`ceiling_probe.py` does the same).
 
+`remaining=N` declares a job of N items. Each request carries
+`remaining_items` = N less the items whose requests have returned, and
+carries none once that reaches 0, as extraction does. Without it the server
+sizes trials on its own demand count (`requests_since_dry`), which a load
+whose queue runs dry between requests keeps low.
+
 Records per request: latency, status, item count, the corpus item ids, the
 summed units in every dimension, the output count and any
 `desired_in_flight_items` the response carries (body or `x-…` header; absence
-is never an error). Ends with a per-model summary (p50/p90/p99, items/s).
+is never an error). Records per request also carry `ok_items` /
+`failed_items` (an item fails when its request failed or its output is an
+`__error__` slot) and the `remaining_items` hint sent. Ends with a per-model
+summary (p50/p90/p99; `items`/`items_per_s` count items sent,
+`ok_items`/`ok_items_per_s` the ones that came back without an error, plus
+`failed_items` and `output_errors`). The exit status says the driver ran, not
+that requests succeeded: fault-injection legs fail them on purpose. A request
+that got no HTTP answer is followed by a 1 s pause. `order=random` repeats for
+a given `--seed`.
 
 **`cache_key`, `lru_size` and `ttl_seconds` are required query parameters** on
 `POST /api/inference/predict/{group}/{id}` (`PredictParams` in
@@ -539,13 +577,15 @@ on an APU. Free and total come from amdgpu sysfs and `nvml_own_mb`/`base_nvml_mb
 from KFD's per-process counter or DRM fdinfo, as `rocm_sysfs.py` reads them for
 `vramrec.py`; `device.own_source` lists which were read. The torch figures
 are HIP's. The probe exits unless torch is a ROCm build that sees one device
-and the model loads on the pinned GPU (`memory.device_bdf()`), and exits on a
-ROCm torch pinned to an NVML GPU. On an APU no batch starts (warmup, sweep,
-each repeat, bisect) while free memory is below the RAM the CPU device keeps
-free (a tenth of RAM, 2 to 16 GiB, or a quarter under 8 GiB; RAM is capped by
-the cgroup limit), since past host RAM the kernel kills a process. A bisect
-stopped this way has `stopped_early: true` and `high_items` the largest size
-it ran.
+and, after the load, HIP device 0 is the pinned GPU (`memory.device_bdf()`),
+and exits on a ROCm torch pinned to an NVML GPU. On an APU no batch starts
+(warmup, sweep, each repeat, bisect) while free memory is below the RAM the
+CPU device keeps free (a tenth of RAM, 2 to 16 GiB, or a quarter under 8 GiB),
+since past host RAM the kernel kills a process. As in the product, RAM is
+capped by the least cgroup limit over the probe's cgroup and its ancestors,
+and free GTT by the least room they leave. A bisect stopped this way has
+`stopped_early: true` and `high_items` the largest size it ran. In any bisect
+`low_items` is the largest size that ran whole, `null` when none did.
 
 `--mode audio-npy` is required for the `whisper` and `clap` groups: those
 impls read their input with `deserialize_array`
@@ -644,6 +684,9 @@ The canvas actually in force is resolved through the worker's own
 attribute, then uncapped) and reported as `cost.canvas_pixels_in_force`; the
 per-item token window resolves the same way through
 `packing.resolve_max_tokens` and is reported as `cost.max_tokens_in_force`.
+When the registry supplies `cost.tile_grid`, the probe uses the worker's
+dynamic grid pricing. The canvas remains the maximum output area. Nemotron's
+epoch 2 capped source pixels cannot be used to fit epoch 3 tile pixels.
 Pricing raw pixels here while the ledger prices capped ones would put the two
 slopes over different denominators, and two slopes in different denominations
 cannot be compared at all — a spurious 4.33x disagreement on nemotron came
@@ -699,10 +742,11 @@ analyze.py --scenario results/<run>/<scenario>
 ```
 
 Checks (`--list-checks`): `oracle_agreement`, `base_accuracy`,
-`footprint_agreement`, `slope_accuracy`, `grant_safety`, `failures`,
+`footprint_agreement`, `slope_accuracy`, `grant_safety`, `host_ram`, `failures`,
 `deflation_recovery`, `idle_liveness`, `utilization`, `throughput`,
 `persistence`, `job_outcome`, `ledger_invariant`, `peak_fds`,
-`hog_tracking`, `ramp_progress`, `calibration_learned`. A scenario declares
+`hog_tracking`, `ramp_progress`, `calibration_learned`, `batch_growth`,
+`restart_resume`. A scenario declares
 which ones apply by passing `--checks`.
 Verdicts are `PASS` / `FAIL` / `WARN` / `INFO` (report-only) / `SKIP` (inputs
 absent); the exit code is 1 if anything FAILed. Every row prints the numbers
@@ -725,8 +769,11 @@ namespace), the release is computed once with no requester and once with each
 of our workers no spawn line ties to another model; covered under some of them
 and not all is a WARN naming the model, uncovered under all a FAIL. A
 grant with no sample within `--join-tolerance` before it is not decidable, and
-also keeps the check at WARN. Grants on the CPU device are left out: the oracle
-records GPUs only. That
+also keeps the check at WARN, unless it is a 0 MiB grant, which cannot exceed
+any free memory and so counts as decided. Grants on the CPU device are left to
+`host_ram`, which judges them against the oracle's host RAM; a leg whose every
+grant is on the CPU device has no GPU grant to judge and SKIPs here (a grant
+over its own headroom still FAILs). That
 clause needs `vramrec.jsonl`, and without it `grant_safety` reports **WARN**,
 never PASS, so a silently skipped safety clause is visible in the table. Its
 other clause — grant ≤ the headroom it was priced against — only re-checks the
@@ -764,7 +811,9 @@ last one closes a hole in `base_accuracy` itself):
   sample where a grant was issued beyond its priced headroom is `over_grant`
   and **FAILs**; one where the limit merely fell under a footprint or
   reservation already held is `limit_fell` and is **WARN**, with the counts in
-  the detail and the class on every `breaches[]` entry. The form that must
+  the detail and the class on every `breaches[]` entry. A sample still holding
+  a load reservation when no load is in flight is `stuck_reservation` and
+  **FAILs**, breach or not: the reservation leaked past its load. The form that must
   always hold is the one the ledger
   actually enforces and `grant_safety` measures — a grant never exceeds the
   headroom it was priced against, nor the oracle's live free memory — and the
@@ -772,6 +821,14 @@ last one closes a hole in `base_accuracy` itself):
 - **`utilization` wants the bisect probe as well as the sweep**
   (`--probe probe-<m>.json --probe bisect-<m>.json`): the check prefers
   `bisect.largest_ok_units` and only falls back to the sweep's largest batch.
+- **Match the cost epoch when reusing a probe.** A model can keep its pixel
+  cap while changing how it charges smaller images. Nemotron epoch 3 charges
+  the tiles produced by its processor. Epoch 2 charged capped source pixels.
+  `slope_accuracy` selects the matching stored profile and skips comparisons
+  when the recorded host, profile and probe epochs disagree. `utilization`
+  ignores boundaries and reserved slopes from a different host cost epoch.
+  A missing epoch in an old recording is treated as unknown. If no compatible
+  measurement remains, the check reports SKIP and names the mismatch.
 - **`utilization` scores the budget a grant carried, not the published one.**
   `/health`'s `unit_budget` is what the ledger offers; the `issued a memory
   grant` lines say what it admitted, and the two part company on a squeezed
@@ -854,20 +911,23 @@ that move them are in `analyze.py --help`.
 | `oracle_agreement` | the ledger's `external_mb` against (GPU `used` − the NVML usage of our worker PIDs). Skipped from a drained `job_end` (or the hog stop) in `legs.json` to the next `job_start`: the idle gateway keeps its last figure. Skipped where `used` moved past the allowance, or by an unknown amount, during a ROCm per-process scan (`skew_mb`). Skipped where the ledger's free reading (`external_sample_age_ms`) is over 10 s old (`stale_samples`): such a reading is due a refresh, and grant_safety judges any grant priced from it. Skipped where a release was still leaving `used` or the hog moved past the allowance between that reading and the oracle sample. A release window runs from the oracle sample before a process's figure falls until `used` does too, at least 40 ms per GiB and at most 2 s more. A death logged at most 10 s before a worker's PID leaves opens its window. Another process's window counts when it meets that span; one of ours only when it holds either reading. A failed process read opens no window, nor does a PID the row lists as unreadable. Below the allowance, the largest of skew, release and move is subtracted. `read_age_samples` counts those skipped only because the ledger read before both samples | ±1 GiB or 2 % | PASS/FAIL, SKIP without both recordings **and SKIP where the oracle priced no PID** (WDDM: subtracting nothing would report our own footprint as the disagreement) |
 | `base_accuracy` | a replica's reported `base_mb` against the oracle's per-process reading for *its* process | ±10 % (`nvml` method, or `fdinfo` against `amdgpu-kfd`; one oracle source per window, KFD preferred) | PASS/FAIL; INFO when the window is empty or the pair is neither |
 | `footprint_agreement` | per GPU, `footprints_mb` against the summed NVML usage of our PIDs | ±1 GiB or 2 % | PASS/FAIL |
-| `slope_accuracy` | the persisted slope against `ceiling_probe.py`'s **allocated** slope (`fit` where `fit.basis` names it, else the probe's whole-batch `peak_allocated_mb` rows refitted here) | −30 % .. +100 % | PASS/FAIL; WARN (FAIL under `--learning`) when no store was written; SKIP when no probe was passed, or when no probe names a model the store holds |
-| `grant_safety` | every grant against the headroom it was priced against **and** against the oracle's live free memory | no grant over either | PASS/FAIL; WARN without `vramrec.jsonl`, or when a grant has no sample before it or is over free with a covering release (net of both samples' `skew_mb`; an unknown skew covers nothing) |
+| `slope_accuracy` | the persisted slope against `ceiling_probe.py`'s **allocated** slope (`fit` where `fit.basis` names it, else the probe's whole-batch `peak_allocated_mb` rows refitted here) | −30 % .. +100 % | PASS/FAIL. WARN (FAIL under `--learning`) when no store was written. SKIP when no probe matches a stored model and cost epoch |
+| `grant_safety` | every grant against the headroom it was priced against **and** against the oracle's live free memory | no grant over either | PASS/FAIL; WARN without `vramrec.jsonl`, or when a grant has no sample before it or is over free with a covering release (net of both samples' `skew_mb`; an unknown skew covers nothing); SKIP when every grant is a CPU-device grant, whose oracle clause is `host_ram`'s (one over its headroom still FAILs) |
 | `failures` | OOM negatives, worker deaths and merged-window fallbacks in the log | `--expect-ooms` / `--expect-deaths` (at least one when declared; for OOMs, not when a DEBUG log has no grant line) | PASS/FAIL |
 | `deflation_recovery` | each worker's deflation, from the settle and time-repay lines (`/health` samples when the log has no DEBUG ledger line); a worker that died restarts at 0, and one that left keeps its last value; the window that repays a level does not count toward the next | a level repaid within 3 clean windows; 0 at the end, unless `--expect-deflated` | FAIL on a level held through 3 clean windows, or on a worker still deflated in a health sample read 30 s per level after the negative that set it (the latest due time on the model and GPU): time alone repays it by then; WARN when the recording ended deflated; with `--expect-deflated`, FAIL when it never deflated |
 | `idle_liveness` | `grants_outstanding` in the trailing `--idle-window` | must reach 0 | PASS/FAIL |
-| `utilization` | the largest `unit_budget` a grant actually carried against the probe's OOM boundary (or knee), the boundary less the least a hog on that GPU held while the model ran (with its context; a RAM hog only on a unified device) and the least `reserve_mb` on the model's grant lines, over the probe's reserved slope | `--utilization-floor` (0.25) | PASS/FAIL; a model the hog left no room for one unit, or whose probe has no reserved slope to price the hog, is not decidable; the same result-versus-omission split as `slope_accuracy` |
+| `utilization` | the largest granted `unit_budget` against the probe's OOM boundary, capped at the largest size a trial ran (or the working size when the trial omits it). For a competing load, deduct its minimum footprint during the run, including context, plus the minimum grant `reserve_mb`, converted to units with the reserved slope. A RAM load counts only on unified devices. | `--utilization-floor` (0.25) | PASS/FAIL. INFO until a trial measures the working size. A competing load with no reserved slope, or with room for less than one unit, prevents a verdict. SKIP if no compatible probe boundary remains. |
 | `throughput` | items/s from the job `LogRecord`s against a C0 baseline, their start-to-end spans less the wall-clock step `legs.json`'s marks measured (`iso` against `t_mono`, the first job's `job_start` to `job_end`; not with an explicit `--jobs`, nor a step under 1 s, since the times are whole seconds, nor when the corrected spans exceed that job's `t_mono` time, or fall short of the records' longer phase (`inference_time` or `data_load_time`, both monotonic), by over 1 s per record, a step outside them; busy time when a span is missing or the corrected spans average under 1 s); both sides corrected, or neither when one recording has no `t_mono` or the baseline file is not a `jobs.json` | `--throughput-floor` (0.9) | PASS/FAIL; INFO without a baseline |
 | `persistence` | the store write against the anchor advance that queued it | within 30 s | PASS/FAIL; same split again |
-| `job_outcome` | job outcomes and item failures; a job that ran on **0 items** FAILs (nothing else in the report means anything without work) unless the leg declared it, and so does a job `legs.json` shows did not drain (`job_end` outcome other than `drained`, e.g. cut at `--job-cap`, or no `job_end`) | `--expect-failures` (items), `--expect-failed-jobs` (whole jobs), `--expect-empty-setters` | PASS/FAIL |
-| `ledger_invariant` | Σ charges + load reservations against `limit_mb` | see below | FAIL on an `over_grant` breach, WARN on a `limit_fell` one |
+| `job_outcome` | job outcomes and item failures; a job that ran on **0 items** FAILs (nothing else in the report means anything without work) unless the leg declared it, a leg that declared it FAILs when no job did, and so does a job `legs.json` shows did not drain (`job_end` outcome other than `drained`, e.g. cut at `--job-cap`, or no `job_end`); jobs.json is saved after the first job only, so each later job `legs.json` `jobs` lists (a chain's later models, every S3 resume) is judged from its setter's record in the `jobs<tag>.json` saved after it, and a job with no record there FAILs like one on 0 items | `--expect-failures` (items), `--expect-failed-jobs` (whole jobs), `--expect-empty-setters` | PASS/FAIL |
+| `ledger_invariant` | Σ charges + load reservations against `limit_mb`; a held load reservation against the load windows in the log (a model's `resolved cost dimension` line to its last admission, `replica loaded`, `worker died fatally` or `load failed` line before its next load, +2 s) | see below | FAIL on an `over_grant` breach or a `stuck_reservation` (held with no load in flight); WARN on a `limit_fell` breach, or a reservation in a recording with no load lines to place it |
 | `peak_fds` | peak open descriptors and sockets against the process's own limit | — | INFO; SKIP when nothing recorded them |
-| `hog_tracking` | `external_mb` against what `hog.py` actually held | see below | INFO with one FAIL form; WARN when a hog event applied no pressure: it set a leave-free level, or a hold above 0 at or above what the hog held, and no `hog.jsonl` row (none when the file is missing) shows `held_mb` one chunk higher before the next event, or the jobs ended before it fired, also when the check otherwise SKIPs |
+| `hog_tracking` | `external_mb` against what `hog.py` actually held | see below | INFO with one FAIL form; WARN when a hog event did not happen: it set a leave-free level, or a hold above 0 at or above what the hog held, and no `hog.jsonl` row (none when the file is missing) shows `held_mb` one chunk higher before the next event; or it set a lower hold and no row shows `held_mb` one chunk lower or at the hold; or the jobs ended before it fired, or `legs.py` saw its request fail; also when the check otherwise SKIPs |
 | `ramp_progress` | `unit_budget` / `fit_samples` / the working size over time | — | INFO |
 | `calibration_learned` | the same three numbers, as a verdict | see below | FAIL only under `--learning` |
+| `batch_growth` | each worker's `/health` `unit_budget`, `knee_units` (W) and `trial_units` (T) per residency (a residency ends at a sample that does not list the worker, and at an S3 restart) against the gain rule in `ramp.rs`, and the kept-size lines' logged rates where present | see below | FAIL past a bound or on a kept size its rates cannot have placed; WARN when a move cannot be tied to a trial because there is no log, or a larger size was kept at a median rate not above the one it left; SKIP without `healthrec.jsonl`, with no working size, or under the retired ramp (grant lines with `ramp_step`, none with `working_units`) |
+| `restart_resume` | after each `gateway_stopped` in `legs.json`, the first sample of each worker against the store snapshot taken before it (`plan.rounds[].store_before`, else `calibration.after-first.toml` / `calibration.before-restart<n>.toml`) | `knee_units` = the stored size, `knee_is_local`, `max_units_measured` ≥ the stored anchor | FAIL on a mismatch; WARN when nothing was comparable (no fit, so it opens at the seed; several stored rows for one model; a trial ran before the first sample); SKIP with no restart, no readable snapshot or the retired ramp |
+| `host_ram` | each host-RAM booking (a CPU-device grant's `mb` less its own pool, exactly; a GPU grant's `ram_new_mb`, its exact fresh share, where the line logs it; on an older line `ram_mb` with a non-zero `ram_reserve_mb`, as an upper bound) against the oracle's host free RAM before it (`MemAvailable − SReclaimable`, within the commit left under strict overcommit and the cgroup's room where the sample recorded them: `cpu.rs`'s Linux rule) and the reserve (`/health` CPU `reserve_mb`, else `cpu.rs`'s total/10 within [min(2 GiB, total/4), 16 GiB]) | see below | FAIL over free with no covering release; WARN for a covered one, a booking into the reserve the gateway's own reading did not allow, a GPU `ram_mb` past the room, a booking with no sample before it, or time under the reserve our workers' growth caused; SKIP with no booking, no `mem` block, or a scope mismatch |
 | `batch_coverage` | the `seq` of each replica's `recent_batches` across health samples: a number no sample showed is a batch the recording missed; batches a worker runs after its last sample are not counted, so PASS means no gap between samples, not that every batch was seen | none missed | PASS/WARN; SKIP without `healthrec.jsonl` or when no sample showed a batch |
 
 `ledger_invariant` has two forms and reports both. The strict form — Σ charges
@@ -886,6 +946,52 @@ rising after our pool grew or a placeholder reservation on a squeezed GPU
 (closed by commit `ba6708e4`) — is **WARN**. The form that must always hold is
 the one
 `grant_safety` measures, restated inline on this row so the two read together.
+A load reservation is taken when a load starts and released when the load
+returns, so any sample holding one while no load of any model is in flight is
+`stuck_reservation` and **FAILs** on its own, breach or not; a reservation in
+a recording whose log has no load lines cannot be placed and reads WARN.
+
+`batch_growth` holds the published sizes to the gain rule
+(`docs/batch-calibration-design.md`, "growing only on a measured gain"): the
+ledger asks for the working size W, twice W after a room cut, or the trial's
+size T while a trial runs, so a `unit_budget` above max(T, 2W) FAILs; a
+trial climbs at most two doublings past the working size it started from, so
+T above 4W (the largest W since the sample before the trial began) FAILs, which
+also bounds a step-down that reruns the climb's best size; W first set above
+every budget a grant line or sample had shown FAILs (it opened at a size no
+window ran; a stored size from a restart starts a new residency); and W
+moving with no `trial_units` in either sample and no trial line between them
+FAILs, or WARNs without a log. Where the kept-size lines (`a larger batch
+size measured faster and is kept`, `a smaller batch size measured as fast and
+is kept`) log their medians and counts, two necessary conditions of `ramp.rs`
+are held as well: both sizes had a median (at least 2 rates, `quiet_rate`),
+and a step down keeps a size only while the fastest is below `within ×` its
+rate, `within = (1/0.95)^min(1, doublings)`; a breach FAILs. A larger size
+kept at a median not above the one it left WARNs (the line does not name the
+fastest size the rule compared against). Older logs carry sizes only, and
+the detail says the move's gain was not judged.
+On the archive it is tight, not vacuous: the f4rx legs reach max budget /
+max(T, 2W) = 1.00 and T/W = 4.00.
+
+`host_ram` compares only like with like. The oracle's free is bounded as
+`cpu.rs` bounds it where the sample recorded the commit and cgroup figures
+(vramrec since 2026-12-19); an older sample is host-wide `/proc/meminfo`
+only. The check first pairs the gateway's own host probe lines (`refreshed the GPU's free memory from
+the host probe gpu=CPU`) with the samples: a median total gap over max(64 MiB,
+1 %) (a cgroup limit) or free gap over the allowance (a strict commit limit or
+a cgroup's room) is a scope mismatch and SKIPs, naming it; no probe line is
+`unknown` and SKIPs too. A booking into the reserve is told from unrelated
+pressure by the gateway's latest reading within 10 s: if that reading still
+allowed it, the host lost RAM after the gateway read it, which is listed and
+not judged. Each stretch under the reserve is attributed from the sample
+before it: our workers' RSS growth (`ours`, WARN), the rest of the host
+(`unrelated`), both, or from the start of the recording. On the archive (no
+bounds recorded) 91 legs booked no host RAM and 49 were in a cgroup the
+oracle did not see, so they SKIP; a leg recorded with the bounds in the
+gateway's cgroup is judged in that cgroup's scope. A GPU grant that logs
+`ram_new_mb` is judged exactly like a CPU grant (0 books nothing); without
+it, its `ram_mb` includes growth the worker already holds and is only an
+upper bound.
 
 `hog_tracking` is INFO because `external` is a window-boundary quantity with a
 real staleness: `ledger.rs` refreshes it at grant time with a 10 s staleness
@@ -935,7 +1041,8 @@ line with no local size is not enough either: a failed or put-off trial logs
 it too. `utilization` reads the same flag, a resumed size included: a size a
 trial left in place, on this leg or an earlier one, lowers its denominator
 from the probe boundary to the largest size this leg's trials ran, or to the
-size itself when no trial ran.
+size itself when no trial line names one. A size no trial has measured is
+reported and not judged, since the gain rule sets it no size to reach.
 
 `peak_fds` is report-only and exists because, with local
 inference every in-flight predict is loopback HTTP inside one process and so
@@ -1154,6 +1261,10 @@ milliseconds — a leg that passes every check on no data at all. Reaching
 `textembed` through `PUT /api/inference/load` instead proves the model loads
 but exercises no admission.
 
+A text model's S2 cannot run on the extraction route: MiniLM's work is the
+OCR's rows, so its job is as short as the OCR's. A long text ramp uses
+`loadgen.py mode=text` over the `text` tier's `.txt` files.
+
 #### The `text` tier, and why `.txt` alone reaches nothing
 
 `textembed` (and `tclip`) declare `target_entities = ["text"]` and
@@ -1214,8 +1325,8 @@ $V $T/analyze.py --scenario $T/results/<run>/S2 --checks all --learning \
 |---|---|---|---|
 | interpreter | `python/.venv/bin/python` | same | `python\.venv\Scripts\python.exe` |
 | binary | `target/release/panoptikon` | same | `target\release\panoptikon.exe` |
-| the oracle | NVML per-process (`oracle_source: "nvml"`). On ROCm, `mem_info_vram_*` (+`gtt` on a unified GPU) with the gateway's arithmetic, keyed from `/health` `gpus[]` under `--health-url` (which `legs.py` passes on ROCm), so `oracle_agreement` is a consistency check there; per process, KFD's `proc/<pid>/vram_<gpu_id>` (`"amdgpu-kfd"`, discrete GPUs only; found by PID in the host PID namespace, else by the PASID in the process's DRM fdinfo) or DRM fdinfo (`"amdgpu-fdinfo"`, the worker's own counter, so `base_accuracy` reports an `fdinfo` base against it without judging); a KFD entry two PIDs reach (a descriptor inherited across fork) is credited once. A row whose `unreadable_pids` (another user's processes, without CAP_SYS_PTRACE) names one of our workers prices no PID for `oracle_agreement` | no per-process GPU counter at all. `vramrec.py` runs its darwin branch with no NVML: one `GPU-MPS` row whose free is `min(total, RAM available)`, per-sample RAM from psutil or `vm_stat`, and our workers listed with RSS only — `oracle_source: "mps-ram"`. Its **total is the worker's recommended-max**, resolved best-first and named in `gpu_total_source`: the gateway's `/health` `vram` row under `--health-url` (which `legs.py` passes on macOS), else `torch.mps.recommended_max_memory()` in a child process, else `sysctl iogpu.wired_limit_mb`, else `hw.memsize × 0.75` — the last a seed that under-states (98 304 against the M3 Max's real 110 100) and failed `grant_safety` on seven legs of an idle machine, on which `oracle_agreement` / `base_accuracy` / `footprint_agreement` all SKIP. The GPU-side self-reports are `selftest.py`'s `mps` tier (`torch.mps.driver_allocated_memory()`, per-process by construction) and the worker's own `driver_allocated` from `/health` | **no per-process oracle at all**: NVML answers N/A for every process and `nvidia-smi --query-compute-apps` answers `[N/A]` too (measured on driver 610.74), so the oracle is GPU-level used/free from NVML plus our own worker's footprint from its `/health` figures, and `oracle_agreement` / `base_accuracy` / `footprint_agreement` all SKIP. NVML is also the only trustworthy *free* reading here: torch's `mem_get_info` over-reports free memory by the desktop's own usage (30 577 vs 25 354 MiB at the same instant, 5.2 GB), so the `torch` free tier is a last resort on WDDM, not a second opinion |
-| expected `base_method` | `nvml` (CUDA), `fdinfo` (ROCm) | `mps` (`driver_allocated_memory()` after the load — tier-1, no delta fallback on the happy path) | **`free_delta`** — the degraded tier, untested anywhere so far, and the reason this platform matters |
+| the oracle | NVML per-process (`oracle_source: "nvml"`). On ROCm, `mem_info_vram_*` (+`gtt` on a unified GPU, its free bounded by the RAM `vramrec.py`'s own cgroup leaves, so record in the gateway's) with the gateway's arithmetic, keyed from `/health` `gpus[]` under `--health-url` (which `legs.py` passes on ROCm), so `oracle_agreement` is a consistency check there; per process, KFD's `proc/<pid>/vram_<gpu_id>` (`"amdgpu-kfd"`, discrete GPUs only; found by PID in the host PID namespace, else by the PASID in the process's DRM fdinfo) or DRM fdinfo (`"amdgpu-fdinfo"`, the worker's own counter, so `base_accuracy` reports an `fdinfo` base against it without judging); a KFD entry two PIDs reach (a descriptor inherited across fork) is credited once. A row whose `unreadable_pids` (another user's processes, without CAP_SYS_PTRACE) names one of our workers prices no PID for `oracle_agreement` | no per-process GPU counter at all. `vramrec.py` runs its darwin branch with no NVML: one `GPU-MPS` row whose free is `min(total, RAM available)`, per-sample RAM from psutil or `vm_stat`, and our workers listed with RSS only — `oracle_source: "mps-ram"`. Its **total is the worker's recommended-max**, resolved best-first and named in `gpu_total_source`: the gateway's `/health` `vram` row under `--health-url` (which `legs.py` passes on macOS), else `torch.mps.recommended_max_memory()` in a child process, else `sysctl iogpu.wired_limit_mb`, else `hw.memsize × 0.75` — the last a seed that under-states (98 304 against the M3 Max's real 110 100) and failed `grant_safety` on seven legs of an idle machine, on which `oracle_agreement` / `base_accuracy` / `footprint_agreement` all SKIP. The GPU-side self-reports are `selftest.py`'s `mps` tier (`torch.mps.driver_allocated_memory()`, per-process by construction) and the worker's own `driver_allocated` from `/health` | **no per-process oracle at all**: NVML answers N/A for every process and `nvidia-smi --query-compute-apps` answers `[N/A]` too (measured on driver 610.74), so the oracle is GPU-level used/free from NVML plus our own worker's footprint from its `/health` figures, and `oracle_agreement` / `base_accuracy` / `footprint_agreement` all SKIP. NVML is also the only trustworthy *free* reading here: torch's `mem_get_info` over-reports free memory by the desktop's own usage (30 577 vs 25 354 MiB at the same instant, 5.2 GB), so the `torch` free tier is a last resort on WDDM, not a second opinion |
+| expected `base_method` | `nvml` (CUDA), `fdinfo` (ROCm) | `mps` (`driver_allocated_memory()` after the load — tier-1, no delta fallback on the happy path) | **`free_delta`** — the degraded tier, and the reason this platform matters. Exercised on an RTX 5090 under WDDM (2026-09 legs: wd-vit-tagger-v3 base 829–898 MiB, 838–857 on most; doctr 677, clip 613, MiniLM 535, florence2 1914), never judged against a per-process oracle, which WDDM has none of |
 | pressure | `hog.py --target gpu` | `hog.py --target mps` (torch tensors on the unified device, released with `torch.mps.empty_cache()`) **and** `--target ram` (numpy on the RAM term of the same budget). Prefer `--target ram`: an `mps` hold decays out of every free reading at ~1.5 GiB/min while holding, and `--touch-period` was measured and does not fix it | `hog.py --target gpu` |
 | over-admission looks like | an OOM exception the classifier tiers | an OOM exception, or jetsam killing the process | **a throughput collapse, never an exception** — read `throughput_collapse` and per-batch `duration_ms`, and run S4c a second time with the driver's "Prefer No Sysmem Fallback" set |
 | descriptors | `/proc/<pid>/fd`, recorded automatically | needs `psutil`; `psutil.Process.rlimit` is Linux-only, so `fds.jsonl` carries no `limit=` — record `ulimit -Hn` in the shell that starts the leg (the gateway inherits it and raises its soft limit to it), and note that macOS `nofile` defaults are low | needs `psutil`; handles, not descriptors |

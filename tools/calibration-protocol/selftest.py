@@ -32,7 +32,8 @@ What it prints
 --------------
 One table with these sections, then a `VERDICT:` line naming the degraded
 tiers (exit 0 either way - "degraded" is a fact about the platform, not an
-error):
+error). A batch that raised measured nothing, so the line then starts
+`VERDICT: failed - batch ...` and the exit status is 1, as for a failed load:
 
 1. `platform`  - OS, machine, python, torch, backend (`cuda`/`hip`/`mps`/
    `cpu`), driver and CUDA runtime, whether the host is CPU-priced, and on
@@ -491,6 +492,19 @@ def _sysctl_int(name: str) -> Optional[int]:
 
 
 def _ram_available_mb() -> Optional[int]:
+    """Host RAM this process could still take, for the unified ladder's
+    floor. On Linux the worker's own reading (`rocm_sysfs.ram_available_mb`,
+    as `cpu.rs`): within the commit left under strict overcommit and the
+    room of every cgroup above us, so a tight container stops the ladder
+    before its OOM killer does. Elsewhere, or when /proc gives nothing,
+    psutil's available."""
+    if sys.platform.startswith("linux"):
+        try:
+            available = rocm_sysfs.ram_available_mb(rocm_sysfs.Roots())
+        except Exception:
+            available = None
+        if available is not None:
+            return available
     try:
         import psutil  # type: ignore
 
@@ -674,11 +688,13 @@ def induce_oom(
         record = run_batch(batch_items)
         result["stressed_units_per_s"] = record.get("units_per_s")
         result["stressed"] = record
-        if record.get("oom_class"):
+        if record.get("oom_class") or not record.get("ok", True):
+            # A batch that raised under the filler is the failure itself,
+            # classified or not; its rate measures the exception, not a spill.
             result["kind"] = "exception"
             result["exception_type"] = record.get("exception_type")
             result["message_head"] = record.get("message_head")
-            result["oom_class"] = record["oom_class"]
+            result["oom_class"] = record.get("oom_class")
             return result
         ratio_floor = getattr(packing, "COLLAPSE_RATIO", 0.4)
         stressed = record.get("units_per_s")
@@ -696,12 +712,29 @@ def induce_oom(
             pass
 
 
+def failures(document: Dict[str, Any]) -> List[str]:
+    """Sections that measured nothing. Unlike a degraded tier, these void
+    the run: a batch that raised leaves the batch, allocator and release
+    rows without a measurement."""
+    failed: List[str] = []
+    batch = document.get("batch")
+    if batch and not batch.get("ok"):
+        failed.append(
+            f"batch of {batch.get('items')} raised "
+            f"{batch.get('exception_type')}: {batch.get('message_head')} "
+            "(the batch, allocator and release rows measure nothing; rerun "
+            "with a smaller --batch)")
+    return failed
+
+
 def verdict_line(document: Dict[str, Any]) -> Tuple[str, List[str]]:
     """`VERDICT: ...` plus the degraded-tier list behind it.
 
     "Degraded" means a tier that a scenario's checks depend on answered from
     a weaker source than the design's first choice, so a reader of the later
-    verdict table knows which numbers are inferred rather than measured.
+    verdict table knows which numbers are inferred rather than measured. A
+    section in `failures` leads the line instead, so a run that measured
+    nothing never reads as a clean one.
     """
     degraded: List[str] = []
     free_source = (document.get("free") or {}).get("free_source")
@@ -734,7 +767,9 @@ def verdict_line(document: Dict[str, Any]) -> Tuple[str, List[str]]:
             "analyze.py's per-process checks SKIP)")
 
     batch = document.get("batch") or {}
-    if batch.get("ok") and not batch.get("peak_allocated_mb"):
+    # A CPU-priced host has no device allocator for torch's counters to read.
+    if (batch.get("ok") and not batch.get("peak_allocated_mb")
+            and not (document.get("platform") or {}).get("ram_currency")):
         degraded.append(
             "allocator:torch counters read 0 (the engine does not allocate "
             "through torch - CTranslate2 and friends; only NVML moves)")
@@ -776,6 +811,12 @@ def verdict_line(document: Dict[str, Any]) -> Tuple[str, List[str]]:
                 "allocator failure (packing.OOM_MESSAGE_PATTERNS needs its "
                 "wording)")
 
+    failed = failures(document)
+    if failed:
+        line = "VERDICT: failed - " + "; ".join(failed)
+        if degraded:
+            line += "; degraded - " + "; ".join(degraded)
+        return line, degraded
     if not degraded:
         return "VERDICT: no degraded tiers", degraded
     return "VERDICT: degraded - " + "; ".join(degraded), degraded
@@ -1066,8 +1107,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "oom_class": oom_class,
                 "absorbed_halvings": absorbed,
                 "index_limit_events": index_events,
+                # A batch that raised has no rate: it would make a fast
+                # failure look like a clean baseline for the spill check.
                 "units_per_s": (round(units / (duration_ms / 1000.0), 3)
-                                if duration_ms > 0 else None),
+                                if duration_ms > 0 and failure is None
+                                else None),
             })
             return record
 
@@ -1128,6 +1172,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "settle_s": settle_s, "settled": settled}
     line, degraded = verdict_line(document)
     document["degraded"] = degraded
+    document["failures"] = failures(document)
     document["verdict"] = line
 
     print_document(document, sys.stdout)
@@ -1142,7 +1187,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         encoding="utf-8")
         if not args.quiet:
             print(f"selftest: wrote {path}", file=sys.stderr)
-    return 0
+    return 1 if document["failures"] else 0
 
 
 if __name__ == "__main__":

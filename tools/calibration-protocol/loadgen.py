@@ -19,6 +19,11 @@ Model spec (comma-separated `key=value`, repeatable `--model`; defaults in ()):
     mode=file|text|auto (auto); text sends the corpus's text items only
     cache_key=S (`loadgen`)       | lru_size=N (1)      | ttl_seconds=N (600)
     order=sequential|random (sequential)  | data=<json>, merged into each entry
+    remaining=N         declare a job of N items: each request carries
+                        `remaining_items` = N less the items whose requests
+                        have already returned, and none once that reaches 0.
+                        Absent (the default), no hint is sent and the server
+                        falls back to its own demand count.
     interval=SECONDS    minimum wall time between the *starts* of two requests
                         on one slot (0 = flat out), so a soak can hold a low
                         steady rate; with concurrency=N the rate is N/interval.
@@ -48,8 +53,9 @@ Header: {"schema": "loadgen/1", "kind": "header", "base", "t_wall", "iso",
 Per request:
     {"schema": "loadgen/1", "kind": "request", "seq", "model", "slot",
      "t_start_wall", "t_start_mono", "t_end_wall", "latency_ms", "status",
-     "ok", "items", "bytes_sent", "item_ids", "outputs", "output_errors",
-     "error", "body_head", "desired_in_flight_items",
+     "ok", "items", "ok_items", "failed_items", "bytes_sent", "item_ids",
+     "outputs", "output_errors", "remaining_items", "error", "body_head",
+     "desired_in_flight_items",
      "desired_source": "body"|"header"|null,
      "units": {"item", "pixel", "token", "audio-second"}}
 
@@ -57,10 +63,27 @@ Per request:
 `x-panoptikon-desired-in-flight-items` header (the older
 `x-desired-in-flight-items` is accepted too); its absence is never an error.
 
+`ok` is the HTTP outcome of the request. `ok_items` counts the items that
+came back with an output and no `__error__` slot (a binary response cannot
+carry one); `failed_items` is the rest of `items`, so a request that failed
+outright and a 2xx whose outputs carry per-item errors both show up there.
+
 Trailer: {"schema": "loadgen/1", "kind": "summary", "elapsed_s",
-          "models": {<id>: {"requests", "ok", "failed", "items", "items_per_s",
+          "models": {<id>: {"requests", "ok", "failed", "items", "ok_items",
+                            "failed_items", "output_errors",
+                            "requests_with_output_errors", "items_per_s",
+                            "ok_items_per_s",
                             "latency_ms": {p50,p90,p99,max,mean}, "statuses",
                             "desired_in_flight_items_last"}}}
+
+`items` and `items_per_s` count the items *sent*, failed ones included;
+`ok_items_per_s` is the rate of items that came back without an error. The
+exit status says the driver ran, not that the requests succeeded: a
+fault-injection leg is meant to fail them, so judge outcomes from the summary
+or the request records.
+
+`order=random` draws from a generator seeded by `--seed`, the slot and a
+CRC-32 of the model id, so the draws per slot repeat across processes.
 """
 
 from __future__ import annotations
@@ -76,6 +99,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -84,6 +108,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import corpus as corpus_files  # noqa: E402
 
 _stop = threading.Event()
+# Pause after a request that got no HTTP status at all.
+TRANSPORT_RETRY_S = 1.0
 _write_lock = threading.Lock()
 
 
@@ -176,6 +202,10 @@ class ModelSpec:
         self.order = fields.get("order", "sequential")
         self.interval = float(fields.get("interval", 0.0))
         self.data = json.loads(fields["data"]) if "data" in fields else {}
+        self.remaining = int(fields["remaining"]) if "remaining" in fields else None
+        if self.remaining is not None and self.remaining <= 0:
+            raise SystemExit(f"loadgen: model {self.id} has remaining="
+                             f"{self.remaining}; it must be positive")
         if getattr(defaults, "prewarm_only", False):
             # `--prewarm-only` issues no predict, so it needs no corpus.
             self.manifest = {}
@@ -189,6 +219,7 @@ class ModelSpec:
         self.cursor = 0
         self.lock = threading.Lock()
         self.sent = 0
+        self.completed_items = 0
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -197,8 +228,24 @@ class ModelSpec:
             "mode": self.mode, "requests": self.requests, "interval": self.interval,
             "max_batch": self.max_batch, "cache_key": self.cache_key,
             "order": self.order, "pool_size": len(self.pool),
-            "data": self.data,
+            "data": self.data, "remaining": self.remaining,
         }
+
+    def remaining_hint(self) -> Optional[int]:
+        """`remaining_items` for the next request: the declared job's items
+        that have not come back yet, this request's included. Mirrors
+        extraction (total less processed); None without `remaining=` or once
+        the declared job is used up, since the server takes only a positive
+        count."""
+        if self.remaining is None:
+            return None
+        with self.lock:
+            left = self.remaining - self.completed_items
+        return left if left > 0 else None
+
+    def complete(self, items: int) -> None:
+        with self.lock:
+            self.completed_items += items
 
     def take(self, count: int, rng: random.Random) -> Optional[List[Dict[str, Any]]]:
         with self.lock:
@@ -267,14 +314,38 @@ def build_request(spec: ModelSpec, items: List[Dict[str, Any]]) -> Tuple[bytes, 
     return body, content_type, meta
 
 
-def predict_url(base: str, spec: ModelSpec) -> str:
+def predict_url(base: str, spec: ModelSpec,
+                remaining: Optional[int] = None) -> str:
     query = (
         f"cache_key={spec.cache_key}&lru_size={spec.lru_size}"
         f"&ttl_seconds={spec.ttl_seconds}"
     )
     if spec.max_batch is not None:
         query += f"&max_batch={spec.max_batch}"
+    if remaining is not None:
+        query += f"&remaining_items={remaining}"
     return f"{base}/api/inference/predict/{spec.id}?{query}"
+
+
+def slot_seed(seed: int, slot: int, model_id: str) -> int:
+    """The `order=random` seed of one slot. A CRC-32 rather than `hash()`,
+    which Python salts per process (PYTHONHASHSEED), so `--seed` repeats."""
+    return seed + slot * 7919 + zlib.crc32(model_id.encode("utf-8")) % 100003
+
+
+def ok_items(record: Dict[str, Any]) -> int:
+    """Items of one request that came back with an output and no
+    `__error__` slot. A failed request, an undecodable 2xx and a JSON
+    envelope without an `outputs` list return none; a binary response
+    (octet-stream, multipart/mixed) cannot carry an error slot, so all of
+    its items count."""
+    items = int(record.get("items") or 0)
+    if not record.get("ok") or record.get("error"):
+        return 0
+    outputs = record.get("outputs")
+    if outputs is None:
+        return items if record.get("binary") else 0
+    return max(0, min(items, outputs - int(record.get("output_errors") or 0)))
 
 
 def extract_desired(payload: Any, headers: Any) -> Tuple[Optional[int], Optional[str]]:
@@ -299,8 +370,9 @@ def extract_desired(payload: Any, headers: Any) -> Tuple[Optional[int], Optional
 def do_request(base: str, spec: ModelSpec, items: List[Dict[str, Any]],
                timeout: float) -> Dict[str, Any]:
     body, content_type, meta = build_request(spec, items)
+    remaining = spec.remaining_hint()
     request = urllib.request.Request(
-        predict_url(base, spec), data=body, method="POST",
+        predict_url(base, spec, remaining), data=body, method="POST",
         headers={"Content-Type": content_type, "Accept": "application/json"},
     )
     started_mono = time.monotonic()
@@ -313,6 +385,7 @@ def do_request(base: str, spec: ModelSpec, items: List[Dict[str, Any]],
         "ok": False,
         "outputs": None,
         "output_errors": 0,
+        "remaining_items": remaining,
         "desired_in_flight_items": None,
         "desired_source": None,
         "error": None,
@@ -325,7 +398,10 @@ def do_request(base: str, spec: ModelSpec, items: List[Dict[str, Any]],
             record["status"] = response.status
             record["ok"] = 200 <= response.status < 300
             payload = None
-            if response.headers.get_content_type() == "application/json":
+            content = response.headers.get_content_type()
+            record["binary"] = content in ("application/octet-stream",
+                                           "multipart/mixed")
+            if content == "application/json":
                 try:
                     payload = json.loads(raw.decode("utf-8"))
                 except Exception as exc:
@@ -353,6 +429,10 @@ def do_request(base: str, spec: ModelSpec, items: List[Dict[str, Any]],
         record["error"] = f"{type(exc).__name__}: {exc}"
     record["latency_ms"] = round((time.monotonic() - started_mono) * 1000.0, 3)
     record["t_end_wall"] = round(time.time(), 6)
+    record["ok_items"] = ok_items(record)
+    record["failed_items"] = record["items"] - record["ok_items"]
+    record.pop("binary", None)
+    spec.complete(record["items"])
     return record
 
 
@@ -493,6 +573,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     counter_lock = threading.Lock()
     stats: Dict[str, Dict[str, Any]] = {
         spec.id: {"requests": 0, "ok": 0, "failed": 0, "items": 0,
+                  "ok_items": 0, "failed_items": 0, "output_errors": 0,
+                  "requests_with_output_errors": 0,
                   "latencies": [], "statuses": {},
                   "desired_in_flight_items_last": None}
         for spec in specs
@@ -500,7 +582,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     stats_lock = threading.Lock()
 
     def worker(spec: ModelSpec, slot: int) -> None:
-        rng = random.Random(args.seed + slot * 7919 + hash(spec.id) % 100003)
+        rng = random.Random(slot_seed(args.seed, slot, spec.id))
         next_start = time.monotonic()
         while not _stop.is_set():
             if deadline is not None and time.monotonic() >= deadline:
@@ -533,6 +615,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bucket = stats[spec.id]
                 bucket["requests"] += 1
                 bucket["items"] += record["items"]
+                bucket["ok_items"] += record["ok_items"]
+                bucket["failed_items"] += record["failed_items"]
+                bucket["output_errors"] += record["output_errors"]
+                if record["output_errors"]:
+                    bucket["requests_with_output_errors"] += 1
                 bucket["latencies"].append(record["latency_ms"])
                 key = str(record["status"])
                 bucket["statuses"][key] = bucket["statuses"].get(key, 0) + 1
@@ -542,6 +629,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     bucket["failed"] += 1
                 if record["desired_in_flight_items"] is not None:
                     bucket["desired_in_flight_items_last"] = record["desired_in_flight_items"]
+            if record["status"] is None:
+                # No HTTP answer (refused, reset, timed out): pause before the
+                # next try, so a server that is down is not hammered in a
+                # tight loop that writes thousands of records a second.
+                _stop.wait(TRANSPORT_RETRY_S)
 
     threads: List[threading.Thread] = []
     for spec in specs:
@@ -573,6 +665,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         summary[model_id] = {
             **bucket,
             "items_per_s": round(bucket["items"] / elapsed, 4) if elapsed else None,
+            "ok_items_per_s": (round(bucket["ok_items"] / elapsed, 4)
+                               if elapsed else None),
             "latency_ms": {
                 "p50": percentile(latencies, 0.50),
                 "p90": percentile(latencies, 0.90),
@@ -590,8 +684,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.quiet:
         for model_id, bucket in summary.items():
             print(f"loadgen {model_id}: {bucket['requests']} req "
-                  f"({bucket['failed']} failed), {bucket['items']} items, "
-                  f"{bucket['items_per_s']} items/s, "
+                  f"({bucket['failed']} failed), {bucket['items']} items "
+                  f"({bucket['failed_items']} failed, "
+                  f"{bucket['output_errors']} output errors), "
+                  f"{bucket['ok_items_per_s']} ok items/s, "
                   f"p50 {bucket['latency_ms']['p50']} ms", file=sys.stderr)
     return 0
 

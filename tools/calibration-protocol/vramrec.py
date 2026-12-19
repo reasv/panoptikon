@@ -34,7 +34,9 @@ Line 1 is a `"kind": "header"` object: argv, interval, host, an `"nvml"` block
                 "env": {"CUDA_VISIBLE_DEVICES": str, ...}}]}],
      "mem":   {"mem_total_mb", "mem_available_mb", "mem_free_mb",
                "swap_free_mb", "cached_mb", "s_reclaimable_mb", "shmem_mb",
-               "source" (macOS only)},
+               "commit_limit_mb", "committed_as_mb", "overcommit_memory",
+               "cgroup_limit_mb", "cgroup_room_mb" (Linux: vramrec's own
+               cgroup, null when unlimited), "source" (macOS only)},
      "procs": [{"pid", "cmdline", "comm", "rss_mb", "vmhwm_mb", "gone",
                 "env"}]}
 
@@ -347,6 +349,10 @@ _MEMINFO_KEYS = {
     "SReclaimable": "s_reclaimable_mb",
     # tmpfs and /dev/shm pages: in Cached, yet the kernel cannot drop them.
     "Shmem": "shmem_mb",
+    # Under strict overcommit (`overcommit_memory` 2) `cpu.rs` bounds free RAM
+    # by the commit left: CommitLimit - Committed_AS.
+    "CommitLimit": "commit_limit_mb",
+    "Committed_AS": "committed_as_mb",
 }
 
 
@@ -489,6 +495,26 @@ def meminfo() -> Dict[str, Optional[int]]:
         if key is None:
             continue
         out[key] = _kb_to_mib(f"{name}: {rest.strip()}")
+    out.update(linux_ram_bounds())
+    return out
+
+
+def linux_ram_bounds() -> Dict[str, Optional[int]]:
+    """The two bounds `cpu.rs` puts on free host RAM besides MemAvailable:
+    the overcommit mode (2 = strict: the commit left bounds it) and this
+    process's cgroup `(memory.max, room)` (`rocm_sysfs.cgroup_bounds_mb`,
+    v2 nested, else v1), null when unlimited. A few file reads, no
+    subprocess. The cgroup is vramrec's own: run it in the gateway's."""
+    out: Dict[str, Optional[int]] = {"overcommit_memory": None,
+                                     "cgroup_limit_mb": None, "cgroup_room_mb": None}
+    mode = (_read_text("/proc/sys/vm/overcommit_memory") or "").strip()
+    out["overcommit_memory"] = int(mode) if mode.isdigit() else None
+    try:
+        bounds = rocm_sysfs.cgroup_bounds_mb(rocm_sysfs.Roots())
+    except Exception:
+        bounds = None
+    if bounds is not None:
+        out["cgroup_limit_mb"], out["cgroup_room_mb"] = bounds
     return out
 
 

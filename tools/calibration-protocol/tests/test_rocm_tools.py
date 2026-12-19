@@ -153,6 +153,26 @@ def test_a_unified_gpu_totals_and_prices_its_gtt(tmp_path):
     # Without an SReclaimable row, MemAvailable alone.
     (tmp_path / "proc/meminfo").write_text("MemAvailable: 2097152 kB\n")
     assert rocm_sysfs.memory_mb(host.roots, gpu) == (512 + 65536, 256 + 2048)
+    # Within the least room this process's cgroup or an ancestor leaves, file
+    # cache excluded, and the commit left under strict overcommit: the scope's
+    # 64 GiB less 63 GiB used plus 0.5 GiB of cache, under the slice's 32 GiB.
+    (tmp_path / "proc/meminfo").write_text(
+        "MemTotal: 134217728 kB\nMemAvailable: 8388608 kB\n"
+        "CommitLimit: 4194304 kB\nCommitted_AS: 2097152 kB\n")
+    (tmp_path / "proc/self/cgroup").write_text("0::/leg.slice/probe.scope\n")
+    scope = tmp_path / "cgroup/leg.slice/probe.scope"
+    scope.mkdir(parents=True)
+    for directory, limit, used in ((scope, 64, 63), (scope.parent, 32, 1)):
+        (directory / "memory.max").write_text(f"{limit * GIB}\n")
+        (directory / "memory.current").write_text(f"{used * GIB}\n")
+    (scope / "memory.stat").write_text(f"inactive_file {GIB // 2}\nanon 9\n")
+    assert rocm_sysfs.memory_mb(host.roots, gpu) == (512 + 65536, 256 + 1536)
+    assert rocm_sysfs.ram_total_mb(host.roots) == 32768
+    (tmp_path / "proc/sys/vm").mkdir(parents=True)
+    (tmp_path / "proc/sys/vm/overcommit_memory").write_text("2\n")
+    assert rocm_sysfs.memory_mb(host.roots, gpu) == (512 + 65536, 256 + 1536)
+    (scope / "memory.max").write_text("max\n")
+    assert rocm_sysfs.memory_mb(host.roots, gpu) == (512 + 65536, 256 + 2048)
     assert rocm_sysfs.process_vram_mb(host.roots, [gpu])[gpu.key] == (
         "fdinfo", {700: 1224}, [])
     assert legs.rocm_total_mb(0, host.roots) == 66048
@@ -728,8 +748,8 @@ def test_the_probe_measures_the_pinned_rocm_gpu_or_exits(
     """A run to the JSON on a fixture ROCm host, with a stand-in torch and an
     impl that allocates nothing. The probe exits before the load unless torch
     is a ROCm build that sees one device, and exits on a ROCm torch pinned to
-    an NVML GPU; it exits after the priced load, before any batch, unless the
-    model loaded on the pinned GPU (`memory.device_bdf()`). The stand-in torch
+    an NVML GPU; it exits after the priced load, before any batch, unless HIP
+    device 0 is the pinned GPU (`memory.device_bdf()`). The stand-in torch
     sees one device only once `HIP_VISIBLE_DEVICES` is set. `exit_calls` is the
     free readings and torch.cuda calls made before the exit, None for a full
     run. The discrete GPU's 512 MiB free is below the host-RAM reserve, which
@@ -805,8 +825,9 @@ def test_the_ram_floor_guards_warmup_and_repeats_and_stops_the_bisect(
     """Free memory on a unified GPU drops below the reserve once `free_after`
     batches have run: one warmup, size 1 twice, then the bisect from 1. No
     warmup or repeat starts below it, and a bisect it stops is
-    `stopped_early` with `high_items` the largest size it ran. The reserve is
-    a tenth of the 32 GiB cgroup limit, not of the host's 128 GiB."""
+    `stopped_early` with `high_items` the largest size it ran and `low_items`
+    the largest that ran whole, none before any did. The reserve is a tenth of
+    the 32 GiB cgroup limit, not of the host's 128 GiB."""
     host = Host(tmp_path / "host").gpu(1, 0x0300, gtt=(64 * GIB, 0))
     (tmp_path / "host/cgroup").mkdir()
     (tmp_path / "host/cgroup/memory.max").write_text(f"{32 * GIB}\n")
@@ -831,6 +852,7 @@ def test_the_ram_floor_guards_warmup_and_repeats_and_stops_the_bisect(
     bisect = result["bisect"]
     assert [step["items"] for step in bisect["trace"]] == trace
     assert (bisect["stopped_early"], bisect["high_items"]) == (True, high)
+    assert bisect["low_items"] == bisect["largest_ok_items"] == high
 
 
 def test_selftest_reasons_name_what_is_missing(tmp_path, monkeypatch):

@@ -18,10 +18,11 @@ allow_override = true
 # pin form), which is what makes the pin readable in the worker's
 # CUDA_VISIBLE_DEVICES and in PANOPTIKON_DEVICE_PIN.
 [group.clip.inference_ids.apple_MobileCLIP-S1]
-config.model_name    = "MobileCLIP-S1"
-config.pretrained    = "datacompdr"
-config.devices       = ["GPU-01c61d5b-6b4c-bd6a-019b-150586096a47"]
-metadata.description = "Apple MobileCLIP-S1 (C7: pinned to GPU 1)"
+config.model_name             = "hf-hub:apple/MobileCLIP-S1-OpenCLIP"
+config.devices                = ["GPU-01c61d5b-6b4c-bd6a-019b-150586096a47"]
+metadata.description          = "Apple MobileCLIP-S1 (C7: pinned to GPU 1)"
+metadata.cost.seed_units      = 192
+metadata.cost.platform_copies = ["windows"]
 
 # --- The easyOCR acceptance test -------------------------------------------
 # Identical to the shipped doctr/easyocr_standard_en except for

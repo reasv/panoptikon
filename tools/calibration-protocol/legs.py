@@ -16,8 +16,9 @@ Usage
             [--run-id ID] [--gpu-total-mb 24564] [--python PATH] \\
             [--model ID] [--models a,b,c] [--scan-audio] [--corpus DIR] \\
             [--note "..."] [--port N] [--inference-url URL] \\
-            [--seed-calibration FILE] [--job-cap S] [--settle S] \\
-            [--hog-device N] [--hog-target gpu|mps|ram] [--min-free-mb 1024] \\
+            [--seed-calibration FILE] [--restarts N] [--job-cap S] \\
+            [--settle S] [--hog-device N] [--hog-target gpu|mps|ram] \\
+            [--min-free-mb 1024] \\
             [--hog-event at=S,leave_free=MIB|hold=MIB|release ...] \\
             [--list] [--dry-run]
 
@@ -40,7 +41,8 @@ What it does, in order
    `scan_audio` where `--scan-audio` asks for it), rescans.
 5. Posts the extraction job - or one per `--models` entry, in order, in the
    same database - fires the scenario's timed hog events, waits for the queue
-   to drain.
+   to drain. S3 then restarts the gateway (`--restarts` times) and runs the
+   whole chain again each time, on a fresh database.
 6. Snapshots jobs / failures / metadata / health, copies
    `calibration.toml` out as `calibration.after.toml`, stops everything in the
    reverse order it started them, copies `panoptikon.log`.
@@ -299,7 +301,8 @@ SCENARIOS: Dict[str, Scenario] = {
         note="inventory, identity and a full GPU (the neighbour still resident)",
         corpus="smoke",
         checks="oracle_agreement,base_accuracy,footprint_agreement,"
-               "grant_safety,failures,job_outcome,ledger_invariant,peak_fds",
+               "grant_safety,host_ram,failures,job_outcome,ledger_invariant,"
+               "batch_growth,peak_fds",
         preconditions=(
             "the GPU's other tenant is STILL RUNNING - this is the only leg "
             "that wants a full GPU",
@@ -412,7 +415,8 @@ SCENARIOS: Dict[str, Scenario] = {
         note="regression sanity: the CI smoke sequence plus one job",
         corpus="smoke",
         smoke_api=True,
-        checks="failures,job_outcome,grant_safety,peak_fds",
+        checks="failures,job_outcome,grant_safety,host_ram,batch_growth,"
+               "peak_fds",
     ),
     "S14-textembed": Scenario(
         key="S14-textembed",
@@ -421,7 +425,8 @@ SCENARIOS: Dict[str, Scenario] = {
         corpus="text",
         models=(DEFAULT_OCR_MODEL, TEXTEMBED_MODEL),
         smoke_api=True,
-        checks="failures,job_outcome,grant_safety,peak_fds",
+        checks="failures,job_outcome,grant_safety,host_ram,batch_growth,"
+               "peak_fds",
         preconditions=(
             "`corpus.py --tier text` first: this leg needs that tier's "
             "SCANNED PAGES, not its .txt files. No file scan indexes a .txt "
@@ -985,6 +990,12 @@ class Leg:
     models: Tuple[str, ...] = ()
     #: set once the jobs have ended; a hog event not yet fired is then void
     job_done: threading.Event = field(default_factory=threading.Event)
+    #: 0 before any restart, then the number of restarts so far
+    round: int = 0
+    #: one row per extraction job, with its round, tag, outcome and items
+    jobs: List[Dict[str, Any]] = field(default_factory=list)
+    #: one row per round: its database and the store it started from
+    rounds: List[Dict[str, Any]] = field(default_factory=list)
 
     # -- recording ----------------------------------------------------------
 
@@ -1121,13 +1132,16 @@ class Leg:
 
     def run_job(self, model: str, tag: str) -> str:
         db = self.db
-        self.mark("job_start", model=model, tag=tag, index_db=db)
+        self.mark("job_start", model=model, tag=tag, index_db=db,
+                  round=self.round)
         status = save(
             f"{self.base}/api/jobs/data/extraction?index_db={db}"
             f"&inference_ids={urllib.parse.quote(model)}",
             self.path(f"extraction{tag}.json"), method="POST")
         self.mark("job_posted", http_status=status)
-        outcome = self.wait_for_queue(self.args.job_cap)
+        # A refused POST queued nothing, so an empty queue is not a drain.
+        outcome = (self.wait_for_queue(self.args.job_cap)
+                   if 200 <= status < 300 else "post_failed")
         self.mark("job_end", outcome=outcome)
         save(f"{self.base}/api/jobs/data/history?index_db={db}"
              f"&page=1&page_size=50", self.path(f"jobs{tag}.json"))
@@ -1144,8 +1158,26 @@ class Leg:
                            "text setter needs extracted_text rows another "
                            "setter wrote first, and every setter needs a "
                            "corpus its handler accepts")
-            return "no_items"
-        self.mark("job_items", model=model, items=items)
+            outcome = "no_items"
+        else:
+            self.mark("job_items", model=model, items=items)
+        self.jobs.append({"round": self.round, "model": model, "tag": tag,
+                          "index_db": db, "http_status": status,
+                          "outcome": outcome, "items": items})
+        return outcome
+
+    def run_chain(self, models: Sequence[str], prefix: str = "") -> str:
+        """One extraction job per model, in order, in the current database.
+
+        Tags are `prefix`, then `prefix-2`, `prefix-3` ...; the result is the
+        first outcome that is not `drained`, so a later job that drains cannot
+        hide an earlier one that did not."""
+        outcome = "drained"
+        for index, model in enumerate(models, start=1):
+            step = self.run_job(model, prefix if index == 1
+                                else f"{prefix}-{index}")
+            if step != "drained" and outcome == "drained":
+                outcome = step
         return outcome
 
     def expects_no_items(self) -> bool:
@@ -1976,6 +2008,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--seed-calibration",
                         help="calibration.toml copied into the fresh root "
                              "before the gateway starts")
+    parser.add_argument("--restarts", type=int, default=None,
+                        help="restart scenarios (S3): how many times the "
+                             "gateway restarts, each followed by the whole "
+                             "chain on a fresh database (default 1)")
     parser.add_argument("--job-cap", type=float, default=1800.0)
     parser.add_argument("--rescan-cap", type=float, default=900.0)
     parser.add_argument("--startup-cap", type=float, default=240.0)
@@ -2078,6 +2114,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"rejects a bare id (`tags/wd-vit-tagger-v3`, "
             f"`textembed/all-MiniLM-L6-v2`). `--list` prints each scenario's "
             f"own id")
+    if args.restarts is not None and (not scenario.restart
+                                      or args.restarts < 1):
+        parser.error("--restarts takes N >= 1, on a restart scenario (S3)")
+    restarts = (args.restarts or 1) if scenario.restart else 0
     corpus = corpus_dir(args, scenario)
     measured_total_mb = nvml_total_mb(args.hog_device)
     measured_source = "nvml"
@@ -2174,6 +2214,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "endpoints": leg.endpoints,
         "model": model,
         "models": models,
+        "restarts": restarts,
         "scan_audio": bool(args.scan_audio),
         "corpus": str(corpus),
         "gpu_total_mb": total_mb,
@@ -2330,21 +2371,26 @@ def main(argv: Optional[List[str]] = None) -> int:
             driver = threading.Thread(
                 target=leg.drive_hog, args=(events, posted_at), daemon=True)
             driver.start()
-        outcome = "drained"
-        for index, chained in enumerate(models, start=1):
-            step = leg.run_job(chained, "" if index == 1 else f"-{index}")
-            if step != "drained":
-                outcome = step
+        leg.rounds.append({"round": 0, "index_db": leg.db,
+                           "store_before": ("calibration.before.toml"
+                                            if args.seed_calibration
+                                            else None)})
+        outcome = leg.run_chain(models)
         leg.job_done.set()
         if driver is not None:
             driver.join(timeout=max(60.0, max(e["at_s"] for e in events) + 60))
 
-        # 6. S3's second half: the resume must come from the persisted anchor
-        if scenario.restart:
-            leg.snapshot_calibration("calibration.after-first.toml")
+        # 6. S3's second half: every model of the chain resumes, after each
+        # restart, from the persisted store, not from the seed
+        for restart in range(1, restarts + 1):
+            # The first restart keeps the names earlier S3 legs wrote.
+            suffix = "" if restart == 1 else str(restart)
+            store = ("calibration.after-first.toml" if restart == 1
+                     else f"calibration.before-restart{restart}.toml")
+            leg.snapshot_calibration(store)
             save(f"{base}/api/inference/health",
-                 leg.path("health-before-restart.json"))
-            leg.mark("gateway_stopping_for_restart")
+                 leg.path(f"health-before-restart{suffix}.json"))
+            leg.mark("gateway_stopping_for_restart", round=restart)
             leg.mark("gateway_stopped",
                      how=leg.supervisor.stop(gateway))
             if fds is not None:
@@ -2356,13 +2402,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not leg.wait_for_gateway():
                 raise SystemExit("legs.py: the gateway did not come back")
             save(f"{base}/api/inference/metadata",
-                 leg.path("metadata-after-restart.json"))
-            # A *differently named* index DB, so the second job has work:
+                 leg.path(f"metadata-after-restart{suffix}.json"))
+            # A *differently named* index DB, so the round has work:
             # re-creating `cal` keeps every item the first job extracted.
-            second_db = f"{DEFAULT_DB}2"
-            leg.mark("second_job_prepares_a_fresh_db", index_db=second_db)
-            leg.prepare_database(corpus, db=second_db, tag="-2")
-            outcome = leg.run_job(model, "-resume")
+            fresh_db = f"{DEFAULT_DB}{restart + 1}"
+            leg.round = restart
+            leg.mark("second_job_prepares_a_fresh_db", index_db=fresh_db,
+                     round=restart)
+            leg.prepare_database(corpus, db=fresh_db, tag=f"-{restart + 1}")
+            leg.rounds.append({
+                "round": restart, "index_db": fresh_db,
+                "store_before": (store if leg.path(store).is_file()
+                                 else None)})
+            step = leg.run_chain(models, f"-resume{suffix}")
+            if outcome == "drained":
+                outcome = step
 
         if scenario.smoke_api:
             smoke = leg.smoke_assertions()
@@ -2413,6 +2467,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         leg.copy_log()
         plan["outcome"] = outcome
         plan["events"] = leg.events
+        plan["rounds"] = leg.rounds
+        plan["jobs"] = leg.jobs
         plan["processes"] = {child.name: {"pid": child.pid,
                                           "returncode": child.popen.returncode}
                              for child in leg.supervisor.children}

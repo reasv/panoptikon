@@ -183,3 +183,49 @@ def test_a_job_with_items_still_passes():
     verdict = _outcome([_record("doctr/db", 300)])
     assert verdict.verdict == "PASS"
     assert verdict.numbers["empty_jobs"] == []
+
+
+# --- chained and resumed jobs (legs.json `jobs`) ---------------------------
+
+
+def _chain(tmp_path, resumed, *, tag="-resume", **overrides):
+    """An S3 leg: round 0 ran doctr; the restart reran it as `tag`, whose
+    history `resumed` is (None: legs.py saved no file)."""
+    (tmp_path / "jobs.json").write_text(json.dumps([_record("doctr/db", 300)]))
+    if resumed is not None:
+        (tmp_path / f"jobs{tag}.json").write_text(json.dumps(resumed))
+    (tmp_path / "legs.json").write_text(json.dumps({"events": [], "jobs": [
+        {"round": 0, "model": "doctr/db", "tag": "", "outcome": "drained"},
+        {"round": 1, "model": "doctr/db", "tag": tag, "outcome": "no_items"}]}))
+    out = tmp_path / "verdicts.json"
+    argv = ["--scenario", str(tmp_path), "--checks", "job_outcome", "--quiet",
+            "--json", str(out)]
+    for name, value in overrides.items():
+        argv += [f"--{name.replace('_', '-')}"] + ([] if value is True else [str(value)])
+    analyze.main(argv)
+    return json.loads(out.read_text())["verdicts"][0]
+
+
+def test_a_resumed_job_with_no_items_fails(tmp_path):
+    """jobs.json holds only the first round: the resumed record decides."""
+    verdict = _chain(tmp_path, [_record("doctr/db", 0)])
+    assert verdict["verdict"] == "FAIL"
+    assert verdict["numbers"]["empty_jobs"] == ["doctr/db"]
+
+
+def test_a_resumed_job_with_no_record_fails_unless_declared(tmp_path):
+    verdict = _chain(tmp_path, [_record("clip/x", 30)])
+    assert verdict["verdict"] == "FAIL"
+    assert verdict["numbers"]["unrecorded_jobs"] == ["doctr/db (-resume)"]
+    (tmp_path / "unsaved").mkdir()
+    assert _chain(tmp_path / "unsaved", None)["verdict"] == "FAIL"
+    assert _chain(tmp_path, [_record("clip/x", 30)],
+                  expect_empty_setters=True)["verdict"] == "PASS"
+
+
+def test_a_resumed_job_that_ran_counts_with_the_first(tmp_path):
+    verdict = _chain(tmp_path, [_record("doctr/db", 120, failed_items=1)],
+                     tag="-resume2")
+    assert (verdict["verdict"], verdict["numbers"]["records"]) == ("FAIL", 2)
+    assert _chain(tmp_path, [_record("doctr/db", 120)],
+                  tag="-resume2")["verdict"] == "PASS"

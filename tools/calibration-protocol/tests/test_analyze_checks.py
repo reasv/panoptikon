@@ -149,6 +149,36 @@ def test_slope_accuracy_still_fails_a_wrong_slope():
     assert analyze.check_slope_accuracy(ctx).verdict == "FAIL"
 
 
+@pytest.mark.parametrize("host,profile,probe_epoch", [
+    (3, 3, 2), (3, 2, 3), (2, 3, 3), (None, 3, 2),
+])
+def test_slope_accuracy_rejects_stale_epochs_even_with_identical_caps(
+        host, profile, probe_epoch):
+    model = "clip/nemotron-embed-vl-1b-v2"
+    health = _cost_health(model, canvas=1_835_008)
+    health["health"]["models"][0]["cost_epoch"] = host
+    after = _after(model, 2.0)
+    after["profile"][0]["epoch"] = profile
+    probe = _probe(model, 2.0)
+    probe["cost"] = {"canvas_pixels_in_force": 1_835_008, "epoch": probe_epoch}
+    verdict = analyze.check_slope_accuracy(
+        _context(healthrec=[health], after=after, probes=[probe]))
+    assert verdict.verdict == "SKIP"
+    assert verdict.numbers["compared"] == 0
+    assert "cost epoch mismatch" in verdict.detail
+
+
+def test_slope_accuracy_picks_the_matching_epoch_in_a_mixed_store():
+    model = "clip/nemotron-embed-vl-1b-v2"
+    after = _after(model, 0.1)
+    after["profile"][0]["epoch"] = 2
+    after["profile"].append({"inference_id": model, "slope_mb_per_unit": 2.0, "epoch": 3})
+    probe = {**_probe(model, 2.0), "cost": {"epoch": 3}}
+    verdict = analyze.check_slope_accuracy(_context(after=after, probes=[probe]))
+    assert verdict.verdict == "PASS"
+    assert verdict.numbers["compared"] == 1
+
+
 def test_slope_accuracy_names_a_denomination_mismatch():
     """A probe that priced a token model uncapped while the host priced it at
     its window is comparing two currencies, and the ratio says nothing."""
@@ -213,7 +243,8 @@ def test_a_breach_with_no_over_headroom_grant_is_limit_fell():
     verdict = analyze.check_ledger_invariant(ctx)
     assert verdict.verdict == "WARN"
     assert verdict.numbers["breach_classes"] == {"over_grant": 0,
-                                                 "limit_fell": 1}
+                                                 "limit_fell": 1,
+                                                 "stuck_reservation": 0}
     assert verdict.numbers["breaches"][0]["class"] == "limit_fell"
 
 
@@ -225,7 +256,8 @@ def test_a_breach_with_an_over_headroom_grant_in_it_fails():
     verdict = analyze.check_ledger_invariant(ctx)
     assert verdict.verdict == "FAIL"
     assert verdict.numbers["breach_classes"] == {"over_grant": 1,
-                                                 "limit_fell": 0}
+                                                 "limit_fell": 0,
+                                                 "stuck_reservation": 0}
     assert verdict.numbers["grants_over_headroom"] == 1
 
 
@@ -238,7 +270,8 @@ def test_an_over_headroom_grant_outside_the_sample_does_not_class_it():
         log=[_grant(100.5, 5000, 4000)])
     verdict = analyze.check_ledger_invariant(ctx)
     assert verdict.numbers["breach_classes"] == {"over_grant": 1,
-                                                 "limit_fell": 1}
+                                                 "limit_fell": 1,
+                                                 "stuck_reservation": 0}
 
 
 # --- utilization -----------------------------------------------------------
@@ -276,10 +309,25 @@ def _bisect_probe(boundary):
     return {"model": MODEL, "bisect": {"largest_ok_units": boundary}}
 
 
+def test_utilization_ignores_a_stale_probe_boundary():
+    health = _worker_health(512)
+    health["health"]["models"] = [{"inference_id": MODEL, "cost_epoch": 3}]
+    stale = {**_bisect_probe(50_000), "cost": {"epoch": 2}}
+    current = {**_bisect_probe(600), "cost": {"epoch": 3}}
+    verdict = analyze.check_utilization(_utilization_context([health], probes=[stale]))
+    assert verdict.verdict == "SKIP"
+    assert "cost epoch mismatch" in verdict.detail
+    mixed = analyze.check_utilization(
+        _utilization_context([health], probes=[current, stale]))
+    assert mixed.numbers["models"][0]["boundary_units"] == 600
+
+
 def test_utilization_scores_the_granted_budget_not_the_published_one():
-    """The S4a shape: 512 published, every window issued 1 unit."""
+    """The S4a shape: 512 published, every window issued 1 unit, where a
+    trial had left the working size at 64."""
     ctx = _utilization_context([_worker_health(512)],
-                               log=[_budget_grant(1), _budget_grant(1)],
+                               log=[_budget_grant(1), _budget_grant(1),
+                                    _trial_over(64, largest=64)],
                                probes=[_bisect_probe(639)])
     verdict = analyze.check_utilization(ctx)
     assert verdict.verdict == "FAIL"
@@ -289,8 +337,9 @@ def test_utilization_scores_the_granted_budget_not_the_published_one():
 
 
 def test_utilization_falls_back_to_the_published_budget_and_says_so():
-    ctx = _utilization_context([_worker_health(512)],
-                               probes=[_bisect_probe(639)])
+    health = _worker_health(512)
+    health["health"]["workers"][0].update(knee_units=600, knee_is_local=True)
+    ctx = _utilization_context([health], probes=[_bisect_probe(639)])
     verdict = analyze.check_utilization(ctx)
     assert verdict.verdict == "PASS"
     assert verdict.numbers["models"][0]["source"] == "published"
@@ -339,17 +388,19 @@ def test_utilization_scores_a_size_left_in_place_against_the_largest_it_ran():
     assert (row["denominator_units"], row["ratio"]) == (64, 1.0)
 
 
-def test_a_batch_size_that_stopped_short_of_the_boundary_still_fails():
-    """The same numbers with no trial to show for them."""
+def test_a_size_no_trial_measured_is_reported_not_judged():
+    """The same numbers with no trial to show for them. Growth waits on a
+    measured gain, so the probe boundary is no size this leg had to reach:
+    the ratio is reported, and `batch_growth` judges the size instead."""
     ctx = _utilization_context([_worker_health(64)],
                                log=[_budget_grant(64)],
                                probes=[_bisect_probe(512)])
     verdict = analyze.check_utilization(ctx)
-    assert verdict.verdict == "FAIL"
+    assert verdict.verdict == "INFO"
     row = verdict.numbers["models"][0]
-    assert row["knee_units"] is None
-    assert row["denominator_units"] == 512
-    assert "held at" not in verdict.detail
+    assert (row["knee_units"], row["denominator_units"]) == (None, None)
+    assert (row["judged"], row["ratio"]) == (False, 0.125)
+    assert "not judged: no trial has measured" in verdict.detail
 
 
 def test_a_size_resumed_from_the_store_is_read_from_health_alone():
@@ -363,19 +414,19 @@ def test_a_size_resumed_from_the_store_is_read_from_health_alone():
     assert verdict.numbers["models"][0]["denominator_units"] == 7
 
 
-def test_a_size_no_trial_left_in_place_is_scored_against_the_boundary():
+def test_a_size_no_trial_left_in_place_is_not_judged():
     """`knee_units` without `knee_is_local` (the size a replica opened at, a
-    shipped one, or one a trial just moved) lowers no bar: a replica stuck at
-    2 units is a FAIL, as is a trial that moved the size."""
+    shipped one, or one a trial just moved) is not a measured size: a
+    replica at 2 units is reported against the boundary, not judged."""
     health = _worker_health(2)
     health["health"]["workers"][0].update(knee_units=2, knee_is_local=False)
     ctx = _utilization_context([health],
                                log=[_budget_grant(2), _trial_over(2, True)],
                                probes=[_bisect_probe(512)])
     verdict = analyze.check_utilization(ctx)
-    assert verdict.verdict == "FAIL"
+    assert verdict.verdict == "INFO"
     row = verdict.numbers["models"][0]
-    assert (row["knee_units"], row["denominator_units"]) == (None, 512)
+    assert (row["knee_units"], row["denominator_units"]) == (None, None)
 
 
 def test_the_denominator_never_exceeds_the_probe_boundary():
@@ -399,7 +450,7 @@ def test_the_denominator_is_bounded_by_the_room_a_hog_leaves():
 
     def utilization(target="gpu", held=3800, gpus=(GPU, GPU), unified=False,
                     hog_gpu=GPU, fit=None, states=None, logged=True,
-                    extra_gpus=(), trial=False, budget=100, reserves=()):
+                    extra_gpus=(), trial="wide", budget=100, reserves=()):
         states = states or [(10.0, 0), (50.0, held + 400), (110.0, held),
                             (150.0, 0)]
         hog = [{"kind": "header", "target": target, "gpu_uuid": hog_gpu,
@@ -412,13 +463,17 @@ def test_the_denominator_is_bounded_by_the_room_a_hog_leaves():
                for t_wall, gpu, reserve in zip(
                    (100.0, 120.0), gpus,
                    [{"reserve_mb": mb} for mb in reserves] or [{}, {}])]
-        log += [_trial_over(3)] if trial else []
+        # A trial measured up to the boundary, so the room decides; or one
+        # that ran 64 at most; or none, and nothing is judged.
+        log += {"wide": [_trial_over(3, largest=512)], True: [_trial_over(3)],
+                None: []}[trial]
         healthrec = [_worker_health(100)]
         if not logged:
             log, healthrec = [], [{**_worker_health(100), "t_wall": t_wall}
                                   for t_wall in (100.0, 120.0)]
             for sample in healthrec:
-                sample["health"]["workers"][0]["gpu_uuid"] = GPU
+                sample["health"]["workers"][0].update(
+                    gpu_uuid=GPU, knee_units=512, knee_is_local=True)
         vramrec = [{"kind": "header", "gpus": [
             {"uuid": GPU, "unified": unified}, *extra_gpus]}]
         verdict = analyze.check_utilization(_utilization_context(
@@ -430,6 +485,7 @@ def test_the_denominator_is_bounded_by_the_room_a_hog_leaves():
     mps = analyze.MPS_DEVICE_KEY
     assert utilization() == ("PASS", 312)
     assert utilization(trial=True) == ("PASS", 64)
+    assert utilization(trial=None) == ("INFO", None)
     # The least grant reserve comes off too: 512 - (3800 + 200 + 1024) / 20.
     assert utilization(budget=70) == ("FAIL", 312)
     assert utilization(budget=70, reserves=(1024, 1100)) == ("PASS", 260)
@@ -798,7 +854,8 @@ def test_a_hog_event_the_hog_answered_with_under_a_chunk_is_void_and_warns(tmp_p
     """A leave-free event, or a hold at or above what the hog held, is void when
     `held_mb`, progress rows included, rises by less than one chunk before the next
     request, even when no health sample joins the hog, there is none, or there is no
-    `hog.jsonl`. A step-down or a release asks for nothing more."""
+    `hog.jsonl`. A step-down or a release is void when `held_mb` neither falls by a
+    chunk nor reaches it, and any event whose request legs.py saw fail."""
     held = {100.0: 0, 101.0: 0, 105.0: 0, 111.0: 8192, 115.0: 8192, 121.0: 8192,
             131.0: 8192, 141.0: 4096, 151.0: 4096, 161.0: 4608, 165.0: 4096,
             171.0: 0}
@@ -832,6 +889,17 @@ def test_a_hog_event_the_hog_answered_with_under_a_chunk_is_void_and_warns(tmp_p
     assert analyze._void_hog_events({"events": [
         {"event": "hog_event_void", "label": "late", "reason": "after the job"}]},
         []) == ["late"]
+    hog_rows = [{"kind": "header", "chunk_mb": 512}, *(
+        {"kind": "state", "t_wall": t, "held_mb": mb}
+        for t, mb in ((100.0, 8192), (110.0, 8192), (120.0, 7900), (130.0, 4096)))]
+    lowered = [{"event": "hog_event_request", "iso": f"1970-01-01T00:0{iso}Z",
+                "label": label, "query": query}
+               for iso, label, query in (("1:45", "release", "mb=0"),
+                                         ("1:55", "step down", "mb=4096"))]
+    assert analyze._void_hog_events({"events": lowered}, hog_rows) == ["release"]
+    assert analyze._void_hog_events({"events": lowered + [
+        {"event": "hog_event_failed", "label": "step down"}]}, hog_rows) == [
+        "release", "step down"]
 
 
 def test_a_split_leg_is_judged_only_on_what_the_gateway_answers_for(tmp_path):

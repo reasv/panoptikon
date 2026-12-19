@@ -239,6 +239,13 @@ class Context:
     # `legs.json`'s jobs that did not drain: each `job_end` outcome other
     # than `drained`, and "no job_end" for a job the leg never saw end.
     unfinished_jobs: List[str] = field(default_factory=list)
+    # `legs.json` `jobs` rows that jobs.json does not hold (a chain's later
+    # models, every resumed round), each with its setter's record or None.
+    chained_jobs: List[Dict[str, Any]] = field(default_factory=list)
+    # Each S3 restart: when the gateway stopped, and the store snapshot taken
+    # before it with its file name (`_restarts`).
+    restarts: List[Tuple[float, Optional[Dict[str, Any]], str]] = field(
+        default_factory=list)
 
     def __post_init__(self) -> None:
         self.vram_samples = [row for row in self.vramrec if row.get("kind") == "sample"]
@@ -938,8 +945,9 @@ def check_oracle_agreement(ctx: Context) -> Verdict:
                     f"{LEDGER_READ_MAX_AGE_S:.0f} s old"),
             (releasing, "read while a release was still leaving GPU used"),
             (hog_moving, "read while the hog moved")) if count) + (
-        f" ({read_age} of them only because the ledger read free before both "
-        f"samples; worst difference {read_age_worst} MiB)" if read_age else "")
+        f" ({read_age} of these last two only because the ledger read free "
+        f"before both samples; worst difference {read_age_worst} MiB)"
+        if read_age else "")
     excluded = {"idle_samples": idle, "skewed_samples": skewed, "stale_samples": stale,
                 "releasing_samples": releasing, "hog_moving_samples": hog_moving,
                 "read_age_samples": read_age, "read_age_worst_mb": read_age_worst}
@@ -1301,28 +1309,37 @@ def _probe_allocated_fit(
                    "`fit.basis`")
 
 
-def _caps_in_force(ctx: Context, model: str) -> Optional[Tuple[Any, Any]]:
-    """The per-item caps the host priced this model under — `(canvas_pixels,
-    max_tokens)` from the last `/health` sample that named it, or None where
-    no sample did."""
-    caps = None
-    for sample in ctx.health_samples:
+def _host_cost(ctx: Context, model: str) -> Dict[str, Any]:
+    """Cost fields from the last health sample that named this model."""
+    for sample in reversed(ctx.health_samples):
         for row in ((sample.get("health") or {}).get("models") or []):
             if row.get("inference_id") == model:
-                caps = (row.get("cost_canvas_pixels"), row.get("cost_max_tokens"))
-    return caps
+                return row
+    return {}
 
 
-def _denomination_note(ctx: Context, model: str,
+def _epoch_mismatch(host: Any, probe: Any, profile: Any = None) -> Optional[str]:
+    """An old recording may omit the epoch. Two explicit epochs must agree,
+    even with the same canvas (e.g. Nemotron's capped pixels vs tiles)."""
+    epochs = [(name, value) for name, value in
+              (("host", host), ("probe", probe), ("profile", profile))
+              if isinstance(value, int) and not isinstance(value, bool) and value > 0]
+    if len({value for _, value in epochs}) <= 1:
+        return None
+    return "cost epoch mismatch (" + ", ".join(
+        f"{name}={value}" for name, value in epochs) + ")"
+
+
+def _denomination_note(record: Dict[str, Any],
                        probe: Dict[str, Any]) -> Optional[str]:
     """Whether probe and host priced this model under the same caps. A slope
     fitted under one canvas or token window is not comparable with one fitted
     under another, so the ratio below is a denomination error, not a fit
     error."""
-    host = _caps_in_force(ctx, model)
+    host = (record.get("cost_canvas_pixels"), record.get("cost_max_tokens"))
     cost = probe.get("cost") or {}
     priced = (cost.get("canvas_pixels_in_force"), cost.get("max_tokens_in_force"))
-    if host is None or host == priced:
+    if not record or host == priced:
         return None
     return (f"denomination mismatch: the probe priced canvas={priced[0]} "
             f"max_tokens={priced[1]}, the host canvas={host[0]} "
@@ -1364,14 +1381,25 @@ def check_slope_accuracy(ctx: Context) -> Verdict:
                          "note": refit_note or "probe produced no fit"})
             continue
         model = probe.get("model")
-        match = next((p for p in profiles if p.get("inference_id") == model), None)
-        if match is None:
+        candidates = [p for p in profiles if p.get("inference_id") == model]
+        if not candidates:
             # A probe for a model this leg never ran is a mismatched input.
             rows.append({"model": model, "probe_slope": fit["slope_mb_per_unit"],
                          "note": "absent from the store, which holds "
                                  + (", ".join(str(p.get("inference_id"))
                                               for p in profiles) or "nothing")
                                  + " -- this probe is for another model"})
+            continue
+        record = _host_cost(ctx, model)
+        host_epoch = record.get("cost_epoch")
+        probe_epoch = (probe.get("cost") or {}).get("epoch")
+        epoch = host_epoch or probe_epoch
+        match = next((p for p in candidates if epoch and p.get("epoch") == epoch),
+                     candidates[0])
+        note = _epoch_mismatch(host_epoch, probe_epoch, match.get("epoch"))
+        if note:
+            rows.append({"model": model, "probe_slope": fit["slope_mb_per_unit"],
+                         "note": note})
             continue
         compared += 1
         ledger = float(match.get("slope_mb_per_unit") or 0.0)
@@ -1381,7 +1409,7 @@ def check_slope_accuracy(ctx: Context) -> Verdict:
         rows.append({"model": model, "ledger_slope": ledger,
                      "probe_slope": probe_slope, "ratio": round(ratio, 4),
                      "ok": ok,
-                     "denomination": _denomination_note(ctx, model, probe),
+                     "denomination": _denomination_note(record, probe),
                      "probe_basis": fit.get("basis"),
                      "probe_refit": refit_note,
                      "ledger_base_mb": match.get("base_mb"),
@@ -1398,7 +1426,7 @@ def check_slope_accuracy(ctx: Context) -> Verdict:
     )
     if compared == 0:
         return Verdict("slope_accuracy", "SKIP",
-                       "no probe matched a model in the store: " + detail,
+                       "no probe matched a model and cost epoch in the store: " + detail,
                        {"models": rows, "compared": 0})
     return Verdict("slope_accuracy", verdict,
                    detail + "  [allowed 0.70x .. 2.00x]",
@@ -1504,8 +1532,8 @@ def check_grant_safety(ctx: Context) -> Verdict:
             over_headroom.append({"iso": event["ts"], **fields})
         if not isinstance(mb, (int, float)) or not event["t_wall"]:
             continue
-        if fields.get("gpu") == "CPU":
-            # Host RAM: the oracle records GPUs only.
+        if fields.get("gpu") == HOST_DEVICE_KEY:
+            # Host RAM: `host_ram` judges it against the oracle's `mem`.
             on_cpu += 1
             continue
         # Never a later sample: it can already hold the batch this grant admitted.
@@ -1545,8 +1573,21 @@ def check_grant_safety(ctx: Context) -> Verdict:
         over_free.append(row)
     zero_mb = sum(1 for event in grants if event["fields"].get("mb") == 0)
     no_next = sum(1 for row in over_free if "released_mb" not in row)
+    gpu_grants = sum(1 for event in grants if event["t_wall"]
+                     and isinstance(event["fields"].get("mb"), (int, float))
+                     and event["fields"].get("gpu") != HOST_DEVICE_KEY)
     if over_headroom or over_free:
         verdict = "FAIL"
+    elif on_cpu and not gpu_grants:
+        # A CPU-only leg: the oracle clause for host RAM is `host_ram`'s, and
+        # a permanent WARN here would hide a real one.
+        return Verdict(
+            "grant_safety", "SKIP",
+            f"no GPU grant: all {on_cpu} grants with a size are on the CPU "
+            "device, which host_ram judges against the oracle; none exceeded "
+            "the headroom it was priced against",
+            {"grants": len(grants), "cpu_grants": on_cpu, "over_headroom": [],
+             "joined": 0, "undecided": 0, "oracle_clause_ran": False})
     elif joined == 0 or covered or without_spawn_line or undecided:
         # A grant the oracle could not clear keeps the leg from PASS.
         verdict = "WARN"
@@ -1557,7 +1598,7 @@ def check_grant_safety(ctx: Context) -> Verdict:
               f"live free memory plus their own pool ({no_next} with no usable "
               f"next sample within {ctx.vram_tolerance:.2f}s to show a release; "
               f"{joined} judged, {undecided} not decidable: no oracle sample "
-              f"shortly before; {on_cpu} on the CPU device, which the oracle does not record); "
+              f"shortly before; {on_cpu} on the CPU device, judged by host_ram); "
               f"{zero_mb} were memory-blind (mb=0)")
     if covered:
         detail += (f"  -- {len(covered)} exceeded the free memory seen before "
@@ -1594,6 +1635,290 @@ def check_grant_safety(ctx: Context) -> Verdict:
          "cpu_grants": on_cpu, "vramrec_samples": len(ctx.vram_samples),
          "oracle_clause_ran": joined > 0},
     )
+
+
+#: The orchestrator's key for the host-RAM device (`cpu.rs` `DEVICE_KEY`).
+HOST_DEVICE_KEY = "CPU"
+#: The gateway's own reading of free host RAM, at DEBUG.
+HOST_PROBE_LINE = "refreshed the GPU's free memory from the host probe"
+
+
+def host_ram_reserve_mb(total_mb: int) -> int:
+    """`cpu.rs` `ram_reserve_mb`: a tenth of RAM, within 2..16 GiB, or a
+    quarter of a machine too small for 2 GiB. A margin can only raise it."""
+    return min(max(total_mb // 10, min(2048, total_mb // 4)), 16384)
+
+
+def _number(value: Any) -> Optional[int]:
+    return int(value) if isinstance(value, (int, float)) else None
+
+
+def oracle_host_free_mb(sample: Dict[str, Any]) -> Optional[int]:
+    """Free host RAM in a vramrec sample, as `cpu.rs` counts it
+    (`linux_ram_available_mb`): MemAvailable less SReclaimable (macOS and
+    Windows record no SReclaimable), within the commit left under strict
+    overcommit (`overcommit_memory` 2) and the cgroup's room, where the
+    sample recorded them (vramrec since 2026-12-19; older samples carry
+    neither, and `_host_scope` then shows the gap)."""
+    mem = sample.get("mem") or {}
+    available = _number(mem.get("mem_available_mb"))
+    if available is None:
+        return None
+    free = max(0, available - (_number(mem.get("s_reclaimable_mb")) or 0))
+    limit, committed = (_number(mem.get(key)) for key in
+                        ("commit_limit_mb", "committed_as_mb"))
+    if mem.get("overcommit_memory") == 2 and limit is not None and committed is not None:
+        free = min(free, max(0, limit - committed))
+    room = _number(mem.get("cgroup_room_mb"))
+    return free if room is None else min(free, room)
+
+
+def oracle_host_total_mb(sample: Dict[str, Any]) -> Optional[int]:
+    """`cpu.rs` `ram_total_mb`: MemTotal within the recorded cgroup limit."""
+    mem = sample.get("mem") or {}
+    total, limit = _number(mem.get("mem_total_mb")), _number(mem.get("cgroup_limit_mb"))
+    return total if total is None or limit is None else min(total, limit)
+
+
+def _host_used_mb(sample: Dict[str, Any]) -> Optional[int]:
+    free, total = oracle_host_free_mb(sample), oracle_host_total_mb(sample)
+    return None if free is None or total is None else total - free
+
+
+def _host_scope(ctx: Context) -> Tuple[str, Dict[str, Any]]:
+    """Whether vramrec's host RAM is the RAM the gateway admits against.
+
+    Each gateway reading of the CPU device (`HOST_PROBE_LINE`) is paired with
+    the nearest oracle sample. `matched` when the totals agree within 1 %
+    and the median free difference is within `allowance_mb`. A cgroup limit
+    lowers the gateway's total, a strict commit limit or a cgroup's room its
+    free; a sample that recorded them is bounded the same way
+    (`oracle_host_free_mb`), an older one, or vramrec outside the gateway's
+    cgroup, is not and differs. `unknown` without a pair."""
+    pairs = []
+    for event in ctx.log_events(HOST_PROBE_LINE):
+        fields = event["fields"]
+        free, total = fields.get("free_mb"), fields.get("total_mb")
+        if (str(fields.get("gpu")) != HOST_DEVICE_KEY or event["t_wall"] is None
+                or not isinstance(free, (int, float))
+                or not isinstance(total, (int, float))):
+            continue
+        sample = ctx.vram_at(event["t_wall"])
+        oracle = oracle_host_free_mb(sample) if sample else None
+        oracle_total = oracle_host_total_mb(sample) if sample else None
+        if oracle is None or oracle_total is None:
+            continue
+        pairs.append((int(free) - oracle, int(total) - int(oracle_total), int(total)))
+    numbers: Dict[str, Any] = {"pairs": len(pairs)}
+    if not pairs:
+        return "unknown", numbers
+    free_gap = sorted(pair[0] for pair in pairs)[len(pairs) // 2]
+    total_gap = sorted(pair[1] for pair in pairs)[len(pairs) // 2]
+    total = pairs[-1][2]
+    numbers.update(median_free_gap_mb=free_gap, median_total_gap_mb=total_gap,
+                   gateway_total_mb=total)
+    if abs(total_gap) > max(64.0, 0.01 * total):
+        return "total", numbers
+    if abs(free_gap) > allowance_mb(total):
+        return "free", numbers
+    return "matched", numbers
+
+
+def check_host_ram(ctx: Context) -> Verdict:
+    """Host-RAM bookings against the oracle's free host RAM and the CPU reserve.
+
+    A booking is a CPU-device grant (`mb` less its own pool, as on a GPU) or
+    a GPU grant's `ram_mb`. Only a `matched` `_host_scope` is judged. Each is
+    joined to the latest oracle sample at or before it: over free, with no
+    release by other processes in the next sample to cover it, FAILs. Into
+    the reserve WARNs, unless the gateway's own reading before it (within
+    `LEDGER_READ_MAX_AGE_S`) left room for it, in which case the host's free
+    fell after that reading: pressure from elsewhere, counted, not judged. A
+    GPU grant's `ram_new_mb` (logged since 2026-12-19) is its exact fresh
+    host share, judged like a CPU grant; 0 books nothing. An older line has
+    only `ram_mb`, which includes growth the worker already holds (its share
+    is 0 only with `ram_reserve_mb = 0`), so it is an upper bound: inside the
+    room it passes, past it the row WARNs. Every stretch the oracle spent under the
+    reserve is attributed by what grew since the sample before it: our
+    workers' RSS, or the rest. Ours alone WARNs (RSS counts file pages too).
+    See the README's "Checks, one by one".
+    """
+    name = "host_ram"
+    bookings = []
+    for event in ctx.log_events("issued a memory grant"):
+        fields, t_wall = event["fields"], event["t_wall"]
+        gpu = str(fields.get("gpu"))
+        if t_wall is None:
+            continue
+        if gpu == HOST_DEVICE_KEY:
+            mb = fields.get("mb")
+            if isinstance(mb, (int, float)) and mb - grant_own_pool_mb(fields) > 0:
+                bookings.append((event, mb - grant_own_pool_mb(fields), True))
+            continue
+        if gpu == MPS_DEVICE_KEY:
+            continue
+        fresh = fields.get("ram_new_mb")
+        if isinstance(fresh, (int, float)):
+            if fresh > 0:
+                bookings.append((event, float(fresh), True))
+            continue
+        ram = fields.get("ram_mb")
+        if (isinstance(ram, (int, float)) and ram > 0
+                and fields.get("ram_reserve_mb") != 0):
+            bookings.append((event, float(ram), False))
+    if not bookings:
+        return Verdict(name, "SKIP", "no grant booked host RAM (a CPU-device "
+                       "grant, or a GPU grant with `ram_new_mb` > 0, or on an "
+                       "older log a nonzero `ram_mb`)")
+    if not any(oracle_host_free_mb(sample) is not None for sample in ctx.vram_samples):
+        return Verdict(name, "SKIP", f"{len(bookings)} host-RAM bookings, but "
+                       "no vramrec.jsonl sample carries `mem`")
+    scope, scope_numbers = _host_scope(ctx)
+    numbers: Dict[str, Any] = {"bookings": len(bookings), "scope": scope,
+                               **scope_numbers}
+    if scope != "matched":
+        why = {
+            "unknown": f"no `{HOST_PROBE_LINE} gpu=CPU` line joins an oracle "
+                       "sample (DEBUG panoptikon::inferio), so nothing shows "
+                       "the oracle reads the gateway's RAM",
+            "total": "the gateway's RAM total differs from the oracle's by "
+                     f"{scope_numbers.get('median_total_gap_mb')} MiB: a cgroup "
+                     "limit vramrec did not record (an older vramrec, or one "
+                     "outside the gateway's cgroup)",
+            "free": "the gateway's free RAM differs from the oracle's by a "
+                    f"median {scope_numbers.get('median_free_gap_mb')} MiB, past "
+                    "the allowance: a cgroup's room, a strict commit limit, or "
+                    "another formula",
+        }[scope]
+        return Verdict(name, "SKIP", f"{len(bookings)} host-RAM bookings not "
+                       f"judged: scope not matched, {why}", numbers)
+
+    reserves = []
+    for sample in ctx.health_samples:
+        row = next((gpu for gpu in health_gpus(sample.get("health"))
+                    if gpu.get("gpu_uuid") == HOST_DEVICE_KEY), None)
+        if row and isinstance(row.get("reserve_mb"), (int, float)):
+            reserves.append((sample["t_wall"], int(row["reserve_mb"])))
+    reserve_times = [t for t, _ in reserves]
+    rule_reserve = host_ram_reserve_mb(int(scope_numbers["gateway_total_mb"]))
+
+    def reserve_at(t_wall: float) -> int:
+        index = bisect.bisect_right(reserve_times, t_wall)
+        return reserves[max(index - 1, 0)][1] if reserves else rule_reserve
+
+    readings = sorted((event["t_wall"], int(event["fields"]["free_mb"]))
+                      for event in ctx.log_events(HOST_PROBE_LINE)
+                      if str(event["fields"].get("gpu")) == HOST_DEVICE_KEY
+                      and event["t_wall"] is not None
+                      and isinstance(event["fields"].get("free_mb"), (int, float)))
+    reading_times = [t for t, _ in readings]
+
+    def ours_mb(sample: Dict[str, Any]) -> int:
+        return sum(int(proc.get("rss_mb") or 0) for proc in sample.get("procs") or []
+                   if not proc.get("gone") and ctx.is_ours(proc))
+
+    over_free, covered, into_reserve, after_reading, unbounded = [], [], [], [], []
+    joined = undecided = 0
+    for event, fresh, exact in bookings:
+        t_wall = event["t_wall"]
+        sample, after = ctx.vram_before(t_wall)
+        free = oracle_host_free_mb(sample) if sample else None
+        if free is None:
+            undecided += 1
+            continue
+        joined += 1
+        reserve = reserve_at(t_wall)
+        if fresh <= free - reserve:
+            continue
+        row = {"iso": event["ts"], "model": event["fields"].get("model"),
+               "gpu": event["fields"].get("gpu"), "fresh_mb": round(fresh),
+               "oracle_free_mb": free, "reserve_mb": reserve}
+        if not exact:
+            unbounded.append(row)
+            continue
+        if fresh > free:
+            later = (oracle_host_free_mb(after) if after and after["t_wall"] - t_wall
+                     <= ctx.vram_tolerance else None)
+            if later is not None:
+                row["released_mb"] = later - free + ours_mb(after) - ours_mb(sample)
+                if row["released_mb"] >= fresh - free:
+                    covered.append(row)
+                    continue
+            over_free.append(row)
+            continue
+        index = bisect.bisect_right(reading_times, t_wall)
+        reading = readings[index - 1] if index else None
+        if (reading and t_wall - reading[0] <= LEDGER_READ_MAX_AGE_S
+                and fresh <= reading[1] - reserve):
+            after_reading.append({**row, "gateway_free_mb": reading[1]})
+        else:
+            into_reserve.append(row)
+
+    # Stretches under the reserve, attributed by growth since the sample before.
+    episodes = []
+    floor_samples = [sample for sample in ctx.vram_samples
+                     if oracle_host_free_mb(sample) is not None]
+    reference: Optional[Dict[str, Any]] = None
+    current: Optional[Dict[str, Any]] = None
+    for sample in floor_samples + [None]:
+        below = (sample is not None and oracle_host_free_mb(sample)
+                 < reserve_at(sample["t_wall"]))
+        if below:
+            if current is None:
+                current = {"start": sample, "deep": sample, "reference": reference}
+            elif oracle_host_free_mb(sample) < oracle_host_free_mb(current["deep"]):
+                current["deep"] = sample
+            continue
+        if current is not None:
+            deep, ref = current["deep"], current["reference"]
+            reserve = reserve_at(deep["t_wall"])
+            free = oracle_host_free_mb(deep)
+            cause = "from_start"
+            if ref is not None:
+                ours = ours_mb(deep) - ours_mb(ref)
+                others = (_host_used_mb(deep) or 0) - (_host_used_mb(ref) or 0) - ours
+                mine = ours > 0 and free + ours >= reserve
+                theirs = others > 0 and free + others >= reserve
+                cause = ("ours" if mine and not theirs else
+                         "unrelated" if theirs and not mine else "mixed")
+            episodes.append({"iso": current["start"].get("iso"), "cause": cause,
+                             "least_free_mb": free, "reserve_mb": reserve})
+            current = None
+        reference = sample
+    causes: Dict[str, int] = {}
+    for episode in episodes:
+        causes[episode["cause"]] = causes.get(episode["cause"], 0) + 1
+
+    if over_free:
+        verdict = "FAIL"
+    elif (covered or into_reserve or unbounded or undecided or joined == 0
+          or causes.get("ours")):
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+    detail = (f"{len(bookings)} host-RAM bookings, {joined} judged against the "
+              f"oracle's free RAM (MemAvailable - SReclaimable, within any recorded "
+              f"commit or cgroup bound; scope matched on "
+              f"{scope_numbers['pairs']} gateway readings), {undecided} with no "
+              f"sample shortly before; {len(over_free)} over free, "
+              f"{len(covered)} over free with a release by others in the next "
+              f"sample that covers it, {len(into_reserve)} into the "
+              f"{reserve_at(math.inf)} MiB reserve, {len(after_reading)} into it "
+              f"only because free fell after the gateway's last reading, "
+              f"{len(unbounded)} GPU grants whose ram_mb passes the room (no "
+              f"`ram_new_mb`: their fresh share is not logged); {len(episodes)} stretch(es) under the "
+              f"reserve: " + (", ".join(f"{cause} {count}" for cause, count
+                                        in sorted(causes.items())) or "none"))
+    numbers.update(exact_gpu_bookings=sum(1 for event, _, exact in bookings
+                                          if exact and str(event["fields"].get("gpu"))
+                                          != HOST_DEVICE_KEY),
+                   joined=joined, undecided=undecided, over_free=over_free[:10],
+                   covered_by_release=covered[:10], into_reserve=into_reserve[:10],
+                   after_gateway_reading=after_reading[:10],
+                   ram_mb_past_room=unbounded[:10], episodes=episodes[:10],
+                   episode_causes=causes,
+                   reserve_source="health" if reserves else "cpu.rs rule")
+    return Verdict(name, verdict, detail, numbers)
 
 
 def check_failures(ctx: Context) -> Verdict:
@@ -1955,9 +2280,11 @@ def check_utilization(ctx: Context) -> Verdict:
     measured the sizes next to the working size and left it in place
     (`_knee_holds`), the denominator is what the ledger actually tried: the
     largest size this leg's trials ran, or the working size itself when no
-    trial line names one, and never above the probe boundary. A leg whose batch
-    size no trial has left in place -- one stuck at the size it opened at
-    included -- is scored against the probe boundary.
+    trial line names one, and never above the probe boundary. A model no
+    trial has measured -- one at the size it opened at included -- is
+    reported against the probe boundary and not judged: the gain rule sets
+    no size for it to reach, so its ratio is INFO, and `batch_growth` judges
+    whether its size moved by the rule.
 
     **A hog leaves less room than the probe had.** The probe boundary is
     measured on a GPU with nothing else on it; the denominator is never above
@@ -2010,7 +2337,14 @@ def check_utilization(ctx: Context) -> Verdict:
                         "learning": _declared_learning(ctx)})
     boundaries: Dict[str, Optional[int]] = {}
     slopes: Dict[str, float] = {}
+    rejected: Dict[str, str] = {}
     for probe in ctx.probes:
+        model = probe.get("model")
+        note = _epoch_mismatch(_host_cost(ctx, model).get("cost_epoch"),
+                               (probe.get("cost") or {}).get("epoch"))
+        if note:
+            rejected[model] = note
+            continue
         # Physical MiB per unit: `fit_reserved`, or a headline fit not on the
         # allocated basis (an older file, or MPS's peak_reserved).
         fit = probe.get("fit_reserved") or probe.get("fit") or {}
@@ -2037,10 +2371,19 @@ def check_utilization(ctx: Context) -> Verdict:
                "published_unit_budget": published.get(model)}
         boundary = boundaries.get(model)
         if not boundary:
+            if model in rejected:
+                row["note"] = rejected[model]
             rows.append({**row, "boundary_units": None})
             continue
         knee = knees.get(model)
-        allowed = (knee["largest_trial"] or knee["knee"]) if knee else 0
+        if not knee:
+            # The gain rule sets no size to reach before a trial measured the
+            # sizes next to the working size: reported, not judged.
+            rows.append({**row, "boundary_units": boundary, "knee_units": None,
+                         "denominator_units": None, "judged": False,
+                         "ratio": round(admitted / boundary, 4)})
+            continue
+        allowed = knee["largest_trial"] or knee["knee"]
         held = _hog_least_held_mb(
             ctx, issued_at.get(model) or published_at.get(model, []))
         # The ledger also withholds its reserve: the least on the model's
@@ -2067,7 +2410,11 @@ def check_utilization(ctx: Context) -> Verdict:
 
     def against(row: Dict[str, Any]) -> str:
         if not row.get("boundary_units"):
-            return " (no probe boundary)"
+            return f" ({row.get('note', 'no probe boundary')})"
+        if row.get("judged") is False:
+            return (f" / probe boundary {row['boundary_units']} = "
+                    f"{row['ratio']:.2f}, not judged: no trial has measured the "
+                    f"sizes next to its working size")
         if row["denominator_units"] is None:
             return ((" / the probe has no reserved slope to price the hog's "
                      "memory" if row["room_units"] is None else
@@ -2077,9 +2424,6 @@ def check_utilization(ctx: Context) -> Verdict:
         if row["room_units"] == row["denominator_units"]:
             return (f" / room under the hog {row['room_units']} (probe "
                     f"boundary {row['boundary_units']}) = {row['ratio']:.2f}")
-        if not row.get("knee_units"):
-            return (f" / probe boundary {row['boundary_units']} = "
-                    f"{row['ratio']:.2f}")
         held = (f", largest trial size {row['largest_trial_units']}"
                 if row.get("largest_trial_units") else "")
         if row["denominator_units"] != (row.get("largest_trial_units")
@@ -2316,10 +2660,12 @@ def _idle_spans(legs: Optional[Dict[str, Any]]) -> List[Tuple[float, float]]:
 
 def _void_hog_events(legs: Optional[Dict[str, Any]],
                      hog: List[Dict[str, Any]]) -> List[str]:
-    """The hog events that asked for pressure (any leave-free level, or a hold
-    above 0 at or above what the hog held) while its `held_mb`, progress rows
-    included, rose by less than one chunk before the next event, and those
-    `legs.py` did not fire because the jobs had ended."""
+    """The hog events whose change the hog did not make before the next
+    event, by its `held_mb` with progress rows: pressure asked (any leave-free
+    level, or a hold above 0 at or above what the hog held) and `held_mb` rose
+    by less than one chunk, or a lower hold asked and it neither fell by one
+    chunk nor reached it. Also those `legs.py` did not fire because the jobs
+    had ended, or whose request failed."""
     header = next((row for row in hog if row.get("kind") == "header"), {})
     chunk = header.get("chunk_mb") or 1
     states = [(row["t_wall"], row.get("held_mb") or 0)
@@ -2329,19 +2675,39 @@ def _void_hog_events(legs: Optional[Dict[str, Any]],
         t_wall = _iso_epoch(str(event.get("iso", "")))
         if event.get("event") == "hog_event_request" and t_wall is not None:
             requests.append((t_wall, event))
-        elif event.get("event") == "hog_event_void":
+        elif event.get("event") in ("hog_event_void", "hog_event_failed"):
             after_job.append(str(event.get("label") or f"t+{event.get('at_s')}s"))
     void = []
     for index, (start, event) in enumerate(requests):
         end = requests[index + 1][0] if index + 1 < len(requests) else math.inf
         held = ([mb for t_wall, mb in states if t_wall <= start] or [0])[-1]
-        rose = max([mb for t_wall, mb in states if start < t_wall <= end],
-                   default=held) - held
+        later = [mb for t_wall, mb in states if start < t_wall <= end]
         kind, _, mb = str(event.get("query")).partition("=")
         asked = kind == "leave_free" or kind == "mb" and int(mb) > 0 and int(mb) >= held
-        if asked and rose < chunk:
+        lowered = kind == "mb" and int(mb) < held
+        if (asked and max(later, default=held) - held < chunk
+                or lowered and min(later, default=held) > max(int(mb), held - chunk)):
             void.append(str(event.get("label") or f"t+{event.get('at_s')}s"))
-    return void + after_job
+    return list(dict.fromkeys(void + after_job))
+
+
+def _chained_jobs(legs: Optional[Dict[str, Any]], root: Optional[Path]
+                  ) -> List[Dict[str, Any]]:
+    """Each `legs.json` `jobs` row with a tag, and its setter's newest
+    record from the `jobs<tag>.json` legs.py saved after it (None when there
+    is none). jobs.json is saved after the first job only, so a chain's later
+    models and every S3 resume are judged from these."""
+    rows = []
+    for row in (legs or {}).get("jobs") or []:
+        if not isinstance(row, dict) or not row.get("tag"):
+            continue
+        records = (_log_records(read_json(root / f"jobs{row['tag']}.json"))
+                   if root is not None else [])
+        record = next((record for record in records
+                       if record.get("setter") == row.get("model")), None)
+        rows.append({"tag": row["tag"], "model": row.get("model"),
+                     "round": row.get("round"), "record": record})
+    return rows
 
 
 def _unfinished_jobs(legs: Optional[Dict[str, Any]]) -> List[str]:
@@ -2359,7 +2725,11 @@ def check_job_outcome(ctx: Context) -> Verdict:
     A job legs.py stopped waiting for (`--job-cap`) or never saw end is in
     neither jobs.json nor the queue outcomes, so `legs.json` is read too."""
     unfinished = ctx.unfinished_jobs
-    records = _log_records(ctx.jobs)
+    # Throughput and the clock step stay on jobs.json; outcomes cover every job.
+    records = _log_records(ctx.jobs) + [row["record"] for row in ctx.chained_jobs
+                                        if row["record"] is not None]
+    unrecorded = [f"{row['model']} ({row['tag']})" for row in ctx.chained_jobs
+                  if row["record"] is None]
     queue_outcomes: List[Dict[str, Any]] = []
     if isinstance(ctx.jobs, dict) and isinstance(ctx.jobs.get("outcomes"), list):
         queue_outcomes = ctx.jobs["outcomes"]
@@ -2369,7 +2739,7 @@ def check_job_outcome(ctx: Context) -> Verdict:
         outcomes = (sample.get("queue") or {}).get("outcomes")
         if outcomes:
             queue_outcomes = outcomes
-    if not records and not queue_outcomes and not unfinished:
+    if not records and not queue_outcomes and not unfinished and not unrecorded:
         if ctx.jobs is None:
             return Verdict("job_outcome", "SKIP",
                            "no jobs.json and no queue outcomes")
@@ -2401,12 +2771,15 @@ def check_job_outcome(ctx: Context) -> Verdict:
     # a fixture that dies inside `load()` records zero by construction, and
     # the rule that catches a stale corpus needs an escape for it.
     expected_empty = bool(getattr(ctx.args, "expect_empty_setters", False))
+    # Declared and none ran on 0 items: the fault never fired.
+    unfired = expected_empty and bool(records) and not (empty or unrecorded)
     # A scenario can declare that a whole job is *meant* to fail, or it would
     # report `job_outcome FAIL` for doing exactly what it set out to do.
     expected_bad = ctx.args.expect_failed_jobs
     over_jobs = len(bad_outcomes) > expected_bad
-    verdict = ("FAIL" if (over or over_jobs or unfinished
-                          or (empty and not expected_empty)) else "PASS")
+    verdict = ("FAIL" if (over or over_jobs or unfinished or unfired
+                          or ((empty or unrecorded) and not expected_empty))
+               else "PASS")
     return Verdict(
         "job_outcome", verdict,
         f"{len(records)} job record(s): {completed} completed, "
@@ -2419,13 +2792,17 @@ def check_job_outcome(ctx: Context) -> Verdict:
            if empty and expected_empty else
            f"; NO ITEMS: {', '.join(empty)} ran on 0 items, so nothing here "
            f"measures anything - check the corpus and, for a derived setter, "
-           f"that its source setter ran first" if empty else "")
+           f"that its source setter ran first" if empty else
+           "; declared empty setters, none ran on 0 items" if unfired else "")
         + (f"; legs.py saw {len(unfinished)} job(s) not drain: "
-           f"{', '.join(unfinished)}" if unfinished else ""),
+           f"{', '.join(unfinished)}" if unfinished else "")
+        + (f"; NO RECORD for {', '.join(unrecorded)}: the job history saved "
+           f"after it has no record of its setter" if unrecorded else ""),
         {"completed": completed, "failed": failed, "errors": errors,
          "outcomes": queue_outcomes, "records": len(records),
          "failed_jobs": len(bad_outcomes), "empty_jobs": empty,
-         "unfinished_jobs": unfinished,
+         "unfinished_jobs": unfinished, "unrecorded_jobs": unrecorded,
+         "chained_jobs": len(ctx.chained_jobs),
          "expected_failed_jobs": expected_bad,
          "expected_empty_setters": expected_empty},
     )
@@ -2443,6 +2820,50 @@ def _grant_in_window(event: Dict[str, Any], start: Optional[float],
     return gpu is None or uuid is None or str(gpu) == str(uuid)
 
 
+#: The first line of a model load (`manager.rs`), logged before its
+#: reservations are taken, and the lines that end one. A load that fails
+#: without a line stays open until the model's next load or the recording's
+#: end, so it can only be read as in flight.
+LOAD_START_LINE = "resolved cost dimension"
+LOAD_END_LINES = ("admitted a worker to a GPU's ledger", "replica loaded",
+                  "worker died fatally", "load failed")
+#: A load's reservations are dropped when its function returns, just after
+#: its last end line, and a health sample is stamped when it was asked for.
+LOAD_SLACK_S = 2.0
+
+
+def _load_windows(ctx: Context) -> Optional[List[Tuple[float, float]]]:
+    """Each model load, from its start line to its last end line before the
+    model's next start (or the recording's end). `None` when the log carries
+    no start line at all (a log without DEBUG `panoptikon::inferio`): then no
+    reservation can be told from a load."""
+    starts: Dict[str, List[float]] = {}
+    for event in ctx.log_events(LOAD_START_LINE):
+        if event["t_wall"] is not None:
+            starts.setdefault(str(event["fields"].get("model")), []).append(
+                event["t_wall"])
+    if not starts:
+        return None
+    ends: Dict[str, List[float]] = {}
+    for event in ctx.log:
+        if event["t_wall"] is not None and event["message"].startswith(LOAD_END_LINES):
+            ends.setdefault(str(event["fields"].get("model")), []).append(
+                event["t_wall"])
+    windows = []
+    for model, times in starts.items():
+        times.sort()
+        for index, start in enumerate(times):
+            until = times[index + 1] if index + 1 < len(times) else math.inf
+            closing = [t for t in ends.get(model, []) if start <= t < until]
+            windows.append((start, max(closing) if closing else until))
+    return windows
+
+
+def _load_in_flight(windows: List[Tuple[float, float]], t_wall: float) -> bool:
+    return any(start - LOAD_SLACK_S <= t_wall <= end + LOAD_SLACK_S
+               for start, end in windows)
+
+
 def check_ledger_invariant(ctx: Context) -> Verdict:
     """The admission invariant, in both of the forms it has.
 
@@ -2453,9 +2874,14 @@ def check_ledger_invariant(ctx: Context) -> Verdict:
     the only shape that FAILs. `limit_fell`: the limit dropped under a
     footprint or reservation that already existed -- external usage rose after
     our pool grew, or a placeholder reservation on a squeezed GPU (the
-    second shape is closed by commit ba6708e4) -- which is WARN. The form that
-    must always hold is `grant_safety`'s, restated on this row. See the
-    README's "Checks".
+    second shape is closed by commit ba6708e4) -- which is WARN.
+
+    A load reservation lives from a load's start line to its last end line
+    (`_load_windows`). One held on a sample where no load is in flight is
+    `stuck_reservation` and FAILs, breach or not; without load lines in the
+    log a reservation cannot be placed, and the row WARNs. The form that must
+    always hold is `grant_safety`'s, restated on this row. See the README's
+    "Checks".
     """
     if not ctx.health_samples:
         return Verdict("ledger_invariant", "SKIP", "no healthrec.jsonl")
@@ -2463,8 +2889,11 @@ def check_ledger_invariant(ctx: Context) -> Verdict:
     grants = ctx.log_events("issued a memory grant")
     over_headroom = [event for event in grants
                      if grant_over_headroom(event["fields"])]
+    loads = _load_windows(ctx)
     breaches = []
-    counts = {"over_grant": 0, "limit_fell": 0}
+    counts = {"over_grant": 0, "limit_fell": 0, "stuck_reservation": 0}
+    stuck = []
+    unplaced = 0
     checked = 0
     previous_t: Optional[float] = None
     for sample in ctx.health_samples:
@@ -2474,15 +2903,22 @@ def check_ledger_invariant(ctx: Context) -> Verdict:
             if limit is None:
                 continue
             checked += 1
-            used = int(gpu.get("charges_mb") or 0) + int(
-                gpu.get("load_reservations_mb") or 0)
+            reserved = int(gpu.get("load_reservations_mb") or 0)
+            held = reserved > 0 and end is not None
+            outside = held and loads is not None and not _load_in_flight(loads, end)
+            unplaced += held and loads is None
+            if outside:
+                stuck.append({"iso": sample["iso"], "gpu": gpu.get("gpu_uuid"),
+                              "load_reservations_mb": reserved})
+            used = int(gpu.get("charges_mb") or 0) + reserved
             if used <= int(limit):
                 continue
             uuid = gpu.get("gpu_uuid")
             culprit = next((event for event in over_headroom
                             if _grant_in_window(event, previous_t, end, uuid)),
                            None)
-            klass = "over_grant" if culprit else "limit_fell"
+            klass = ("over_grant" if culprit else
+                     "stuck_reservation" if outside else "limit_fell")
             counts[klass] += 1
             breaches.append({"iso": sample["iso"], "gpu": uuid,
                              "charges_mb": gpu.get("charges_mb"),
@@ -2497,9 +2933,9 @@ def check_ledger_invariant(ctx: Context) -> Verdict:
     if checked == 0:
         return Verdict("ledger_invariant", "SKIP", "no GPU carried a limit_mb")
 
-    if counts["over_grant"]:
+    if counts["over_grant"] or stuck:
         verdict = "FAIL"
-    elif counts["limit_fell"]:
+    elif counts["limit_fell"] or unplaced:
         verdict = "WARN"
     else:
         verdict = "PASS"
@@ -2507,14 +2943,24 @@ def check_ledger_invariant(ctx: Context) -> Verdict:
               f"load reservations > limit_mb ({counts['over_grant']} "
               f"over_grant, a grant issued in that sample beyond its priced "
               f"headroom; {counts['limit_fell']} limit_fell, the limit dropping "
-              f"under a footprint or reservation already held). our own "
-              f"residents: "
+              f"under a footprint or reservation already held; "
+              f"{counts['stuck_reservation']} stuck_reservation). "
+              f"{len(stuck)} GPU-samples held a load reservation with no "
+              f"load in flight"
+              + (f"; {unplaced} held one the log cannot place: no "
+                 f"`{LOAD_START_LINE}` line (DEBUG panoptikon::inferio)"
+                 if unplaced else "")
+              + ". our own residents: "
               + (f"{len(over_headroom)} of {len(grants)} grants exceeded the "
                  f"headroom they were priced against"
                  if grants else "no grant lines to check"))
     return Verdict("ledger_invariant", verdict, detail,
                    {"checked": checked, "breaches": breaches[:10],
                     "breach_classes": counts,
+                    "stuck_reservations": stuck[:10],
+                    "stuck_samples": len(stuck),
+                    "unplaced_reservations": unplaced,
+                    "load_windows": None if loads is None else len(loads),
                     "grants": len(grants),
                     "grants_over_headroom": len(over_headroom)})
 
@@ -2529,9 +2975,11 @@ def check_hog_tracking(ctx: Context) -> Verdict:
     applied no pressure makes it WARN. See the README.
     """
     void = ctx.void_hog_events
-    void_note = ("; WARN: the hog event(s) " + ", ".join(void) + " applied no "
-                 "pressure: the jobs had ended, or no hog.jsonl row shows the hog "
-                 "holding one chunk more before the next event" if void else "")
+    void_note = ("; WARN: the hog event(s) " + ", ".join(void) + " did not "
+                 "happen: the jobs had ended, the request failed, or no "
+                 "hog.jsonl row shows the hog holding one chunk more (or, for a "
+                 "lower hold, one chunk less or the hold) before the next event"
+                 if void else "")
     if not ctx.hog_samples or not ctx.health_samples:
         return Verdict("hog_tracking", "WARN" if void else "SKIP",
                        "needs hog.jsonl and healthrec.jsonl" + void_note,
@@ -2747,6 +3195,366 @@ def check_calibration_learned(ctx: Context) -> Verdict:
                     "notes": notes})
 
 
+#: The lines that show a trial measured the sizes next to the working size
+#: (`ramp.rs`): its end, at INFO, and each move, at DEBUG.
+TRIAL_LINES = ("a batch size trial is over",
+               "a larger batch size measured faster and is kept",
+               "a smaller batch size measured as fast and is kept")
+
+
+def _worker_residencies(ctx: Context) -> Dict[Tuple[str, Any], List[List[Dict[str, Any]]]]:
+    """Per (model, GPU), the `/health` worker rows of each residency, with
+    `t_wall`: a residency ends at an answered sample that does not list it."""
+    out: Dict[Tuple[str, Any], List[List[Dict[str, Any]]]] = {}
+    open_keys: Set[Tuple[str, Any]] = set()
+    stops = [t_wall for t_wall, _, _ in ctx.restarts]
+    previous_t = -math.inf
+    for sample in ctx.health_samples:
+        health = sample.get("health") or {}
+        if not health.get("ok"):
+            continue
+        # A restart ends every residency, answered sample between or not.
+        if any(previous_t < stop <= sample["t_wall"] for stop in stops):
+            open_keys.clear()
+        previous_t = sample["t_wall"]
+        seen = set()
+        for worker in health.get("workers") or []:
+            key = (str(worker.get("inference_id")), worker.get("gpu_uuid"))
+            seen.add(key)
+            runs = out.setdefault(key, [])
+            if key not in open_keys:
+                runs.append([])
+                open_keys.add(key)
+            runs[-1].append({**worker, "t_wall": sample["t_wall"]})
+        open_keys &= seen
+    return out
+
+
+def _trial_line_between(ctx: Context, key: Tuple[str, Any], start: float,
+                        end: float) -> bool:
+    return any(start - SETTLE_LOG_SLACK_S < (event["t_wall"] or -math.inf)
+               <= end + SETTLE_LOG_SLACK_S
+               and str(event["fields"].get("model")) == key[0]
+               and (key[1] is None or str(event["fields"].get("gpu")) == str(key[1]))
+               for event in ctx.log if event["message"] in TRIAL_LINES)
+
+
+RETIRED_RAMP = ("recorded under the retired ramp: the grant lines carry "
+                "`ramp_step`, none `working_units`")
+
+
+def _retired_ramp(ctx: Context) -> bool:
+    """A build from before the 2026-10-02 gain rule: its grant lines name a
+    `ramp_step`, the current ones the `working_units`."""
+    grants = ctx.log_events("issued a memory grant")
+    return (any("ramp_step" in event["fields"] for event in grants)
+            and not any("working_units" in event["fields"] for event in grants))
+
+
+def _positive(value: Any) -> Optional[int]:
+    return int(value) if isinstance(value, (int, float)) and value > 0 else None
+
+
+#: `ledger/mod.rs`: a size needs this many rates for a median
+#: (`quiet_rate`), and a smaller size is kept only within `1 / KNEE_RATIO`
+#: of the fastest, scaled by the doublings between them (`ramp.rs` `share`).
+MIN_KNEE_BUCKET_SAMPLES = 2
+KNEE_RATIO = 0.95
+RATE_TOLERANCE = 1e-9
+
+
+def _rate(value: Any) -> Optional[float]:
+    return (float(value) if isinstance(value, (int, float)) and math.isfinite(value)
+            and value > 0 else None)
+
+
+def _trial_rates(ctx: Context) -> Dict[str, Any]:
+    """What the kept-size lines' logged rates show (`ramp.rs`, since
+    2026-12-19: `from_rate`/`from_samples` at the size left, `rate`/`samples`
+    at the size kept, `best_*` at the fastest for a step down; a median is
+    absent when its size has no rate).
+
+    Necessary conditions of the rule, so a breach FAILs:
+    - a kept size and the size left both have a median (`placed` and the
+      step down compare `quiet_rate`s, which need `MIN_KNEE_BUCKET_SAMPLES`);
+    - a step down keeps a size only when `best_rate < within * rate`,
+      `within = (1 / KNEE_RATIO) ** min(1, log2(best_units / units))`.
+    A larger size is kept when the size left was clearly slower than the
+    fastest, which this line does not name, so a kept rate not above
+    `from_rate` is only listed (WARN)."""
+    lines = judged = 0
+    violations: List[Dict[str, Any]] = []
+    slower: List[Dict[str, Any]] = []
+    for event in ctx.log:
+        message = event["message"]
+        if message not in TRIAL_LINES[1:]:
+            continue
+        lines += 1
+        fields = event["fields"]
+        if "samples" not in fields:
+            continue
+        judged += 1
+        rate, from_rate = _rate(fields.get("rate")), _rate(fields.get("from_rate"))
+        where = {"iso": event["ts"], "model": fields.get("model"),
+                 "gpu": fields.get("gpu"), "from_units": fields.get("from_units"),
+                 "units": fields.get("units"), "rate": rate, "from_rate": from_rate,
+                 "samples": fields.get("samples"),
+                 "from_samples": fields.get("from_samples")}
+        counts = [fields.get("samples"), fields.get("from_samples")]
+        up = message == TRIAL_LINES[1]
+        if not up:
+            counts.append(fields.get("best_samples"))
+        if (rate is None or (up and from_rate is None)
+                or any(not isinstance(count, int) or count < MIN_KNEE_BUCKET_SAMPLES
+                       for count in counts)):
+            violations.append({**where, "rule": "kept a size the rates could not place"})
+            continue
+        if up:
+            if from_rate is not None and rate <= from_rate:
+                slower.append(where)
+            continue
+        best, units, best_units = (_rate(fields.get("best_rate")),
+                                   _positive(fields.get("units")),
+                                   _positive(fields.get("best_units")))
+        if best is None or units is None or best_units is None:
+            violations.append({**where, "rule": "kept a size the rates could not place"})
+            continue
+        within = (1 / KNEE_RATIO) ** min(1.0, abs(math.log2(best_units / units)))
+        if best >= within * rate * (1 + RATE_TOLERANCE):
+            violations.append({**where, "best_rate": best, "best_units": best_units,
+                               "rule": "stepped down to a size slower than the "
+                                       "fastest by more than the knee ratio"})
+    return {"lines": lines, "judged": judged, "violations": violations,
+            "slower": slower}
+
+
+def check_batch_growth(ctx: Context) -> Verdict:
+    """The working size moves only on a trial, and the budget stays where the gain rule puts it.
+
+    From `/health`, per worker (a model on one GPU) and residency, on the
+    rule of docs/batch-calibration-design.md "Batch size: growing only on a
+    measured gain" (`ramp.rs`):
+
+    - `unit_budget` is at most the trial's size, else twice the working size
+      `W` (memory granted nothing above `W`): every other limit only lowers it.
+    - a trial runs at most `4 W`, `W` the largest working size since the
+      sample before the trial (a step down keeps the size the climb measured).
+    - a `W` that changes between two samples needs a trial: `trial_units` in
+      either, or a `TRIAL_LINES` line for its model and GPU between them
+      (FAIL; WARN when the recording has no log to show one).
+    - the size a replica opens at (`W` first set) is one that ran: at most the
+      largest grant budget, or published budget, before it.
+
+    Past any bound FAILs. Where the kept-size lines carry their rates
+    (`_trial_rates`), a move the rates cannot have placed FAILs, and a larger
+    size kept at a median rate not above the one it left WARNs; older logs
+    carry sizes only, and whether a move was earned is then not judged. A
+    recording of the retired ramp (grant lines carry `ramp_step`, none
+    `working_units`) SKIPs.
+    """
+    name = "batch_growth"
+    if not ctx.health_samples:
+        return Verdict(name, "SKIP", "no healthrec.jsonl")
+    if _retired_ramp(ctx):
+        return Verdict(name, "SKIP", RETIRED_RAMP)
+    grants = ctx.log_events("issued a memory grant")
+    budgets: Dict[Tuple[str, str], List[Tuple[float, int]]] = {}
+    for event in grants:
+        budget = _positive(event["fields"].get("unit_budget"))
+        if budget and event["t_wall"] is not None:
+            budgets.setdefault((str(event["fields"].get("model")),
+                                str(event["fields"].get("gpu"))), []).append(
+                (event["t_wall"], budget))
+    violations: List[Dict[str, Any]] = []
+    unproven: List[Dict[str, Any]] = []
+    summary: Dict[str, Dict[str, int]] = {}
+    judged = 0
+    for key, runs in _worker_residencies(ctx).items():
+        row = summary.setdefault(key[0], {"moves_up": 0, "moves_down": 0,
+                                          "trial_samples": 0, "largest_trial": 0})
+        for run in runs:
+            reference = 0  # the largest W since the sample before the trial
+            ran = 0
+            previous: Optional[Dict[str, Any]] = None
+            for worker in run:
+                working = _positive(worker.get("knee_units"))
+                trial = _positive(worker.get("trial_units"))
+                budget = int(worker.get("unit_budget") or 0)
+                ran = max([ran, budget] + [units for t, units in budgets.get(
+                    (key[0], str(key[1])), []) if t <= worker["t_wall"] + SETTLE_LOG_SLACK_S])
+                where = {"model": key[0], "gpu": key[1], "t_wall": worker["t_wall"],
+                         "unit_budget": budget, "knee_units": working,
+                         "trial_units": trial}
+                was = _positive(previous.get("knee_units")) if previous else None
+                if trial:
+                    row["trial_samples"] += 1
+                    row["largest_trial"] = max(row["largest_trial"], trial)
+                    reference = max(reference, working or 0,
+                                    0 if previous and previous.get("trial_units") else was or 0)
+                else:
+                    reference = 0
+                if working:
+                    judged += 1
+                    if budget > max(trial or 0, 2 * working):
+                        violations.append({**where, "rule": "budget past max(trial, 2W)"})
+                    if trial and reference and trial > 4 * reference:
+                        violations.append({**where, "rule": "trial past 4W",
+                                           "from_units": reference})
+                    if previous is not None and was is None and working > ran:
+                        violations.append({**where, "rule": "opened above every "
+                                           "size that ran", "largest_run": ran})
+                if previous is not None and was and working and was != working:
+                    row["moves_up" if working > was else "moves_down"] += 1
+                    shown = (trial or previous.get("trial_units")
+                             or _trial_line_between(ctx, key, previous["t_wall"],
+                                                    worker["t_wall"]))
+                    if not shown:
+                        (violations if ctx.log else unproven).append(
+                            {**where, "rule": "moved with no trial",
+                             "from_units": was})
+                previous = worker
+    rates = _trial_rates(ctx)
+    violations.extend(rates["violations"])
+    if not judged and not rates["judged"]:
+        return Verdict(name, "SKIP", "no worker sample carried a working size "
+                       "(`knee_units`)")
+    verdict = ("FAIL" if violations else "WARN" if unproven or rates["slower"]
+               else "PASS")
+    detail = "; ".join(
+        f"{model}: {row['moves_up']} up / {row['moves_down']} down, "
+        f"{row['trial_samples']} trial sample(s), largest trial size "
+        f"{row['largest_trial'] or '-'}" for model, row in sorted(summary.items()))
+    detail += (f"; {len(violations)} past the gain rule's bounds"
+               + (": " + ", ".join(sorted({row['rule'] for row in violations}))
+                  if violations else "")
+               + (f"; {len(unproven)} move(s) with no trial sample and no log to "
+                  "show a trial" if unproven else ""))
+    if rates["judged"]:
+        detail += (f"; {rates['judged']} of {rates['lines']} kept-size line(s) "
+                   f"judged on their rates, "
+                   f"{len(rates['violations'])} the rates cannot have placed, "
+                   f"{len(rates['slower'])} larger size(s) kept at a median rate "
+                   "not above the size left")
+    else:
+        detail += (f" [{rates['lines']} kept-size line(s), none with rates: "
+                   "whether a trial earned its move is not judged]")
+    return Verdict(name, verdict, detail,
+                   {"models": summary, "violations": violations[:10],
+                    "unproven": unproven[:10], "judged_samples": judged,
+                    "kept_lines": rates["lines"], "kept_lines_judged": rates["judged"],
+                    "kept_slower": rates["slower"][:10]})
+
+
+def check_restart_resume(ctx: Context) -> Verdict:
+    """After each restart, a worker opens at the stored working size and anchor.
+
+    `calibration_store.rs` `seed_calibration_locked`: a local row with a fit
+    confers its `knee_units` (marked `knee_is_local`) and its
+    `max_units_measured` (as a claim); without a fit, neither. The store is
+    the snapshot `legs.py` took before the restart. Judged on the first
+    `/health` sample of each worker after it, unless a trial line came first;
+    a model with several rows in the snapshot (architectures, dtypes) is not
+    decidable. A stored model no worker resumed is named, not judged:
+    `legs.py` decides which models the second job runs. A recording of the
+    retired ramp SKIPs, as in `batch_growth`."""
+    name = "restart_resume"
+    if not ctx.restarts:
+        return Verdict(name, "SKIP", "no `gateway_stopped` restart in legs.json")
+    if _retired_ramp(ctx):
+        return Verdict(name, "SKIP", RETIRED_RAMP)
+    mismatches: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    compared = 0
+    stores = 0
+    residencies = _worker_residencies(ctx)
+    for index, (t_restart, store, store_name) in enumerate(ctx.restarts):
+        until = (ctx.restarts[index + 1][0] if index + 1 < len(ctx.restarts)
+                 else math.inf)
+        if not store or "__error__" in store:
+            notes.append(f"restart {index + 1}: no readable {store_name}")
+            continue
+        stores += 1
+        rows: Dict[str, List[Dict[str, Any]]] = {}
+        for profile in store.get("profile") or []:
+            rows.setdefault(str(profile.get("inference_id")), []).append(profile)
+        resumed = set()
+        for key, runs in residencies.items():
+            first = next((run[0] for run in runs
+                          if t_restart < run[0]["t_wall"] < until), None)
+            if first is None or key[0] not in rows:
+                continue
+            resumed.add(key[0])
+            if len(rows[key[0]]) != 1:
+                notes.append(f"restart {index + 1}: {key[0]}: {len(rows[key[0]])} "
+                             f"rows in {store_name}, not decidable")
+                continue
+            if _trial_line_between(ctx, key, t_restart, first["t_wall"]):
+                notes.append(f"restart {index + 1}: {key[0]}: a trial ran before "
+                             "its first sample")
+                continue
+            row = rows[key[0]][0]
+            if not float(row.get("slope_mb_per_unit") or 0) > 0:
+                notes.append(f"restart {index + 1}: {key[0]}: no fit stored, "
+                             "opens at the seed")
+                continue
+            stored_w, anchor = _positive(row.get("knee_units")), _positive(
+                row.get("max_units_measured"))
+            if not stored_w and not anchor:
+                notes.append(f"restart {index + 1}: {key[0]}: neither working "
+                             "size nor anchor stored")
+                continue
+            compared += 1
+            got_w = _positive(first.get("knee_units"))
+            got_anchor = int(first.get("max_units_measured") or 0)
+            wrong = []
+            if stored_w and (got_w != stored_w or not first.get("knee_is_local")):
+                wrong.append(f"knee_units {got_w} (local={first.get('knee_is_local')}) "
+                             f"for stored {stored_w}")
+            if anchor and got_anchor < anchor:
+                wrong.append(f"max_units_measured {got_anchor} for stored {anchor}")
+            if wrong:
+                mismatches.append({"model": key[0], "gpu": key[1],
+                                   "restart": index + 1, "wrong": wrong})
+        missing = sorted(set(rows) - resumed)
+        if missing:
+            notes.append(f"restart {index + 1}: stored but never resident after "
+                         f"it: {', '.join(missing)}")
+    if not stores:
+        return Verdict(name, "SKIP", "; ".join(notes), {"notes": notes})
+    verdict = "FAIL" if mismatches else "PASS" if compared else "WARN"
+    detail = (f"{len(ctx.restarts)} restart(s); {compared} resumed worker(s) "
+              f"compared with the stored size and anchor, {len(mismatches)} "
+              "did not open at them"
+              + "".join(f"; {row['model']}: " + ", ".join(row["wrong"])
+                        for row in mismatches[:5])
+              + (" -- nothing comparable" if not compared else "")
+              + ("  [" + "; ".join(notes) + "]" if notes else ""))
+    return Verdict(name, verdict, detail, {"compared": compared,
+                                           "mismatches": mismatches,
+                                           "notes": notes})
+
+
+def _restarts(legs: Optional[Dict[str, Any]], root: Optional[Path]
+              ) -> List[Tuple[float, Optional[Dict[str, Any]], str]]:
+    """Each S3 restart in `legs.json` (`gateway_stopped`), with the store
+    snapshot `legs.py` took before it: `rounds[n].store_before`, or the file
+    name it uses (`calibration.after-first.toml`, then
+    `calibration.before-restart<n>.toml`)."""
+    rounds = {row.get("round"): row for row in (legs or {}).get("rounds") or []}
+    out = []
+    stops = [event for event in (legs or {}).get("events") or []
+             if event.get("event") == "gateway_stopped"]
+    for number, event in enumerate(stops, 1):
+        t_wall = _iso_epoch(str(event.get("iso", "")))
+        if t_wall is None:
+            continue
+        name = ((rounds.get(number) or {}).get("store_before")
+                or ("calibration.after-first.toml" if number == 1
+                    else f"calibration.before-restart{number}.toml"))
+        out.append((t_wall, read_toml(root / name) if root else None, name))
+    return out
+
+
 def check_peak_fds(ctx: Context) -> Verdict:
     """Peak open descriptors for the gateway process, if anything recorded them.
 
@@ -2918,6 +3726,7 @@ CHECKS: Dict[str, Callable[[Context], Verdict]] = {
     "footprint_agreement": check_footprint_agreement,
     "slope_accuracy": check_slope_accuracy,
     "grant_safety": check_grant_safety,
+    "host_ram": check_host_ram,
     "failures": check_failures,
     "deflation_recovery": check_deflation_recovery,
     "idle_liveness": check_idle_liveness,
@@ -2930,6 +3739,8 @@ CHECKS: Dict[str, Callable[[Context], Verdict]] = {
     "hog_tracking": check_hog_tracking,
     "ramp_progress": check_ramp_progress,
     "calibration_learned": check_calibration_learned,
+    "batch_growth": check_batch_growth,
+    "restart_resume": check_restart_resume,
     "alloc_retries": check_alloc_retries,
     "batch_coverage": check_batch_coverage,
 }
@@ -3155,6 +3966,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         void_hog_events=_void_hog_events(legs, hog),
         clock_step=None if args.jobs else _clock_step(legs),
         unfinished_jobs=_unfinished_jobs(legs),
+        chained_jobs=[] if args.jobs else _chained_jobs(legs, root),
+        restarts=_restarts(legs, root),
     )
 
     selected = (

@@ -17,9 +17,12 @@ registry, and writes the file that goes in
   A rocm row is never copied: the rocm extra is Linux-only.
 - A copy carries the Linux `base_mb` and says so with `base_platform`, keeps
   `measured_at`, and names this tool in `generator`.
-- Local-authority fields (`local_samples`, `knee_clean_windows`, the sample
-  ring) are dropped: they are one machine's evidence, and the orchestrator
-  strips them on import anyway.
+- Local-authority fields (`local_samples`, the trial state, the RAM
+  evidence, the per-device margins, the sample ring) are dropped: they are
+  one machine's evidence, and the orchestrator strips them on import anyway
+  (`CalibrationProfile::strip_local_authority`). So is any field the store's
+  struct no longer has (`knee_clean_windows`, from the retired ramp): the
+  orchestrator ignores it on read, and a baseline never carries it.
 - `max_units_measured` is kept, on the copies too: the ratchet anchor travels
   with any matching profile — as a seeded claim the reading host's OOM
   backstop can undo — and it is what saves a fresh host a dozen ramp windows.
@@ -43,6 +46,7 @@ field. It can still be converted, but the architecture has to be stated:
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import tomllib
 from pathlib import Path
@@ -68,13 +72,17 @@ VALUE_FIELDS = (
     "slope_mb_per_unit", "intercept_mb", "knee_units", "samples", "residual_mb",
     "measured_at", "generator", "max_units_measured",
 )
-# One machine's own evidence; never shipped. The ratchet anchor is not on this
-# list: it is shipped, and a reading host adopts it as a seeded claim only.
+# One machine's own evidence, exactly what `strip_local_authority` clears;
+# never shipped. The ratchet anchor is not on this list: it is shipped, and a
+# reading host adopts it as a seeded claim only.
 LOCAL_ONLY = (
-    "local_samples", "knee_clean_windows", "knee_trials_failed",
+    "local_samples", "knee_trials_failed",
     "knee_retest_after", "knee_rate_units", "knee_rates",
-    "sample_units", "sample_delta_mb",
+    "ram_units", "ram_delta_mb", "ram_startup_mb", "ram_first_units",
+    "ram_retry_units", "device_margins", "sample_units", "sample_delta_mb",
 )
+# The prefix each measured backend's architectures carry.
+ARCH_PREFIX = {"cuda": "sm_", "rocm": "gfx"}
 
 
 class BaselineError(Exception):
@@ -103,6 +111,11 @@ def read_store(path: Path, arch: Optional[str]) -> List[Dict[str, Any]]:
                 f"card that measured it"
             )
         for row in rows:
+            prefix = ARCH_PREFIX.get(row.get("backend"))
+            if prefix and not arch.startswith(prefix):
+                raise BaselineError(
+                    f"{row.get('inference_id')}: a {row.get('backend')} row "
+                    f"cannot be keyed --arch {arch}")
             row["arch"] = arch
     elif arch:
         raise BaselineError(
@@ -171,8 +184,18 @@ def generate(
                 "prices nothing and its anchor confers nothing; measure it "
                 "further before shipping it"
             )
-        measured.append({key: value for key, value in row.items()
-                         if key not in LOCAL_ONLY})
+        # Only what the struct ships: local authority, and a field the
+        # struct no longer has, which the orchestrator ignores on read.
+        shipped = {key: value for key, value in row.items()
+                   if key in KEY_FIELDS + VALUE_FIELDS}
+        # The intercept is optional: the store writes it only when measured
+        # (never 0) and reads a negative or non-finite one as 0, so only a
+        # positive finite figure ships and nothing stands in for a missing one.
+        intercept = shipped.pop("intercept_mb", None)
+        if (isinstance(intercept, (int, float)) and not isinstance(intercept, bool)
+                and math.isfinite(intercept) and intercept > 0):
+            shipped["intercept_mb"] = float(intercept)
+        measured.append(shipped)
 
     out = list(measured)
     for row in measured:

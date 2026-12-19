@@ -93,6 +93,17 @@ def test_an_unusable_declaration_is_uncapped(probe, value):
 # ---------------------------------------------------------------------------
 
 
+def test_the_probe_prices_nemotron_in_the_registrys_tile_units(probe):
+    registry = probe.load_registries([PROBE.parents[2] / "python/inferio/config/inference.toml"])
+    cost = probe.resolve_model(registry, "clip/nemotron-embed-vl-1b-v2")["cost"]
+    assert cost["epoch"] == 3
+    assert cost["tile_grid"] == {"size": 512, "max_tiles": 6, "thumbnail": True}
+    price, canvas, _ = probe.batch_pricer(packing, cost, SimpleNamespace())
+    assert canvas == 7 * 512**2
+    inputs = [PredictionInput(file=png_bytes(w, h)) for w, h in [(256, 256), (640, 480)]]
+    assert price(inputs) == 8 * 512**2
+
+
 def test_the_probe_prices_a_pixel_batch_at_the_declared_canvas(probe):
     """The declaration stands in for the grant, and the batch is priced at
     `min(raw, canvas)` — the quantity the ledger's fit is denominated in."""

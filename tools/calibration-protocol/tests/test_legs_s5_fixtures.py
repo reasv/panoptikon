@@ -112,7 +112,7 @@ COUNTS = {"--expect-ooms": "failures", "--expect-deaths": "failures",
 
 
 def _verdicts(directory: Path, model: str, expect, counts,
-              job_ends=("drained",), priced=True, debug=True):
+              job_ends=("drained",), priced=True, debug=True, items=None):
     """`failures`, `job_outcome` and `deflation_recovery` over a recording
     holding `counts`, a worker deflated with no clean window, and one job
     per `job_ends` entry in legs.json (None: no `job_end`)."""
@@ -127,7 +127,8 @@ def _verdicts(directory: Path, model: str, expect, counts,
     log += [f"2026-10-03T00:00:01.000000Z ERROR panoptikon::inferio: worker "
             f"died fatally model={model}"] * counts["--expect-deaths"]
     (directory / "panoptikon.log").write_text("\n".join(log) + "\n")
-    items = 0 if "--expect-empty-setters" in expect else 1
+    if items is None:
+        items = 0 if "--expect-empty-setters" in expect else 1
     (directory / "jobs.json").write_text(json.dumps({
         "history": [{"setter": model, "total_segments": items,
                      "failed_items": counts["--expect-failures"]}],
@@ -179,6 +180,9 @@ def test_each_fixture_passes_at_its_thresholds_and_fails_one_past(tmp_path,
                          {**at, flag: at[flag] + 1})
         assert over[check] == "FAIL", flag
     # A declared fault that never fired; once is enough.
+    if "--expect-empty-setters" in expect:
+        loaded = _verdicts(tmp_path / "loaded", model, expect, at, items=1)
+        assert loaded["job_outcome"] == "FAIL"
     for flag in ("--expect-ooms", "--expect-deaths"):
         if at[flag]:
             none = _verdicts(tmp_path / f"none{flag}", model, expect,

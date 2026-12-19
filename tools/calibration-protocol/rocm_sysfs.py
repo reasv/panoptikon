@@ -156,24 +156,78 @@ def meminfo_mb(roots: Roots, key: str) -> Optional[int]:
     return None
 
 
+def _bytes_mb(path: str) -> Optional[int]:
+    """A cgroup file holding one byte count, in MiB; None for `max`."""
+    text = (_read(path) or "").strip()
+    return int(text) // MIB if text.isdigit() else None
+
+
+def _working_set_mb(directory: str, usage: str, keys: Tuple[str, str]) -> int:
+    """A cgroup's usage less its file LRU, in MiB, as MemAvailable counts."""
+    cache = 0
+    for line in (_read(os.path.join(directory, "memory.stat")) or "").splitlines():
+        name, _, value = line.partition(" ")
+        if name in keys and value.strip().isdigit():
+            cache += int(value)
+    used = _bytes_mb(os.path.join(directory, usage)) or 0
+    return max(0, used - cache // MIB)
+
+
+def cgroup_bounds_mb(roots: Roots) -> Optional[Tuple[int, int]]:
+    """`(limit, room)` in MiB as `cpu.rs::cgroup_bounds_mb` reads them: the
+    least v2 `memory.max` over this process's cgroup and its ancestors, and
+    the least room one of them leaves; else v1's single limit; else None."""
+    text = _read(os.path.join(roots.proc, "self", "cgroup")) or ""
+    path = next((line[4:] for line in text.splitlines()
+                 if line.startswith("0::/")), "")
+    parts = path.split("/")
+    dirs = [roots.cgroup]
+    if all(part not in ("", ".", "..") for part in parts):
+        dirs = [os.path.join(roots.cgroup, *parts[:n])
+                for n in range(len(parts), 0, -1)] + dirs
+    bounds = [(limit, max(0, limit - _working_set_mb(
+                  directory, "memory.current", ("active_file", "inactive_file"))))
+              for directory in dirs
+              for limit in [_bytes_mb(os.path.join(directory, "memory.max"))]
+              if limit is not None]
+    if not bounds:
+        directory = os.path.join(roots.cgroup, "memory")
+        limit = _bytes_mb(os.path.join(directory, "memory.limit_in_bytes"))
+        if limit is None:
+            return None
+        bounds = [(limit, max(0, limit - _working_set_mb(
+            directory, "memory.usage_in_bytes",
+            ("total_active_file", "total_inactive_file"))))]
+    return min(limit for limit, _ in bounds), min(room for _, room in bounds)
+
+
 def ram_total_mb(roots: Roots) -> Optional[int]:
-    """`MemTotal` capped by this cgroup's memory limit, in MiB
-    (`cpu.rs::ram_total_mb`): v2's `memory.max`, else v1's
-    `memory.limit_in_bytes`."""
+    """`MemTotal` capped by the cgroup limit, in MiB (`cpu.rs::ram_total_mb`)."""
     total = meminfo_mb(roots, "MemTotal")
-    if total is None:
+    bounds = cgroup_bounds_mb(roots)
+    return total if total is None or bounds is None else min(total, bounds[0])
+
+
+def ram_available_mb(roots: Roots) -> Optional[int]:
+    """RAM the kernel could deliver to this process now, in MiB
+    (`cpu.rs::linux_ram_available_mb`): `MemAvailable` less `SReclaimable`,
+    within the commit left under strict overcommit and the cgroup's room."""
+    available = meminfo_mb(roots, "MemAvailable")
+    if available is None:
         return None
-    for name in ("memory.max", "memory/memory.limit_in_bytes"):
-        limit = (_read(os.path.join(roots.cgroup, name)) or "").strip()
-        if limit.isdigit():
-            return min(total, int(limit) // MIB)
-    return total
+    available = max(0, available - (meminfo_mb(roots, "SReclaimable") or 0))
+    mode = (_read(os.path.join(roots.proc, "sys/vm/overcommit_memory")) or "").strip()
+    limit, committed = (meminfo_mb(roots, key) for key in ("CommitLimit", "Committed_AS"))
+    if mode == "2" and limit is not None and committed is not None:
+        available = min(available, max(0, limit - committed))
+    bounds = cgroup_bounds_mb(roots)
+    return available if bounds is None else min(available, bounds[1])
 
 
 def memory_mb(roots: Roots, gpu: Gpu) -> Optional[Tuple[int, int]]:
     """`(total_mb, free_mb)` as `rocm.rs::query_memory` computes it: on a
     unified GPU, carve-out plus GTT, with free GTT clamped by the RAM the
-    kernel could deliver, `MemAvailable` less `SReclaimable`."""
+    kernel could deliver to this process (`ram_available_mb`)."""
     device = os.path.join(roots.pci_devices, gpu.bdf)
 
     def mb(name: str) -> Optional[int]:
@@ -186,10 +240,9 @@ def memory_mb(roots: Roots, gpu: Gpu) -> Optional[Tuple[int, int]]:
     if not gpu.unified:
         return total, max(0, total - used)
     gtt_total, gtt_used = mb("mem_info_gtt_total"), mb("mem_info_gtt_used")
-    available = meminfo_mb(roots, "MemAvailable")
+    available = ram_available_mb(roots)
     if gtt_total is None or gtt_used is None or available is None:
         return None
-    available = max(0, available - (meminfo_mb(roots, "SReclaimable") or 0))
     return (total + gtt_total,
             max(0, total - used) + min(max(0, gtt_total - gtt_used), available))
 

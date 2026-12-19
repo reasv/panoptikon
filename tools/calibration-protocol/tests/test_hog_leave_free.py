@@ -192,10 +192,25 @@ def test_free_is_read_per_quarter_of_the_level_and_the_floor_stops_a_hold():
         assert (made.held_mb, backend.free) == (held, left)
 
 
-def test_free_ram_is_mem_available_less_s_reclaimable(monkeypatch):
+def test_free_ram_is_what_the_cpu_device_reads(tmp_path, monkeypatch):
+    """MemAvailable less SReclaimable, within the room and limit of this
+    process's cgroup and its ancestors; psutil's figures off Linux."""
+    (tmp_path / "self").mkdir()
+    (tmp_path / "meminfo").write_text("MemTotal: 32768000 kB\n"
+                                      "MemAvailable: 10240000 kB\n"
+                                      "SReclaimable: 3072000 kB\n")
+    backend = argparse.Namespace(roots=hog.rocm_sysfs.Roots(
+        proc=str(tmp_path), cgroup=str(tmp_path / "cg")))
+    assert hog.RamBackend.free_total_mb(backend) == (7000, 32000)
+    (tmp_path / "self/cgroup").write_text("0::/leg.slice/hog.scope\n")
+    (tmp_path / "cg/leg.slice/hog.scope").mkdir(parents=True)
+    for name, mb in (("memory.max", 16000), ("memory.current", 12000)):
+        (tmp_path / "cg/leg.slice" / name).write_text(f"{mb * 1024 * 1024}\n")
+    assert hog.RamBackend.free_total_mb(backend) == (4000, 16000)
     monkeypatch.setattr(hog, "_meminfo", lambda: {
         "MemAvailable": 10000, "SReclaimable": 3000, "MemTotal": 32000})
-    assert hog.RamBackend.free_total_mb(None) == (7000, 32000)
+    backend.roots = hog.rocm_sysfs.Roots(proc=str(tmp_path / "none"))
+    assert hog.RamBackend.free_total_mb(backend) == (7000, 32000)
 
 
 def test_a_pinned_leave_free_level_is_solved_once():

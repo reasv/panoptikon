@@ -470,8 +470,14 @@ class RamBackend(Backend):
             touched += block.nbytes
         return int(touched // MIB)
 
+    roots = rocm_sysfs.Roots()
+
     def free_total_mb(self) -> Tuple[Optional[int], Optional[int]]:
-        # MemAvailable less SReclaimable: the free RAM the product reads.
+        # The free RAM the product's CPU device reads: MemAvailable less
+        # SReclaimable, within the commit and cgroup room on Linux.
+        available = rocm_sysfs.ram_available_mb(self.roots)
+        if available is not None:
+            return available, rocm_sysfs.ram_total_mb(self.roots)
         info = _meminfo()
         available = info.get("MemAvailable")
         return (None if available is None

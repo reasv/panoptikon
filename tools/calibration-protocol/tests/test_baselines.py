@@ -112,6 +112,53 @@ def test_local_authority_never_reaches_the_baseline(tmp_path):
     assert "local_samples" not in baselines.render(rows)
 
 
+def _store_fields():
+    """The store struct's fields (`calibration.rs`), split where the product
+    marks the local-store-only ones, and the fields `strip_local_authority`
+    clears."""
+    source = (BASELINES.parents[2] / "panoptikon/src/inferio/calibration.rs"
+              ).read_text(encoding="utf-8")
+    body = source.split("pub struct CalibrationProfile {", 1)[1].split("\n}\n", 1)[0]
+    shipped, local = (
+        {line.split(":")[0].split()[-1] for line in part.splitlines()
+         if line.strip().startswith("pub ")}
+        for part in body.split("// --- Local-store-only fields", 1))
+    strip = source.split("fn strip_local_authority(&mut self) {", 1)[1].split("\n    }\n", 1)[0]
+    stripped = {line.strip().split("self.", 1)[1].split()[0].split(".")[0]
+                for line in strip.splitlines() if "self." in line}
+    return shipped, local, stripped
+
+
+def test_every_store_field_is_shipped_or_dropped_as_the_product_strips_it():
+    """Each store field is in the tool's key and value fields or in
+    `LOCAL_ONLY`, on the same side as the product, and `LOCAL_ONLY` is
+    exactly what the product strips on import. Nothing else is carried."""
+    shipped, local, stripped = _store_fields()
+    tool = set(baselines.KEY_FIELDS + baselines.VALUE_FIELDS)
+    assert (tool, set(baselines.LOCAL_ONLY)) == (shipped, local)
+    assert set(baselines.LOCAL_ONLY) == stripped
+
+
+def test_a_field_the_store_no_longer_has_never_ships(tmp_path):
+    """`knee_clean_windows` was the retired ramp's; the product ignores it on
+    read, and so does a baseline. `intercept_mb` and a per-device margin
+    table are read as the product writes them: the first ships, the second
+    is one machine's evidence."""
+    rows = baselines.generate(
+        baselines.read_store(_store(tmp_path, extra=(
+            "knee_clean_windows = 3\nintercept_mb = 385.0\n"
+            '[profile.device_margins."GPU-1"]\nfailed_units = 64\n')), None),
+        baselines.read_allowlist(_registry(tmp_path)),
+    )
+    for row in rows:
+        assert "knee_clean_windows" not in row and "device_margins" not in row
+        assert row["intercept_mb"] == 385.0
+    body = baselines.render(rows)
+    assert "knee_clean_windows" not in body and "device_margins" not in body
+    assert [row["intercept_mb"] for row in tomllib.loads(body)["profile"]] == [
+        385.0, 385.0]
+
+
 def test_the_ratchet_anchor_travels_onto_every_shipped_row(tmp_path):
     """The anchor is not local authority: it is conferred by any matching
     profile, as a seeded claim the reading host's OOM backstop can undo. The
@@ -173,6 +220,12 @@ def test_a_schema_2_store_converts_only_with_a_stated_architecture(tmp_path):
         baselines.read_store(store, None)
     rows = baselines.read_store(store, "sm_120")
     assert rows[0]["arch"] == "sm_120"
+    # An architecture of the other backend's family would key the row wrong.
+    for backend, arch in (("rocm", "sm_120"), ("cuda", "gfx1030")):
+        with pytest.raises(baselines.BaselineError, match=f"--arch {arch}"):
+            baselines.read_store(_store(tmp_path, schema=2, backend=backend), arch)
+    assert baselines.read_store(_store(tmp_path, schema=2, backend="rocm"),
+                                "gfx1030")[0]["arch"] == "gfx1030"
     # Schema 3 already states one, so the flag would be overriding evidence.
     with pytest.raises(baselines.BaselineError, match="schema-2"):
         baselines.read_store(_store(tmp_path), "sm_120")
@@ -200,6 +253,21 @@ def test_the_rendered_file_is_readable_toml_with_the_schema_stamp(tmp_path):
     assert len(doc["profile"]) == 2
     assert doc["profile"][1]["slope_mb_per_unit"] == 29.859099744349997
     assert [row["intercept_mb"] for row in doc["profile"]] == [385.0, 385.0]
+
+
+@pytest.mark.parametrize("extra", ["", "intercept_mb = 0.0\n",
+                                   "intercept_mb = -12.5\n", "intercept_mb = nan\n",
+                                   "intercept_mb = inf\n"])
+def test_no_intercept_ships_where_the_store_measured_none(tmp_path, extra):
+    """The store omits an unmeasured intercept and reads a negative or
+    non-finite one as 0 (`CalibrationProfile::sanitize`): a baseline ships
+    none for it, and none is made up for the copy."""
+    rows = baselines.generate(
+        baselines.read_store(_store(tmp_path, extra=extra), None),
+        baselines.read_allowlist(_registry(tmp_path)),
+    )
+    body = baselines.render(rows)
+    assert len(rows) == 2 and "intercept_mb" not in body
 
 
 def test_the_shipped_registry_allowlist_names_only_ids_that_exist(tmp_path):

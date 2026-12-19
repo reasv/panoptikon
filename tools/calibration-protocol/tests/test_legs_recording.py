@@ -330,6 +330,7 @@ def test_hog_events_stop_at_the_jobs_end_and_tracking_at_the_next_event(
 def test_job_start_is_marked_before_the_post(monkeypatch, tmp_path):
     leg = types.SimpleNamespace(
         db="cal", base="http://gw", events=[], path=lambda name: tmp_path / name,
+        round=0, jobs=[],
         args=types.SimpleNamespace(job_cap=None),
         wait_for_queue=lambda cap: "drained", job_items=lambda model, tag: 1)
     leg.mark = lambda name, **detail: legs.Leg.mark(leg, name, **detail)

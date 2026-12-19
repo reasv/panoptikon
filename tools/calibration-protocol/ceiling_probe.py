@@ -227,6 +227,16 @@ def resolve_model(registry: Dict[str, Any], inference_id: str) -> Dict[str, Any]
     metadata = _deep_merge(group.get("metadata") or {}, entry.get("metadata") or {})
     cost = metadata.get("cost") or {}
     unit = cost.get("unit", "item")
+    aggregation = cost.get("aggregation", "count")
+    id_cost = (entry.get("metadata") or {}).get("cost") or {}
+    group_cost = (group.get("metadata") or {}).get("cost") or {}
+    # A grid replaces the group's whole grid. It cannot inherit across
+    # cost units or override the price of an ordinary padded batch.
+    tile_grid = None
+    if unit == "pixel" and aggregation == "sum":
+        tile_grid = id_cost.get("tile_grid")
+        if tile_grid is None and group_cost.get("unit") == unit:
+            tile_grid = group_cost.get("tile_grid")
     impl_class = config.pop("impl_class", None)
     if not impl_class:
         raise SystemExit(f"ceiling_probe: no impl_class for {inference_id}")
@@ -237,19 +247,12 @@ def resolve_model(registry: Dict[str, Any], inference_id: str) -> Dict[str, Any]
         "metadata": metadata,
         "cost": {
             "unit": unit,
-            "aggregation": cost.get("aggregation", "count"),
+            "aggregation": aggregation,
             "seed_units": cost.get("seed_units"),
             "epoch": cost.get("epoch"),
-            "canvas_pixels": _canvas_pixels(
-                (entry.get("metadata") or {}).get("cost") or {},
-                (group.get("metadata") or {}).get("cost") or {},
-                unit,
-            ),
-            "max_tokens": _max_tokens(
-                (entry.get("metadata") or {}).get("cost") or {},
-                (group.get("metadata") or {}).get("cost") or {},
-                unit,
-            ),
+            "canvas_pixels": _canvas_pixels(id_cost, group_cost, unit),
+            "tile_grid": tile_grid,
+            "max_tokens": _max_tokens(id_cost, group_cost, unit),
             "degraded": not cost,
         },
     }
@@ -309,15 +312,15 @@ def batch_pricer(
     """
     unit = cost["unit"]
     aggregation = cost["aggregation"]
-    canvas_pixels = packing.resolve_canvas_pixels(
-        {"canvas_pixels": cost.get("canvas_pixels")}, instance, unit
-    )
+    canvas_pixels = packing.resolve_canvas_pixels(cost, instance, unit)
     max_tokens = packing.resolve_max_tokens(
         {"max_tokens": cost.get("max_tokens")}, instance, unit
     )
 
     def price(inputs) -> int:  # noqa: ANN001
-        priced = packing.price_inputs(inputs, unit, canvas_pixels, max_tokens)
+        priced = packing.price_inputs(
+            inputs, unit, canvas_pixels, max_tokens, cost.get("tile_grid")
+        )
         return packing.batch_units(range(len(inputs)), priced, aggregation)
 
     return price, canvas_pixels, max_tokens
@@ -474,11 +477,11 @@ class Rocm:
                 f"sees {count} devices")
 
     def check_bdf(self, bdf: Optional[str]) -> None:
-        """Exits unless the loaded model is on the pinned GPU; `bdf` is
-        `memory.device_bdf()`, None when the worker cannot name a GPU."""
+        """Exits unless HIP device 0 of this process is the pinned GPU; `bdf`
+        is `memory.device_bdf()`, None when the worker cannot name a GPU."""
         if bdf != self.gpu.bdf:
             raise SystemExit(
-                f"ceiling_probe: {self._pin_text()}, but the model loaded on "
+                f"ceiling_probe: {self._pin_text()}, but HIP device 0 is "
                 f"{bdf or 'no GPU the worker can name'}")
 
 
@@ -914,8 +917,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         nvml_error = None if nvml is None else nvml.error
         nodes = rocm_sysfs.gpu_nodes()
         if nodes and not any(node["openable"] for node in nodes):
-            raise SystemExit("ceiling_probe: KFD lists a GPU but this process "
-                             "cannot open its render node")
+            raise SystemExit(
+                f"ceiling_probe: NVML has no GPU with index {device_index} "
+                f"(nvml error: {nvml_error}), and KFD lists a GPU but this "
+                f"process cannot open its render node")
         if os.path.isdir(rocm_sysfs.Roots().kfd):
             raise SystemExit(
                 f"ceiling_probe: neither NVML nor KFD has a GPU with index "
@@ -1331,7 +1336,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if floor_stopped:
             bisect["stopped_early"] = True
             high = max((step["items"] for step in bisect["trace"]), default=None)
-        bisect["low_items"] = low
+        # The largest size that ran whole; none when no size did.
+        bisect["low_items"] = low if bisect["largest_ok_items"] else None
         bisect["high_items"] = high
 
     if mps:
@@ -1388,7 +1394,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(text)
     if fit:
         print(
-            f"ceiling_probe: base(nvml)={base_nvml} MiB  "
+            f"ceiling_probe: base({'nvml' if backend == 'cuda' else 'own'})"
+            f"={base_nvml} MiB  "
             f"slope={fit['slope_mb_per_unit']:.6g} MiB/unit  "
             f"intercept={fit['intercept_mb']:.4g} MiB  "
             f"residual={fit['residual_mb']:.4g} MiB  n={fit['samples']}  "
