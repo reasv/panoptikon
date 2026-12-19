@@ -37,7 +37,7 @@ pub(super) struct ProducedVisuals {
     /// its original file. Only an image pass ever concludes this, and only in
     /// a backfill — a new item has nothing stored to drop.
     pub(super) drop_thumbnails: bool,
-    pub(super) blurhash_source: Option<DynamicImage>,
+    pub(super) blurhash_source: Option<ScanImage>,
     /// Kinds the pass concluded about with nothing to blame: the generator ran
     /// and this content genuinely has no such visual. Deliberately *not* set
     /// for images served from their original file — the served-directly
@@ -259,7 +259,7 @@ pub(super) fn generate_new_item_visuals(
     visuals.verdicts.extend(outro.verdict);
 
     let blurhash_span = timers.blurhash.start();
-    visuals.blurhash = blurhash_source.and_then(|image| compute_blurhash(&image).ok());
+    visuals.blurhash = blurhash_source.and_then(|image| compute_blurhash(&image.pixels).ok());
     drop(blurhash_span);
 
     Ok(visuals)
@@ -323,7 +323,7 @@ pub(super) fn build_new_item_renditions(
                     .map(|(idx, frame)| encode_generated_still(idx as i64, frame))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(VisualsError::frame)?;
-                out.blurhash_source = Some(grid);
+                out.blurhash_source = Some(ScanImage::thumbnail(grid));
             }
         } else {
             tracing::debug!(
@@ -352,7 +352,7 @@ pub(super) fn build_new_item_renditions(
         // read here off the decode's own dimensions rather than the index's
         // (they are the same numbers — the index records the *oriented*
         // geometry this decode produces).
-        let (width, height) = image.dimensions();
+        let (width, height) = image.pixels.dimensions();
         let work = ImageLadderWork {
             display: true,
             replace_tiers: true,
@@ -619,15 +619,16 @@ pub(super) fn build_image_renditions(
     path: &Path,
     mime_type: &str,
     file_size: u64,
-    image: DynamicImage,
+    mut source: ScanImage,
     work: ImageLadderWork,
 ) -> Result<(), FileProcessError> {
+    let image = &source.pixels;
     let (width, height) = image.dimensions();
     // R4, measured here and nowhere else: this is the one place in the scan
     // that holds an item's decoded pixels, and it is what the dispatcher
     // reads next scan instead of decoding again. The pass measures; the index
     // decides — see [`ImageLadderWork::transparency`].
-    let measured = Some(has_alpha_pixels(&image));
+    let measured = Some(has_alpha_pixels(image));
     out.transparency = measured;
     let transparency = work.transparency.or(measured);
     let grid_format = tier_format(transparency, work.formats);
@@ -636,7 +637,7 @@ pub(super) fn build_image_renditions(
         GridLadder::Static => {
             out.tiers = Some(encode_tiers(
                 0,
-                &image,
+                image,
                 &grid_plans(file_size, width, height),
                 grid_format,
                 transparency,
@@ -647,7 +648,7 @@ pub(super) fn build_image_renditions(
                 path,
                 mime_type,
                 file_size,
-                &image,
+                image,
                 work.rotation,
                 grid_format,
                 transparency,
@@ -668,7 +669,7 @@ pub(super) fn build_image_renditions(
         // nothing about it is produced, written or dropped. The original
         // decode is the blurhash source if one is even owed — which is what
         // the served-directly path uses anyway.
-        out.blurhash_source = Some(image);
+        out.blurhash_source = Some(source);
         return Ok(());
     }
     let plan = display_plan(
@@ -682,7 +683,7 @@ pub(super) fn build_image_renditions(
     );
     match plan {
         DisplayPlan::Thumbnail { plan, format } => {
-            let thumb = render(&image, &plan);
+            let thumb = render(image, &plan);
             let encoded = encode_image(0, &thumb, format, RenditionRung::Display, transparency)?;
             // The keep-the-original sentinel (§2 R2, and `crate::visual_tiers`'s
             // module docs): a rendition that is not comfortably smaller than
@@ -701,10 +702,9 @@ pub(super) fn build_image_renditions(
             // The rendition where one was really made, and the original where
             // the plan was the identity — the same picture either way, and no
             // copy of it.
-            out.blurhash_source = Some(match thumb {
-                Cow::Owned(thumb) => thumb,
-                Cow::Borrowed(_) => image,
-            });
+            if let Cow::Owned(thumb) = thumb {
+                source.pixels = thumb;
+            }
         }
         // Served from the original file, or — for an animated item over the
         // trigger — from a stored loop, which is a `thumbnail_tiers` row and
@@ -715,9 +715,9 @@ pub(super) fn build_image_renditions(
         // animated WebP used to be frozen into.
         DisplayPlan::Original | DisplayPlan::Loop { .. } => {
             out.drop_thumbnails = true;
-            out.blurhash_source = Some(image);
         }
     }
+    out.blurhash_source = Some(source);
     Ok(())
 }
 
@@ -960,7 +960,7 @@ pub(super) fn store_rendered_still(
     out.thumbnails
         .push(encode_generated_still(0, &image).map_err(VisualsError::thumbnail)?);
     out.tiers = Some(tiers_of_stored_thumbnails(&[(0, &image)]).map_err(VisualsError::thumbnail)?);
-    out.blurhash_source = Some(image);
+    out.blurhash_source = Some(ScanImage::thumbnail(image));
     Ok(())
 }
 
@@ -1633,7 +1633,7 @@ pub(super) fn generate_backfill_visuals(
     let mut measured_transparency: Option<bool> = None;
     let mut drop_thumbnails = false;
     let mut extracted_frames = Vec::new();
-    let mut blurhash_source: Option<DynamicImage> = None;
+    let mut blurhash_source: Option<ScanImage> = None;
     let mut verdicts = Vec::new();
 
     // Whether the thumbnail half already tried — and failed — to decode this
@@ -1790,6 +1790,7 @@ pub(super) fn generate_backfill_visuals(
             existing_thumb
                 .as_deref()
                 .and_then(|bytes| decode_image_bytes(bytes).ok())
+                .map(ScanImage::thumbnail)
         });
         let source = match source {
             Some(source) => Some(source),
@@ -1822,7 +1823,7 @@ pub(super) fn generate_backfill_visuals(
         };
         blurhash = source
             .as_ref()
-            .and_then(|image| compute_blurhash(image).ok());
+            .and_then(|image| compute_blurhash(&image.pixels).ok());
     }
     drop(blurhash_span);
 
@@ -1968,7 +1969,7 @@ pub(super) fn build_backfill_renditions(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(VisualsError::frame)?;
             }
-            out.blurhash_source = Some(grid);
+            out.blurhash_source = Some(ScanImage::thumbnail(grid));
         }
     } else if mime_type.starts_with("audio") {
         store_rendered_still(&mut out, get_audio_thumbnail(path, mime_type))?;
@@ -2242,7 +2243,7 @@ mod tests {
             Path::new("noise.png"),
             "image/png",
             file_size,
-            image,
+            ScanImage::thumbnail(image),
             ImageLadderWork {
                 display: true,
                 replace_tiers: true,
@@ -2302,7 +2303,7 @@ mod tests {
             &path,
             "image/gif",
             file_size,
-            &image,
+            &image.pixels,
             None,
             RenditionFormat::Jpeg,
             Some(false),

@@ -47,7 +47,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Child, Command},
     sync::{
-        Arc, Condvar, Mutex, OnceLock, RwLock,
+        Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -661,8 +661,11 @@ async fn execute_folder_scan(
     // files failed may be installed now, and the files waiting on it become
     // scannable again in this same run. Usually one indexed query returning
     // nothing.
+    // A missing browser otherwise causes a full PATH walk for every
+    // changed HTML file. Share this lookup across this scan's roots only.
+    let renderer = Arc::new(OnceLock::new());
     if !starting_points.is_empty()
-        && let Err(err) = heal_blocked_scan_errors(index_db).await
+        && let Err(err) = heal_blocked_scan_errors(index_db, Arc::clone(&renderer)).await
     {
         tracing::warn!(error = ?err, "failed to re-probe blocked scan failures");
     }
@@ -712,6 +715,7 @@ async fn execute_folder_scan(
             attempt_scan_id,
             &scan_time,
             options,
+            Arc::clone(&renderer),
         )
         .await?;
         totals.add(&stats);
@@ -776,9 +780,12 @@ async fn execute_folder_scan(
 /// expensive half, so splitting them would mean binding pdfium twice.
 ///
 /// Backend cache lifetime is backend-specific. In particular, HTML renderer
-/// absence is not cached, so installing a browser can clear its markers on the
-/// next scan without restarting the gateway.
-pub(crate) async fn heal_blocked_scan_errors(index_db: &str) -> ApiResult<()> {
+/// absence is remembered only for this scan. Installing a browser can
+/// clear its markers on the next scan without restarting the gateway.
+pub(crate) async fn heal_blocked_scan_errors(
+    index_db: &str,
+    renderer: Arc<OnceLock<bool>>,
+) -> ApiResult<()> {
     let waiting = {
         let mut conn = open_index_db_read_no_user_data(index_db).await?;
         let mut waiting = list_distinct_scan_blockers(&mut conn).await?;
@@ -794,10 +801,13 @@ pub(crate) async fn heal_blocked_scan_errors(index_db: &str) -> ApiResult<()> {
     }
     // Binding pdfium and spawning ffmpeg both block; the probes run off the
     // async runtime.
-    let present = tokio::task::spawn_blocking(move || {
+    let present = crate::heap::spawn_blocking(move || {
         waiting
             .into_iter()
-            .filter(|blocker| probe_blocker(*blocker))
+            .filter(|blocker| match blocker {
+                Blocker::HtmlRenderer => *renderer.get_or_init(|| probe_blocker(*blocker)),
+                _ => probe_blocker(*blocker),
+            })
             .collect::<Vec<_>>()
     })
     .await
@@ -1146,6 +1156,7 @@ enum TaskOutcome {
 
 struct ScanContext {
     index_db: String,
+    renderer: Arc<OnceLock<bool>>,
     scan_id: i64,
     /// The attempt token for every `visual_attempts` and `scan_errors` write
     /// of this *run*, which is the first root's scan id — see
@@ -1218,6 +1229,7 @@ async fn scan_single_folder(
     attempt_scan_id: i64,
     scan_time: &str,
     options: ScanOptions,
+    renderer: Arc<OnceLock<bool>>,
 ) -> ApiResult<FolderStats> {
     let allowed_extensions = build_extension_set(config);
     let mut conn = open_index_db_read(index_db, user_data_db).await?;
@@ -1234,6 +1246,7 @@ async fn scan_single_folder(
     }
     let mut ctx = ScanContext {
         index_db: index_db.to_string(),
+        renderer,
         scan_id,
         attempt_scan_id,
         scan_time: scan_time.to_string(),
@@ -1579,7 +1592,11 @@ impl ScanContext {
             self.stats.errors += 1;
             return Ok(());
         }
-        if let Err(error) = require_html_renderer_for_indexing(&mime_type) {
+        if let Err(error) =
+            require_html_renderer_for_indexing_with(&mime_type, &self.renderer, || {
+                html_renderer().is_some()
+            })
+        {
             self.fail_file(FailedFile {
                 path,
                 error,
@@ -2887,7 +2904,7 @@ impl ScanContext {
             let outer_path = path.clone();
             let outer_sha256 = sha256.clone();
             let outer_mime = mime_type.clone();
-            let joined = tokio::task::spawn_blocking(move || {
+            let joined = crate::heap::spawn_blocking(move || {
                 generate_backfill_visuals(&path, &mime_type, sha256, work, &timers)
             })
             .await;
@@ -3451,7 +3468,7 @@ impl ScanContext {
         let handle = self.tasks.spawn(async move {
             let _permit = permit;
             let hash_path = path.clone();
-            let joined = tokio::task::spawn_blocking(move || {
+            let joined = crate::heap::spawn_blocking(move || {
                 let _span = hash_timer.start();
                 calculate_hashes(&hash_path)
             })
@@ -3519,7 +3536,7 @@ impl ScanContext {
         let handle = self.tasks.spawn(async move {
             let _permit = permit;
             let outer_path = path.clone();
-            let joined = tokio::task::spawn_blocking(move || {
+            let joined = crate::heap::spawn_blocking(move || {
                 prepare_new_item(
                     path,
                     last_modified,
@@ -3633,10 +3650,6 @@ fn prepare_new_item(
         &metadata,
     ) {
         return failed(path, FileProcessError::Filtered);
-    }
-
-    if let Err(error) = require_html_renderer_for_indexing(&mime_type) {
-        return failed(path, error);
     }
 
     // The outro probe runs inside this call, before the generation it clamps
@@ -4423,7 +4436,11 @@ pub(crate) fn process_file(
     ) {
         return Err(FileProcessError::Filtered);
     }
-    require_html_renderer_for_indexing(&mime_type)?;
+    // A watcher can run indefinitely. Do not retain a missing browser
+    // between independent file events in the same watching session.
+    require_html_renderer_for_indexing_with(&mime_type, &OnceLock::new(), || {
+        html_renderer().is_some()
+    })?;
 
     let hash_span = timers.hashing.start();
     let (md5, sha256, real_size) =
@@ -4455,7 +4472,6 @@ pub(crate) fn process_file(
     ) {
         return Err(FileProcessError::Filtered);
     }
-    require_html_renderer_for_indexing(&mime_type)?;
 
     // The probe runs inside this call, before the generation it clamps,
     // exactly as in `prepare_new_item`.
@@ -4692,6 +4708,40 @@ fn open_image_staged(
     reader.decode().map_err(|err| (ImageStage::Decode, err))
 }
 
+/// Share one eighth of host or cgroup RAM (at most 4 GiB) across all
+/// original-image decodes in full scans, backfills and continuous watches.
+/// The same sizing as the process-wide predict body budget, independently
+/// held. The per-image allocation ceiling still applies to every decode.
+static SCAN_IMAGE_BYTES: LazyLock<BlockingSemaphore> = LazyLock::new(|| {
+    BlockingSemaphore::new(4 * crate::inferio::dispatch::max_window_bytes() as u64)
+});
+
+fn scan_image_bytes((width, height): (u32, u32), decoded_bytes: u64) -> u64 {
+    // Allow a second raster for orientation or resizing. Price even
+    // grayscale and RGB as RGBA8 to leave room for conversion and the
+    // resampler's scratch buffer. This is a working-set estimate.
+    let rgba = (u64::from(width) * u64::from(height)).saturating_mul(4);
+    decoded_bytes.max(rgba).saturating_mul(2)
+}
+
+/// Keep the reservation with the pixels through the last consumer, which
+/// may be the blurhash after a thumbnail or poster pass. A failed pass
+/// drops both before the blurhash fallback can try the original again.
+struct ScanImage {
+    pixels: DynamicImage,
+    _permit: Option<BlockingSemaphoreGuard<'static>>,
+}
+
+impl ScanImage {
+    /// Generated or stored thumbnails do not open an original image.
+    fn thumbnail(pixels: DynamicImage) -> Self {
+        Self {
+            pixels,
+            _permit: None,
+        }
+    }
+}
+
 /// [`open_image_staged`] plus the orientation its header asks for — the
 /// picture, rather than the pixels as stored
 /// (docs/display-dimensions-design.md §1.1).
@@ -4701,31 +4751,67 @@ fn open_image_staged(
 /// and drops the EXIF, so a stored thumbnail that skipped this step is
 /// sideways forever, against an original the browser paints upright and
 /// against its own item's dimensions.
-///
-/// The orientation comes from a second, header-only pass rather than from the
-/// decode itself: [`image::ImageReader::decode`] performs the allocation-cap
-/// reservation this codebase classifies `resource` failures by, and there is
-/// no way to keep that while holding the decoder. A header read next to a full
-/// decode costs nothing.
-///
-/// A failed orientation read never fails the decode. The pixels are good; the
-/// worst case is the picture this build already produced before orientation
-/// was read at all.
 fn open_image_oriented(
     path: impl AsRef<Path>,
-) -> Result<DynamicImage, (ImageStage, image::ImageError)> {
-    let path = path.as_ref();
-    let mut image = open_image_staged(path)?;
-    match image_header_geometry(path) {
-        Ok((_, orientation)) => image.apply_orientation(orientation),
-        Err((stage, err)) => tracing::debug!(
-            error = %err,
-            stage = ?stage,
-            path = %path.display(),
-            "decoded an image but could not read its orientation"
-        ),
+) -> Result<ScanImage, (ImageStage, image::ImageError)> {
+    open_scan_image(path.as_ref(), &SCAN_IMAGE_BYTES, decode_limits())
+}
+
+fn open_scan_image(
+    path: &Path,
+    budget: &'static BlockingSemaphore,
+    mut limits: image::Limits,
+) -> Result<ScanImage, (ImageStage, image::ImageError)> {
+    use std::io::Seek;
+
+    let open_error = |err| (ImageStage::Open, image::ImageError::IoError(err));
+    let decode_error = |err| (ImageStage::Decode, err);
+    // Keep the file open across admission so replacing the path cannot
+    // switch the file. Sniff each pass with the same extension fallback
+    // as ImageReader::open(path).with_guessed_format().
+    let file = fs::File::open(path).map_err(open_error)?;
+    let read_decoder = |limits| {
+        let mut reader = image::ImageReader::new(io::BufReader::new(&file))
+            .with_guessed_format()
+            .map_err(open_error)?;
+        if reader.format().is_none() {
+            reader.set_format(image::ImageFormat::from_path(path).map_err(decode_error)?);
+        }
+        reader.limits(limits);
+        reader.into_decoder().map_err(decode_error)
+    };
+
+    // Some decoders retain the entire compressed file. Drop the probe
+    // before waiting, taking the full budget if the default limits or
+    // another header error prevent an estimate.
+    let estimate = read_decoder(image::Limits::default()).map_or(u64::MAX, |decoder| {
+        scan_image_bytes(decoder.dimensions(), decoder.total_bytes())
+    });
+    let permit = budget.acquire(estimate);
+    (&file).rewind().map_err(open_error)?;
+    let mut decoder = read_decoder(limits.clone())?;
+    // In-place writes can change even an open file. Check the decoder
+    // that will allocate the pixels. A stale reservation is transient,
+    // so leave no failure marker and let the next scan try again.
+    let charge = scan_image_bytes(decoder.dimensions(), decoder.total_bytes());
+    if charge.min(budget.capacity) > permit.amount {
+        return Err(open_error(io::Error::other(
+            "image grew while waiting to decode",
+        )));
     }
-    Ok(image)
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    // Mirror ImageReader::decode. into_decoder applies the initial limits
+    // (including PNG's constructor limit) but does not reserve the output.
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(decode_error)?;
+    decoder.set_limits(limits).map_err(decode_error)?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+    image.apply_orientation(orientation);
+    Ok(ScanImage {
+        pixels: image,
+        _permit: Some(permit),
+    })
 }
 
 /// In-memory counterpart of [`open_image`]: content-sniffed, same ceiling.
@@ -5000,7 +5086,7 @@ pub(crate) fn probe_blocker(blocker: crate::api_error::Blocker) -> bool {
     match blocker {
         crate::api_error::Blocker::Pdfium => pdfium().is_some(),
         crate::api_error::Blocker::HtmlRenderer => html_renderer().is_some(),
-        crate::api_error::Blocker::Ffmpeg => crate::media_tools::ffmpeg_available(),
+        crate::api_error::Blocker::Ffmpeg => crate::media_tools::ffmpeg_heal_probe(),
     }
 }
 
@@ -5054,15 +5140,12 @@ fn html_renderer() -> Option<PathBuf> {
     None
 }
 
-fn require_html_renderer_for_indexing(mime_type: &str) -> Result<(), FileProcessError> {
-    require_html_renderer_for_indexing_with(mime_type, || html_renderer().is_some())
-}
-
 fn require_html_renderer_for_indexing_with(
     mime_type: &str,
+    renderer: &OnceLock<bool>,
     renderer_available: impl FnOnce() -> bool,
 ) -> Result<(), FileProcessError> {
-    if !mime_type.starts_with("text/html") || renderer_available() {
+    if !mime_type.starts_with("text/html") || *renderer.get_or_init(renderer_available) {
         return Ok(());
     }
     Err(FileProcessError::Classified(ScanFailure {
@@ -5105,50 +5188,78 @@ fn html_file_url(path: &Path) -> Option<String> {
 /// many renders run at once, independent of the scan semaphore.
 static BROWSER_SLOTS: BlockingSemaphore = BlockingSemaphore::new(2);
 
-/// A minimal counting semaphore usable from spawn_blocking threads, where the
-/// tokio async semaphore cannot be awaited.
+/// Weighted admission on the blocking scan workers. Take a ticket before
+/// waiting so a stream of small images cannot starve a large one. An item
+/// above capacity takes the whole budget in one operation and runs alone.
 struct BlockingSemaphore {
-    permits: Mutex<usize>,
+    capacity: u64,
+    state: Mutex<BlockingPermits>,
     available: Condvar,
 }
 
+struct BlockingPermits {
+    free: u64,
+    next: u64,
+    serving: u64,
+}
+
 impl BlockingSemaphore {
-    const fn new(permits: usize) -> Self {
+    const fn new(capacity: u64) -> Self {
         Self {
-            permits: Mutex::new(permits),
+            capacity,
+            state: Mutex::new(BlockingPermits {
+                free: capacity,
+                next: 0,
+                serving: 0,
+            }),
             available: Condvar::new(),
         }
     }
 
-    fn acquire(&self) -> BlockingSemaphoreGuard<'_> {
-        let mut permits = self
-            .permits
+    fn acquire(&self, requested: u64) -> BlockingSemaphoreGuard<'_> {
+        let amount = requested.clamp(1, self.capacity);
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *permits == 0 {
-            permits = self
+        let ticket = state.next;
+        state.next = state.next.wrapping_add(1);
+        while state.serving != ticket || state.free < amount {
+            state = self
                 .available
-                .wait(permits)
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *permits -= 1;
-        BlockingSemaphoreGuard { semaphore: self }
+        state.free -= amount;
+        state.serving = state.serving.wrapping_add(1);
+        // The next waiter might fit alongside this one. A condition
+        // variable's notify_one could choose the wrong ticket.
+        if state.free > 0 && state.serving != state.next {
+            self.available.notify_all();
+        }
+        BlockingSemaphoreGuard {
+            semaphore: self,
+            amount,
+        }
     }
 }
 
 struct BlockingSemaphoreGuard<'a> {
     semaphore: &'a BlockingSemaphore,
+    amount: u64,
 }
 
 impl Drop for BlockingSemaphoreGuard<'_> {
     fn drop(&mut self) {
-        let mut permits = self
+        let mut state = self
             .semaphore
-            .permits
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *permits += 1;
-        self.semaphore.available.notify_one();
+        state.free += self.amount;
+        if state.serving != state.next {
+            self.semaphore.available.notify_all();
+        }
     }
 }
 
@@ -5189,7 +5300,7 @@ pub(crate) fn render_html_screenshot_classified(
     let url = html_file_url(path).ok_or_else(|| {
         HtmlRenderError::Io(format!("failed to build a file URL for {}", path.display()))
     })?;
-    let _slot = BROWSER_SLOTS.acquire();
+    let _slot = BROWSER_SLOTS.acquire(1);
     let temp_dir = temp_dir_path();
     // The browser resolves its path arguments itself, so they must not
     // depend on the inherited working directory.
@@ -5245,7 +5356,6 @@ fn run_html_screenshot(
         .arg("--hide-scrollbars")
         .arg("--proxy-server=127.0.0.1:0")
         .arg("--proxy-bypass-list=<-loopback>")
-        .arg("--default-background-color=FFFFFFFF")
         .arg("--remote-debugging-address=127.0.0.1")
         .arg("--remote-debugging-port=0")
         .arg(format!("--user-data-dir={}", profile_dir.display()));
@@ -5423,6 +5533,16 @@ fn capture_html_over_devtools(
             "deviceScaleFactor": 1,
             "mobile": false
         }),
+        Some(&session_id),
+        deadline,
+    )?;
+    // White under a transparent page. Not --default-background-color: with
+    // it, Google Chrome 152 and Chrome for Testing 159 drop the page target.
+    devtools_command(
+        &mut socket,
+        &mut next_id,
+        "Emulation.setDefaultBackgroundColorOverride",
+        serde_json::json!({ "color": { "r": 255, "g": 255, "b": 255, "a": 1 } }),
         Some(&session_id),
         deadline,
     )?;
@@ -6673,9 +6793,17 @@ mod tests {
 
     #[test]
     fn html_indexing_requires_a_renderer_but_other_types_do_not() {
-        assert!(require_html_renderer_for_indexing_with("text/html", || true).is_ok());
-
-        let error = require_html_renderer_for_indexing_with("text/html", || false).unwrap_err();
+        let scan = OnceLock::new();
+        let error =
+            require_html_renderer_for_indexing_with("text/html", &scan, || false).unwrap_err();
+        for _ in 0..100 {
+            require_html_renderer_for_indexing_with("text/html", &scan, || {
+                panic!("duplicate probe")
+            })
+            .unwrap_err();
+        }
+        let next_scan = OnceLock::new();
+        assert!(require_html_renderer_for_indexing_with("text/html", &next_scan, || true).is_ok());
         let failure = error.classified().expect("missing renderer is persistent");
         assert_eq!(failure.stage, STAGE_METADATA);
         assert_eq!(failure.kind.blocker(), Some(Blocker::HtmlRenderer));
@@ -6687,8 +6815,10 @@ mod tests {
     fn non_html_files_never_look_up_a_renderer() {
         for mime in ["image/png", "text/plain", "video/mp4"] {
             assert!(
-                require_html_renderer_for_indexing_with(mime, || panic!("looked up for {mime}"))
-                    .is_ok()
+                require_html_renderer_for_indexing_with(mime, &OnceLock::new(), || panic!(
+                    "looked up for {mime}"
+                ))
+                .is_ok()
             );
         }
     }
@@ -11881,6 +12011,7 @@ VALUES (?1, 'loop', 'image/gif', ?2, 'failed', 2, 2, '2026-01-01', '2026-01-01')
             produced.nothing.is_empty() && produced.thumbnails.is_empty(),
             "the served-directly predicate is the cache for these"
         );
+        drop(produced);
 
         // And an image that does get a thumbnail concludes nothing at all.
         // 27 MB uncompressed, past the display rule's byte bound.
@@ -12162,10 +12293,253 @@ VALUES (?1, 'loop', 'image/gif', ?2, 'failed', 2, 2, '2026-01-01', '2026-01-01')
 
         let oriented = open_image_oriented(&rotated).expect("the fixture decodes");
         assert_eq!(
-            oriented.dimensions(),
+            oriented.pixels.dimensions(),
             (32, 64),
             "every visuals decode must agree with the indexed dimensions"
         );
+    }
+
+    // Price real workloads without allocating their rasters, including
+    // extreme dimensions that must saturate instead of wrapping.
+    #[test]
+    fn scan_image_budget_prices_decoded_pixels_and_a_second_raster() {
+        let charge = |width: u32, height: u32, bytes_per_pixel: u64| {
+            scan_image_bytes(
+                (width, height),
+                (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
+            )
+        };
+        // The gateway pressure corpus at a 9 GiB cgroup limit. No large
+        // allocation required. Even the RGB8 originals must run alone.
+        let capacity = 4 * 288 * 1024 * 1024;
+        for bytes in [
+            charge(12900, 12900, 3),
+            charge(11930, 11930, 8),
+            charge(40000, 4000, 8),
+        ] {
+            assert!(bytes > capacity);
+        }
+        assert_eq!(charge(64, 64, 3), 64 * 64 * 8);
+        assert_eq!(charge(64, 64, 8), 64 * 64 * 16);
+        assert_eq!(charge(u32::MAX, u32::MAX, 16), u64::MAX);
+    }
+
+    fn wait_for_scan_ticket(budget: &BlockingSemaphore, ticket: u64) {
+        // Wait for this worker to take its ticket, independent of OS
+        // scheduling. Neither elapsed time nor a sleep decides order.
+        let until = Instant::now() + Duration::from_secs(10);
+        while budget.state.lock().unwrap().next <= ticket {
+            assert!(Instant::now() < until, "scan worker did not queue");
+            std::thread::yield_now();
+        }
+    }
+
+    fn change_queued_image(
+        path: &Path,
+        budget: &'static BlockingSemaphore,
+        change: impl FnOnce(),
+    ) -> Result<ScanImage, (ImageStage, image::ImageError)> {
+        let hold = budget.acquire(budget.capacity);
+        let ticket = budget.state.lock().unwrap().next;
+        let path = path.to_owned();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            send.send(open_scan_image(&path, budget, image::Limits::default()))
+                .unwrap();
+        });
+        wait_for_scan_ticket(budget, ticket);
+        change();
+        drop(hold);
+        let result = receive.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+        result
+    }
+
+    // A replacement path must not put a 4096-byte raster estimate behind
+    // the original's 512-byte permit. The replacement runs alone next time.
+    #[test]
+    fn scan_image_budget_keeps_the_open_file_across_path_replacement() {
+        static BUDGET: BlockingSemaphore = BlockingSemaphore::new(1024);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.png");
+        let replacement = dir.path().join("replacement.png");
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(16, 16)
+            .save(&replacement)
+            .unwrap();
+        let original = change_queued_image(&path, &BUDGET, || {
+            fs::rename(&path, dir.path().join("original.png")).unwrap();
+            fs::rename(&replacement, &path).unwrap();
+        })
+        .unwrap();
+        assert_eq!(original.pixels.dimensions(), (8, 8));
+        assert_eq!(original.pixels.color(), image::ColorType::Rgb8);
+        assert_eq!(BUDGET.state.lock().unwrap().free, 512);
+        drop(original);
+        let next = open_scan_image(&path, &BUDGET, image::Limits::default()).unwrap();
+        assert_eq!(next.pixels.dimensions(), (16, 16));
+        assert_eq!(next.pixels.color(), image::ColorType::Rgba16);
+        assert_eq!(BUDGET.state.lock().unwrap().free, 0);
+        drop(next);
+        assert_eq!(BUDGET.state.lock().unwrap().free, BUDGET.capacity);
+    }
+
+    // Rewriting the same file can invalidate the estimate despite a stable
+    // handle. Refuse the new raster transiently and release all credit.
+    #[test]
+    fn scan_image_budget_treats_in_place_growth_while_queued_as_transient() {
+        static BUDGET: BlockingSemaphore = BlockingSemaphore::new(1024);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.png");
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        let (stage, err) = change_queued_image(&path, &BUDGET, || {
+            image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(16, 16)
+                .save(&path)
+                .unwrap();
+        })
+        .err()
+        .expect("a 512-byte permit cannot cover the rewritten image");
+        assert_eq!(stage, ImageStage::Open);
+        let failure = FileProcessError::visuals_from_image_error(stage, err);
+        assert!(matches!(failure, FileProcessError::Io(_)));
+        assert_eq!(BUDGET.state.lock().unwrap().free, BUDGET.capacity);
+    }
+
+    // Equal-size edits can still change orientation. The actual decoder
+    // must supply the EXIF turn even with a misleading file extension.
+    #[test]
+    fn scan_image_budget_reads_orientation_from_the_admitted_decoder() {
+        static BUDGET: BlockingSemaphore = BlockingSemaphore::new(1024);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.png");
+        fs::write(&path, jpeg_with_exif_orientation(8, 4, 1)).unwrap();
+        let image = change_queued_image(&path, &BUDGET, || {
+            fs::write(&path, jpeg_with_exif_orientation(8, 4, 6)).unwrap();
+        })
+        .unwrap();
+        assert_eq!(image.pixels.dimensions(), (4, 8));
+        assert_eq!(BUDGET.state.lock().unwrap().free, 768);
+    }
+
+    // TGA has no sniffable signature. Its extension must still select
+    // the decoder, and an unreadable image must still fail at Decode.
+    #[test]
+    fn scan_image_budget_preserves_extension_fallback_and_decode_failure() {
+        static BUDGET: BlockingSemaphore = BlockingSemaphore::new(1024);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.tga");
+        image::RgbImage::new(8, 4).save(&path).unwrap();
+        let image = open_scan_image(&path, &BUDGET, image::Limits::default()).unwrap();
+        assert_eq!(image.pixels.dimensions(), (8, 4));
+        assert_eq!(BUDGET.state.lock().unwrap().free, 768);
+        drop(image);
+        fs::write(&path, b"").unwrap();
+        let (stage, _) = open_scan_image(&path, &BUDGET, image::Limits::default())
+            .err()
+            .expect("an empty file cannot decode");
+        assert_eq!(stage, ImageStage::Decode);
+        assert_eq!(BUDGET.state.lock().unwrap().free, BUDGET.capacity);
+    }
+
+    // Three scan workers, one process-wide budget. The channel hands
+    // the live pixels back to this test so it controls the release order.
+    #[test]
+    fn scan_image_budget_shares_small_decodes_and_admits_an_oversized_waiter_in_order() {
+        static BUDGET: BlockingSemaphore = BlockingSemaphore::new(1024);
+        let dir = tempfile::TempDir::new().unwrap();
+        let small = dir.path().join("small.png");
+        let large = dir.path().join("large.png");
+        image::RgbImage::new(8, 8).save(&small).unwrap();
+        image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(16, 16)
+            .save(&large)
+            .unwrap();
+        let free = || BUDGET.state.lock().unwrap().free;
+        let first = open_scan_image(&small, &BUDGET, image::Limits::default()).unwrap();
+        assert_eq!(free(), 512);
+        let other = open_scan_image(&small, &BUDGET, image::Limits::default()).unwrap();
+        assert_eq!(free(), 0);
+        drop(other);
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let queue = |path: PathBuf, ticket: u64| {
+            let send = send.clone();
+            let worker = std::thread::spawn(move || {
+                let image = open_scan_image(&path, &BUDGET, image::Limits::default()).unwrap();
+                send.send((ticket, image)).unwrap();
+            });
+            wait_for_scan_ticket(&BUDGET, ticket);
+            worker
+        };
+        let oversized = queue(large, 2);
+        let later = queue(small, 3);
+        assert_eq!(free(), 512, "the later small image cannot jump the queue");
+        drop(first);
+        let (ticket, image) = receive.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            scan_image_bytes(
+                image.pixels.dimensions(),
+                image.pixels.as_bytes().len() as u64
+            ),
+            4096
+        );
+        assert_eq!(ticket, 2);
+        assert_eq!(free(), 0);
+        drop(image);
+        let (ticket, image) = receive.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(ticket, 3);
+        assert_eq!(free(), 512);
+        drop(image);
+        oversized.join().unwrap();
+        later.join().unwrap();
+        assert_eq!(free(), BUDGET.capacity);
+    }
+
+    // The per-image limit must still reject an oversized output buffer.
+    // Success holds the reservation until the blurhash source drops.
+    #[test]
+    fn scan_image_budget_preserves_the_decode_limit_and_follows_the_blurhash_source() {
+        static BUDGET: BlockingSemaphore = BlockingSemaphore::new(1024);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.bmp");
+        image::RgbImage::new(16, 16).save(&path).unwrap();
+        let mut limits = image::Limits::no_limits();
+        limits.max_alloc = Some(16 * 16 * 3 - 1);
+        let (stage, err) = open_scan_image(&path, &BUDGET, limits)
+            .err()
+            .expect("an exclusive reservation never bypasses the per-image ceiling");
+        assert_eq!(stage, ImageStage::Decode);
+        assert!(matches!(err, image::ImageError::Limits(_)));
+        let free = || BUDGET.state.lock().unwrap().free;
+        assert_eq!(
+            free(),
+            BUDGET.capacity,
+            "a failed decode returns its credit"
+        );
+
+        let image = open_scan_image(&path, &BUDGET, image::Limits::default()).unwrap();
+        let mut out = ProducedVisuals::default();
+        build_image_renditions(
+            &mut out,
+            &path,
+            "image/bmp",
+            fs::metadata(&path).unwrap().len(),
+            image,
+            ImageLadderWork {
+                display: true,
+                replace_tiers: false,
+                tiers: GridLadder::Nothing,
+                rotation: None,
+                formats: FormatPolicy::default(),
+                transparency: None,
+                reusable_loops: Vec::new(),
+            },
+        )
+        .unwrap();
+        let source = out.blurhash_source.unwrap();
+        assert_eq!(free(), 0, "the original pixels outlive the rendition pass");
+        compute_blurhash(&source.pixels).unwrap();
+        drop(source);
+        assert_eq!(free(), BUDGET.capacity);
     }
 
     // The eight EXIF cases collapsed onto the four turns `items.rotation`
@@ -13654,6 +14028,36 @@ VALUES (?1, 'loop', 'image/gif', ?2, 'failed', 2, 2, '2026-01-01', '2026-01-01')
         assert!(
             pixel.0[0] > 200 && pixel.0[1] < 50 && pixel.0[2] < 50,
             "the screenshot must contain the rendered red page, got {pixel:?}"
+        );
+    }
+
+    // A page with no background renders on white, and a half-transparent box
+    // is blended over white: not over black, and not left transparent.
+    #[test]
+    fn render_html_screenshot_paints_a_transparent_page_on_white() {
+        if html_renderer().is_none() {
+            eprintln!("no headless browser available, skipping");
+            return;
+        }
+        let test_env = test_data_dir();
+        let path = test_env.path().join("transparent.html");
+        fs::write(
+            &path,
+            "<html style=\"background:transparent\"><body style=\"margin:0\">\
+             <div style=\"position:absolute;left:400px;top:100px;width:200px;\
+             height:200px;background:rgba(0,0,255,0.5)\"></div></body></html>",
+        )
+        .unwrap();
+
+        let shot = render_html_screenshot_classified(&path)
+            .expect("screenshot should render")
+            .to_rgba8();
+        assert_eq!(shot.get_pixel(10, 10).0, [255, 255, 255, 255]);
+        let [r, g, b, a] = shot.get_pixel(500, 200).0;
+        assert!(
+            (120..=135).contains(&r) && (120..=135).contains(&g) && b == 255 && a == 255,
+            "half-transparent blue over white is about (127, 127, 255), got {:?}",
+            [r, g, b, a]
         );
     }
 }

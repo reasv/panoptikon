@@ -526,7 +526,9 @@ fn background_fraction(frame: &[u8], median: &[f64; 3]) -> f64 {
         return 0.0;
     }
     let near = frame
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|pixel| {
             (0..3)
                 .map(|channel| (f64::from(pixel[channel]) - median[channel]).abs())
@@ -553,7 +555,7 @@ fn ink_row_fraction(frame: &[u8]) -> f64 {
     let inked = frame
         .chunks_exact(row_len)
         .filter(|row| {
-            row.chunks_exact(3).any(|pixel| {
+            row.as_chunks::<3>().0.iter().any(|pixel| {
                 (0..3)
                     .map(|channel| (i32::from(pixel[channel]) - i32::from(CARD_BG[channel])).abs())
                     .max()

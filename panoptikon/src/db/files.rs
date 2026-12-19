@@ -31,7 +31,7 @@ pub(crate) struct ItemScanMeta {
     pub subtitle_tracks: Option<i64>,
     /// `items.video_codec`, sentinels included — see the migration
     /// `20260809120000_item_codecs.sql` and
-    /// [`crate::jobs::files::media_codecs`], which is the only thing that
+    /// `jobs::files::media_codecs`, which is the only thing that
     /// builds either of these.
     pub video_codec: Option<String>,
     /// `items.audio_codec`: the first audio stream's codec name, or `None`

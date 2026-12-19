@@ -529,13 +529,14 @@ fn media_type_tag(media_type: &str) -> &str {
 /// rendition to — the 100 MP class, anything past the byte bound — is served
 /// from its original file until the backfill writes one, and calling *that*
 /// immutable pins the heavyweight original for a year on precisely the items
-/// the rule exists to shrink. So `display` is final iff [`display_plan`] says
+/// the rule exists to shrink. So `display` is final iff [`display_shape`] says
 /// the original is what serves; for everything else it revalidates until the
 /// rendition lands, at which point the response is a stored-rendition hit and
 /// immutable again.
 ///
 /// Answered from the indexed dimensions alone, and by the *same* pure
-/// functions the scan's dispatcher and generator use ([`display_plan`] and
+/// functions the scan's dispatcher and generator use ([`display_shape`],
+/// which [`crate::visual_tiers::display_plan`] wraps, and
 /// [`grid_serves_original`]), so the endpoint can never disagree with what
 /// was stored. Anything it cannot decide takes the revalidating branch.
 fn tier_fall_up_is_final(item: &ItemRecord, size: ThumbnailTier) -> bool {

@@ -1213,6 +1213,48 @@ mod tests {
         );
     }
 
+    /// A cache folder SQLite opens but the server may not write in is a
+    /// warning, not a failure: the open warns once, and what is already
+    /// cached is still served.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_cache_folder_warns_and_still_serves_hits() {
+        use crate::ownership::tests::READ_ONLY;
+        // Its own runtime on this thread, because both the capture and the
+        // read-only switch are thread-local.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let dir = own.path().join("cache");
+        let committed = runtime.block_on(async {
+            let cache = TranscodeCache::open(dir.clone(), 64, 1024).await.unwrap();
+            let committed = commit(&cache, "kept", b"0123456789").await;
+            cache.pool.close().await;
+            committed
+        });
+
+        READ_ONLY.set(true);
+        assert!(
+            crate::ownership::database_problem(&dir, DB_FILE_NAME).is_some(),
+            "a read-only filesystem is a problem"
+        );
+        let (logs, capture) = crate::test_utils::LogCounts::capture();
+        let reopened = runtime.block_on(TranscodeCache::open(dir.clone(), 64, 1024));
+        drop(capture);
+        READ_ONLY.set(false);
+
+        let cache = reopened.expect("a folder SQLite can open is no error");
+        let target = "panoptikon::media_tools::transcode::cache";
+        assert_eq!(logs.at(tracing::Level::WARN, target), 1, "one warning");
+        let hit = runtime
+            .block_on(cache.lookup("kept"))
+            .expect("what was cached is still served");
+        assert_eq!((hit.path, hit.sha256), (committed.path, committed.sha256));
+        runtime.block_on(cache.pool.close());
+    }
+
     /// Writes `bytes` into `temp` and commits it under `key`, carrying the
     /// name a download of it would use.
     async fn commit_named(

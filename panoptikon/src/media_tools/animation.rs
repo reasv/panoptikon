@@ -292,7 +292,11 @@ fn parse_avif(bytes: &[u8]) -> Option<f64> {
                 // compatible brand: `avis` anywhere in that list is the
                 // sequence claim.
                 has_avis = &body[..4] == b"avis"
-                    || body[8..].chunks_exact(4).any(|brand| brand == b"avis");
+                    || body[8..]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|brand| brand == b"avis");
             }
             b"moov" => seconds = mvhd_seconds(body),
             _ => {}
