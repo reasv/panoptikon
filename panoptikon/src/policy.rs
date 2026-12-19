@@ -21,6 +21,7 @@ use crate::config::{
     DbPolicy, MAX_DB_NAME_LEN, MAX_USERNAME_LEN, PolicyConfig, RuleConfig, Settings,
     is_safe_identifier,
 };
+use crate::log_throttle::LogThrottle;
 use crate::policy_token::{POLICY_TOKEN_HEADER, TokenKey};
 
 const USERNAME_HASH_LEN: usize = 32;
@@ -36,6 +37,7 @@ pub(crate) struct ListenerEndpoint(pub(crate) Arc<str>);
 pub struct PolicyLayer {
     settings: Arc<Settings>,
     token_key: Arc<TokenKey>,
+    denied: LogThrottle,
 }
 
 impl PolicyLayer {
@@ -43,6 +45,7 @@ impl PolicyLayer {
         Self {
             settings,
             token_key,
+            denied: LogThrottle::new("request denied: policy", tracing::Level::WARN),
         }
     }
 }
@@ -52,6 +55,9 @@ pub struct PolicyService<S> {
     inner: S,
     settings: Arc<Settings>,
     token_key: Arc<TokenKey>,
+    /// One WARN per reason and host per window: a client retrying a denied
+    /// request would otherwise log one line per attempt.
+    denied: LogThrottle,
 }
 
 impl<S> Layer<S> for PolicyLayer {
@@ -62,6 +68,7 @@ impl<S> Layer<S> for PolicyLayer {
             inner,
             settings: Arc::clone(&self.settings),
             token_key: Arc::clone(&self.token_key),
+            denied: self.denied.clone(),
         }
     }
 }
@@ -85,19 +92,15 @@ where
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
         let settings = Arc::clone(&self.settings);
         let token_key = Arc::clone(&self.token_key);
+        let denied = self.denied.clone();
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
             let decision = match apply_policy(&mut req, &settings, &token_key) {
                 Ok(decision) => decision,
                 Err(err) => {
-                    tracing::warn!(
-                        method = %req.method(),
-                        path = %req.uri().path(),
-                        reason = err.reason,
-                        "request denied: policy"
-                    );
-                    return Ok(err.status.into_response());
+                    log_denial(&denied, &req, &settings, &err);
+                    return Ok(err.into_response());
                 }
             };
 
@@ -203,6 +206,82 @@ pub(crate) struct EnforcementError {
     pub(crate) reason: &'static str,
 }
 
+/// The body of every policy refusal. `detail` is a string, as in every other
+/// gateway error body; `reason` is the stable token clients key on. Both are
+/// fixed text: nothing the client sent is echoed.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub(crate) struct PolicyDenial {
+    pub(crate) detail: String,
+    pub(crate) reason: String,
+}
+
+impl EnforcementError {
+    /// What `reason` means, for the response body.
+    fn explanation(&self) -> &'static str {
+        match self.reason {
+            "no_policy" => "no policy on this server matches the request's host and listener",
+            "desktop_policy_required" => {
+                "this route needs a policy that enables the Desktop client"
+            }
+            "ruleset_denied" => "the matched policy's ruleset does not allow this method and path",
+            "db_not_allowed" => "the matched policy does not allow the requested database",
+            "invalid_db_value" => "the index_db or user_data_db value is not a valid database name",
+            "invalid_db_template" => "the policy's database name template is invalid",
+            "invalid_user_header" | "invalid_username" => {
+                "the policy's user header does not carry a valid username"
+            }
+            "query_rewrite_failed" => "the gateway could not rewrite the request's query string",
+            _ => "the request does not satisfy the server's policy",
+        }
+    }
+}
+
+impl IntoResponse for EnforcementError {
+    fn into_response(self) -> Response<Body> {
+        let body = PolicyDenial {
+            detail: format!(
+                "request denied by policy ({}): {}",
+                self.reason,
+                self.explanation()
+            ),
+            reason: self.reason.to_owned(),
+        };
+        (self.status, axum::Json(body)).into_response()
+    }
+}
+
+/// The name of the policy a request was matched to, kept on the request
+/// only so a refusal after matching can name it in the log.
+#[derive(Clone)]
+struct MatchedPolicy(String);
+
+/// The WARN for a refused request, with the host the policy layer evaluated,
+/// the listener and the matched policy, throttled per reason and host.
+fn log_denial(
+    throttle: &LogThrottle,
+    req: &Request<Body>,
+    settings: &Settings,
+    err: &EnforcementError,
+) {
+    let host = resolve_effective_host(req, settings.server.trust_forwarded_headers);
+    let host = host.as_deref().unwrap_or("-");
+    if !throttle.admit_for(&format!("{} {host}", err.reason)) {
+        return;
+    }
+    let endpoint = req.extensions().get::<ListenerEndpoint>();
+    let policy = req.extensions().get::<MatchedPolicy>();
+    tracing::warn!(
+        method = %req.method(),
+        path = %req.uri().path(),
+        reason = err.reason,
+        status = %err.status,
+        host,
+        endpoint = endpoint.map_or("-", |endpoint| &endpoint.0),
+        policy = policy.map_or("-", |policy| policy.0.as_str()),
+        "request denied: policy"
+    );
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub(crate) struct DbInfo {
     pub(crate) index: SingleDbInfo,
@@ -252,6 +331,8 @@ fn apply_policy(
         ),
     };
     let policy = policy.clone();
+    req.extensions_mut()
+        .insert(MatchedPolicy(policy.name.clone()));
 
     let is_inference = is_inference_path(&path);
     let is_api = is_api_surface(&path);
@@ -327,6 +408,7 @@ fn apply_policy(
         db_action = db_action.combine(action);
     }
 
+    req.extensions_mut().remove::<MatchedPolicy>();
     req.extensions_mut().insert(PolicyContext {
         policy_name: policy.name.clone(),
         db_action,
@@ -759,7 +841,7 @@ async fn filter_db_info_response(
         Ok(info) => info,
         Err(error) => {
             tracing::warn!(reason = error.reason, "invalid db info payload");
-            return error.status.into_response();
+            return error.into_response();
         }
     };
 
@@ -2083,6 +2165,190 @@ allow = ["default"]
         assert_eq!(
             query.get("index_db").unwrap(),
             &vec![format!("user_{}_private", hashed)]
+        );
+    }
+
+    const DENIAL_SETTINGS: &str = r#"
+[server]
+host = "127.0.0.1"
+port = 9155
+
+[upstreams.ui]
+base_url = "http://127.0.0.1:6339"
+
+[upstreams.api]
+base_url = "http://127.0.0.1:6342"
+
+[rulesets.db_only]
+allow = [{ methods = ["GET"], path = "/api/db" }]
+
+[[policies]]
+name = "locked"
+ruleset = "db_only"
+
+[policies.match]
+hosts = ["denied.local", "other.local"]
+
+[policies.index_db]
+default = "default"
+allow = "*"
+
+[policies.user_data_db]
+default = "default"
+allow = "*"
+"#;
+
+    /// Every field of every event logged on this thread, as text.
+    #[derive(Clone, Default)]
+    struct EventLog(Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventLog {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields<'a>(&'a mut BTreeMap<String, String>);
+            impl tracing::field::Visit for Fields<'_> {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().to_owned(), value.to_owned());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(field.name().to_owned(), format!("{value:?}"));
+                }
+            }
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "level".to_owned(),
+                event.metadata().level().as_str().to_owned(),
+            );
+            event.record(&mut Fields(&mut fields));
+            self.0.lock().unwrap().push(fields);
+        }
+    }
+
+    async fn denied_request(layer: &PolicyLayer, host: &str) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let service = layer.layer(tower::service_fn(|_req: Request<Body>| async {
+            Ok::<_, Infallible>(StatusCode::OK.into_response())
+        }));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/inference/predict/x")
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap();
+        let response = service.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// A refusal says why in its body, with fixed text only, and its WARN names
+    /// the host the policy layer evaluated (WP4-4b, D-LAN-DENYHOST). Repeats of
+    /// one reason for one host inside the window log once (WP4-3f); another
+    /// host is not hidden by them.
+    #[tokio::test]
+    async fn a_denial_carries_its_reason_and_logs_the_host_once_per_window() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.toml");
+        std::fs::write(&path, DENIAL_SETTINGS).unwrap();
+        let settings = Arc::new(Settings::load(Some(path)).unwrap());
+        let layer = PolicyLayer::new(settings, Arc::new(TokenKey::random()));
+        let log = EventLog::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
+
+        for _ in 0..5 {
+            let (status, body) = denied_request(&layer, "Denied.Local:6342").await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["reason"], "ruleset_denied", "{body}");
+            assert_eq!(
+                body["detail"],
+                "request denied by policy (ruleset_denied): the matched policy's ruleset \
+                 does not allow this method and path"
+            );
+        }
+        let (status, body) = denied_request(&layer, "other.local").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["reason"], "ruleset_denied", "{body}");
+        let (status, body) = denied_request(&layer, "unknown.local").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["reason"], "no_policy", "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.starts_with("request denied by policy (no_policy)")),
+            "{body}"
+        );
+
+        let warns: Vec<_> = log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event["level"] == "WARN")
+            .cloned()
+            .collect();
+        let hosts: Vec<_> = warns
+            .iter()
+            .map(|event| (event["reason"].as_str(), event["host"].as_str()))
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                ("ruleset_denied", "denied.local"),
+                ("ruleset_denied", "other.local"),
+                ("no_policy", "unknown.local"),
+            ],
+            "{warns:?}"
+        );
+        assert_eq!(warns[0]["policy"], "locked", "{warns:?}");
+        assert_eq!(warns[2]["policy"], "-", "{warns:?}");
+        assert_eq!(warns[0]["path"], "/api/inference/predict/x", "{warns:?}");
+    }
+
+    /// The suppressed repeats are reported as a count when the window ends.
+    #[tokio::test(start_paused = true)]
+    async fn suppressed_denials_are_counted_when_the_window_ends() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.toml");
+        std::fs::write(&path, DENIAL_SETTINGS).unwrap();
+        let settings = Arc::new(Settings::load(Some(path)).unwrap());
+        let layer = PolicyLayer::new(settings, Arc::new(TokenKey::random()));
+        let log = EventLog::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
+
+        for _ in 0..4 {
+            denied_request(&layer, "denied.local").await;
+        }
+        tokio::time::sleep(crate::log_throttle::LOG_REPEAT_WINDOW * 2).await;
+        let messages: Vec<_> = log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event["level"] == "WARN")
+            .map(|event| event["message"].clone())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "request denied: policy".to_owned(),
+                format!(
+                    "request denied: policy (ruleset_denied denied.local): 3 more in the last {} s",
+                    crate::log_throttle::LOG_REPEAT_WINDOW.as_secs()
+                ),
+            ]
         );
     }
 }
