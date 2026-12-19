@@ -1703,6 +1703,48 @@ def return_freed_memory() -> None:
         logger.debug("malloc_trim failed: %s", exc)
 
 
+# `first_batch`: whether the next measured batch is the first since load. Its
+# `rss_after_mb` is the level the orchestrator adds the batch's start-up to,
+# so it is read after a trim on every worker. `trimmed_mb`: what
+# `trim_kept_heap` returned since the last predict (`take_trimmed_heap_mb`).
+_heap_state = {"first_batch": False, "trimmed_mb": 0}
+
+
+def defers_heap_trim() -> bool:
+    """Whether this worker keeps the C heap a batch freed for its next batch:
+    a CUDA or ROCm worker with glibc. Its preprocessing allocates about the
+    same host buffers in every batch, and a trim after each batch made the
+    next one fault in and zero them again (about 460 MiB per 64-image WD-ViT
+    batch). Its resident set then reads up to the batch peak between
+    batches, which the orchestrator books as held. It trims after
+    `IDLE_HEAP_TRIM_SECONDS` without a request, after a failed predict, on a
+    `trim` request and at load end. Other workers trim after every batch,
+    including an APU's, whose host buffers its own GPU row reads as
+    external memory rather than as memory this replica holds.
+    """
+    return _books_host_ram() and not unified_gpu() and _malloc_trim() is not None
+
+
+def trim_kept_heap() -> None:
+    """`return_freed_memory` between windows on a worker that keeps its heap,
+    adding what the resident set fell by to `trimmed_mb`. The orchestrator may
+    price the next grant from a resident set read before this trim and net
+    that memory out of the grant's `ram_mb` as held."""
+    before = _mb(_rss_bytes())
+    return_freed_memory()
+    after = _mb(_rss_bytes())
+    if before is not None and after is not None:
+        _heap_state["trimmed_mb"] += max(before - after, 0)
+
+
+def take_trimmed_heap_mb() -> int:
+    """What `trim_kept_heap` returned since the last call, reset to 0: what a
+    grant may still count as held although this worker no longer holds it."""
+    trimmed = _heap_state["trimmed_mb"]
+    _heap_state["trimmed_mb"] = 0
+    return trimmed
+
+
 def ram_pool_mb() -> tuple[int | None, int | None]:
     """`(pool_mb, resident_mb)` for a CPU-priced host: peak RSS stands in for
     the allocator pool, live RSS for `allocated`.
@@ -2331,6 +2373,8 @@ def _finish_load(before: dict[str, Any], instance: Any) -> dict[str, Any]:
     # The resident figures below then hold the loaded model and nothing the
     # load freed.
     return_freed_memory()
+    _heap_state["first_batch"] = True
+    _heap_state["trimmed_mb"] = 0
     reserved, allocated, _, peak_allocated = _allocator_stats()
     free_after, _ = _free_mb(before.get("free_source"))
 
@@ -2924,8 +2968,15 @@ def measure_batch(
         else None
     )
     # After the timed section: the resident readings below exclude what the
-    # batch freed.
-    return_freed_memory()
+    # batch freed. A CUDA or ROCm worker keeps it for the next batch
+    # (`defers_heap_trim`), except after the first batch since load, whose
+    # level the orchestrator takes as start-up. Not mid-window otherwise:
+    # the grant netted out what the worker held, and the live clamp
+    # credits only what it still holds.
+    first_batch = _heap_state["first_batch"]
+    _heap_state["first_batch"] = False
+    if first_batch or not defers_heap_trim():
+        return_freed_memory()
     measurement: dict[str, Any] = {
         "items": items,
         "reserved_before_mb": state.get("reserved_before_mb"),

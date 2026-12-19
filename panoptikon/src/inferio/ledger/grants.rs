@@ -560,7 +560,8 @@ impl VramLedger {
             (side.external.unwrap_or(0), side.reserve, side.rule);
         // The worker's clamp keeps the host RAM reserve free: its device's
         // own when that is host RAM (an APU's from the RAM behind it), else
-        // the CPU device's for a RAM booking.
+        // the CPU device's for a RAM booking, even one the held growth
+        // covers: the worker may have returned that growth since.
         let host_memory = Self::host_ram_mb_locked(&state, &gpu).is_some();
         let device_reserve_mb = if host_memory || gpu == cpu::DEVICE_KEY || state.metal_allocator {
             0
@@ -569,7 +570,7 @@ impl VramLedger {
         };
         let ram_reserve_mb = if host_memory {
             self.shared_side_locked(&state, &gpu, margin).reserve
-        } else if ram_new_mb > 0 {
+        } else if ram_mb > 0 {
             let external = self.external_locked(&state, cpu::DEVICE_KEY).unwrap_or(0);
             let margin = self.budgets.for_gpu(cpu::DEVICE_KEY).margin_in_force();
             self.reserve_locked(&state, cpu::DEVICE_KEY, external, margin)
@@ -1082,7 +1083,8 @@ pub struct Grant {
     /// Free host RAM the worker's live clamp leaves alone: the reserve of the
     /// grant's device when that device is host RAM (the CPU device, an APU,
     /// or the Mac GPU against `hw.memsize`), otherwise the CPU device's
-    /// reserve for a RAM booking; 0 when neither.
+    /// reserve for a RAM booking, also when held growth covers all of it
+    /// (`ram_mb` 0); 0 when neither.
     pub ram_reserve_mb: u64,
     /// At macOS warning: free RAM below `ram_reserve_mb` comes out of new
     /// memory only and the pool the worker holds is kept, as in this grant.

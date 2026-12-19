@@ -234,6 +234,7 @@ def isolated(torch_module=None):
                 clear=False,
             ),
             mock.patch.dict(memory._logged, {}, clear=False),
+            mock.patch.dict(memory._heap_state, {"first_batch": False, "trimmed_mb": 0}),
             mock.patch.object(memory, "_allocated_at_load_mb", None),
             mock.patch.object(memory, "_external_device_kind", None),
         ):
@@ -3163,6 +3164,103 @@ def test_freed_host_memory_is_returned_before_the_resident_readings(
         measurement = memory.measure_batch(state, items=8, units=8)
     assert measurement["peak_rss_mb"] == 2_700
     assert measurement["rss_after_mb"] == 2_200
+
+
+def test_a_gpu_worker_keeps_what_a_later_batch_freed_for_the_next_one(
+    monkeypatch,
+) -> None:
+    # Each batch peaks at 2 700 MiB and frees 500 MiB the C heap keeps. A
+    # CUDA worker trims only after the first batch since load (its level is
+    # start-up); later batches, an OOM or a host-RAM clamp included, reuse
+    # the kept pages the grant counted as held. The peak is the same.
+    ram = FakeRam(rss_mb=2_000)
+    retained = {"mb": 0}
+    trims: list[int] = []
+
+    def trim(_pad: int) -> None:
+        trims.append(retained["mb"])
+        ram.release(retained["mb"])
+        retained["mb"] = 0
+
+    def batch(**kwargs) -> dict:
+        state = memory.begin_batch()
+        ram.grow(max(0, 2_700 - ram.rss_mb))
+        state["rss_sampler"].observe()
+        retained["mb"] = ram.rss_mb - 2_200
+        return memory.measure_batch(state, items=8, units=8, **kwargs)
+
+    device_clamp = {"from_units": 8, "to_units": 4, "free_mb": 9}
+    host_clamp = {**device_clamp, "reason": "host_ram"}
+    monkeypatch.setattr(memory, "_rss_bytes", lambda: ram.rss_mb * MIB)
+    monkeypatch.setattr(memory, "_malloc_trim", lambda: trim)
+    with isolated(fake_torch_module(FakeCuda())):
+        assert memory.defers_heap_trim()
+        memory.finish_load(memory.begin_load(), object())
+        runs = [
+            batch(),
+            batch(),
+            batch(),
+            batch(oom=True),
+            batch(clamped=host_clamp),
+            batch(clamped=device_clamp),
+        ]
+        # A second load starts over.
+        memory.finish_load(memory.begin_load(), object())
+        runs.append(batch())
+    assert trims == [0, 500, 500, 500], trims
+    assert [m["peak_rss_mb"] for m in runs] == [2_700] * 7
+    before = [m["rss_before_mb"] for m in runs]
+    assert before == [2_000, 2_200] + [2_700] * 4 + [2_200]
+    after = [m["rss_after_mb"] for m in runs]
+    assert after == [2_200] + [2_700] * 5 + [2_200]
+
+
+def test_only_a_gpu_worker_with_glibc_keeps_its_heap() -> None:
+    trim = lambda _pad: None  # noqa: E731
+    with isolated(fake_torch_module(FakeCuda(), hip="7.2")), mock.patch.object(
+        memory, "_malloc_trim", lambda: trim
+    ):
+        assert memory.defers_heap_trim()
+    with isolated(fake_torch_module(FakeCuda())), mock.patch.object(
+        memory, "_malloc_trim", lambda: None
+    ):
+        assert not memory.defers_heap_trim()
+    with cpu_host(), mock.patch.object(memory, "_malloc_trim", lambda: trim):
+        assert not memory.defers_heap_trim()
+    with isolated(fake_mps_torch_module(FakeMpsAllocator())), mock.patch.object(
+        memory, "_malloc_trim", lambda: trim
+    ):
+        assert not memory.defers_heap_trim()
+    # An APU's host buffers are not booked as this replica's held memory.
+    with isolated(fake_torch_module(FakeCuda(), hip="7.2")), mock.patch.object(
+        memory, "_malloc_trim", lambda: trim
+    ), mock.patch.object(memory, "unified_gpu", lambda: True):
+        assert not memory.defers_heap_trim()
+
+
+def test_a_trim_between_windows_reports_what_it_returned(monkeypatch) -> None:
+    ram = FakeRam(rss_mb=2_700)
+    monkeypatch.setattr(memory, "_rss_bytes", lambda: ram.rss_mb * MIB)
+    monkeypatch.setattr(memory, "_malloc_trim", lambda: lambda _pad: ram.release(500))
+    with isolated(fake_torch_module(FakeCuda())):
+        memory.trim_kept_heap()
+        memory.trim_kept_heap()
+        assert memory.take_trimmed_heap_mb() == 1_000
+        assert memory.take_trimmed_heap_mb() == 0
+        memory.trim_kept_heap()
+        memory.finish_load(memory.begin_load(), object())
+        assert memory.take_trimmed_heap_mb() == 0
+
+
+def test_a_cpu_worker_still_trims_after_every_batch() -> None:
+    trims: list[int] = []
+    with cpu_host(), mock.patch.object(
+        memory, "_malloc_trim", lambda: lambda _pad: trims.append(1)
+    ):
+        memory.finish_load(memory.begin_load(), object())
+        for _ in range(3):
+            memory.measure_batch(memory.begin_batch(), items=1, units=1)
+    assert len(trims) == 4, trims
 
 
 def test_a_cpu_workers_resident_figures_are_read_after_the_trim() -> None:

@@ -850,6 +850,27 @@ fn a_second_open_window_is_credited_only_the_growth_the_first_left() {
     drop(first);
 }
 
+/// A window the held growth covers takes nothing from free RAM (`ram_mb` 0)
+/// but still books RAM, so the worker is still told the CPU reserve: if it
+/// returned that growth after the reading, its clamp must find the growth
+/// free again above the reserve.
+#[test]
+fn a_window_its_held_growth_covers_still_gets_the_host_reserve() {
+    let ledger = host(&[GPU], None);
+    let (handle, admission) = gpu_replica(&ledger, "g/covered", GPU, 256);
+    cpu_free_to_book(&ledger, 30_000);
+    let units = kept_window(&handle, &admission);
+    assert!(units >= 2, "{units}");
+    let covered = admission
+        .request_grant(units / 2, None, 1, 0)
+        .expect("granted");
+    let booked = row(&ledger, "g/covered").ram_booked_mb;
+    assert!(0 < booked && booked < RAM_PER_UNIT_MB * units, "{booked}");
+    let grant = covered.grant();
+    assert_eq!((grant.ram_mb, grant.ram_fixed_mb), (0, 0));
+    assert_eq!(grant.ram_reserve_mb, RESERVE_MB);
+}
+
 /// A free reading taken between two batches of a window predates what the
 /// last batch kept: the window's shift still applies to it, so the kept RAM
 /// is this replica's and not another program's.

@@ -456,9 +456,13 @@ tracks. Repeating an extraction can therefore produce a different vector.
 On Linux the server caps glibc's allocator at four arenas and returns freed
 memory to the OS when a job ends and, at most every 10 s, at a moment with no
 request or job in flight, so its resident memory falls back to about its idle
-level instead of keeping the buffers of finished work. Inference workers
-request a trim after each batch. CUDA and ROCm workers also default to
-four arenas.
+level instead of keeping the buffers of finished work. CPU inference
+workers and APUs trim after each batch. Discrete CUDA and ROCm workers
+default to four arenas and reuse host memory while predictions keep
+arriving. They trim one second after the last prediction, after a failed
+request, or when the server asks the worker to release memory. During a
+busy job, a GPU worker's resident memory can therefore stay near its peak
+between batches.
 
 CPU workers using glibc default to 16 MiB (16777216 bytes) for both
 `MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_`. Compared with

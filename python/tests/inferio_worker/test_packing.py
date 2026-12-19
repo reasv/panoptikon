@@ -1093,6 +1093,141 @@ def test_gpu_host_clamp_credits_only_retained_window_growth(
         }
 
 
+@pytest.mark.parametrize(
+    "held_mb, shortfall_mb, expected",
+    [
+        (0, 0, 8),  # 4 000 free above the reserve against 4 000 booked.
+        (0, 1_000, 6),  # Returned since the grant's reading: found free again.
+        (1_000, 1_000, 8),  # Regrown in this window and held again.
+    ],
+)
+def test_the_host_clamp_charges_heap_returned_after_the_grant_was_priced(
+    fake_torch, monkeypatch, held_mb, shortfall_mb, expected
+):
+    monkeypatch.setattr(memory, "ram_free_total_mb", lambda: (6_000, 64_000))
+    live = packing.clamp_to_live_memory(
+        8, None, ram_reserve_mb=2_000, ram_grant_mb=4_000,
+        ram_held_mb=held_mb, ram_shortfall_mb=shortfall_mb,
+    )
+    assert live.units == expected
+
+
+@pytest.mark.parametrize(
+    "free_mb, held_mb, shortfall_mb, expected",
+    [
+        (6_000, 0, 1_000, 8),  # 4 000 above the reserve covers the 1 000.
+        (2_500, 0, 1_000, 1),  # 500: the returned heap is not free again.
+        (2_500, 1_000, 1_000, 8),  # Regrown in this window: repaid.
+        (2_500, 600, 1_000, 8),  # 500 free plus 600 regrown.
+        (2_200, 600, 1_000, 1),  # 200 free plus 600 regrown.
+        (2_000, 1_000, 1_000, 1),  # At the reserve, regrowth earns nothing.
+    ],
+)
+def test_held_growth_that_covers_the_booking_still_owes_the_heap_returned(
+    fake_torch, monkeypatch, free_mb, held_mb, shortfall_mb, expected
+):
+    """Held growth can cover a whole booking (`ram_mb` 0, reserve sent).
+    Heap returned after the grant's reading must still be found free above
+    the reserve; the booking says nothing per unit, so a batch that cannot
+    find it runs at one."""
+    monkeypatch.setattr(memory, "ram_free_total_mb", lambda: (free_mb, 64_000))
+    live = packing.clamp_to_live_memory(
+        8, None, ram_reserve_mb=2_000, ram_grant_mb=0,
+        ram_held_mb=held_mb, ram_shortfall_mb=shortfall_mb,
+    )
+    assert live.units == expected
+    if expected < 8:
+        assert live.clamped["reason"] == packing.HOST_RAM_REASON
+
+
+def test_a_covered_booking_with_nothing_returned_reads_no_host_ram(
+    fake_torch, monkeypatch
+):
+    """With nothing returned, the held growth covers the batch: no host
+    reading is taken, as for a grant with no booking."""
+    reads = []
+    monkeypatch.setattr(
+        memory, "ram_free_total_mb", lambda: reads.append(1) or (0, 64_000)
+    )
+    live = packing.clamp_to_live_memory(8, None, 2_000, 0, ram_shortfall_mb=0)
+    assert (live.units, live.clamped, reads) == (8, None, [])
+
+
+@pytest.mark.parametrize(
+    "free_mb, held_mb, expected",
+    [
+        # 500 above the reserve, 3 000 regrown of the 2 000 booked plus the
+        # 1 000 returned: all repaid. Capping the credit at the booking left
+        # 500 + 2 000 - 1 000 = 1 500 of 2 000, six units.
+        (2_500, 3_000, 8),
+        # Regrowth past booking plus returned heap earns nothing more.
+        (2_500, 4_000, 8),
+        # Part repaid: 200 + 2 000 of 3 000, as before the cap moved.
+        (2_200, 2_000, 4),
+    ],
+)
+def test_regrowth_repays_returned_heap_beside_the_booking(
+    fake_torch, monkeypatch, free_mb, held_mb, expected
+):
+    monkeypatch.setattr(memory, "ram_free_total_mb", lambda: (free_mb, 64_000))
+    live = packing.clamp_to_live_memory(
+        8, None, ram_reserve_mb=2_000, ram_grant_mb=2_000,
+        ram_held_mb=held_mb, ram_shortfall_mb=1_000,
+    )
+    assert live.units == expected
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        # Held growth covers the booking; 1 000 MiB returned since, 500 free
+        # above the reserve.
+        ({"ram_reserve_mb": 2_000, "heap_trimmed_mb": 1_000}, [1] * 8),
+        # Nothing returned: the held growth covers the window.
+        ({"ram_reserve_mb": 2_000, "heap_trimmed_mb": 0}, [8]),
+        # No booking (unpriced, or an orchestrator that sends no reserve
+        # when held growth covers it): the returned heap is not counted.
+        ({"heap_trimmed_mb": 1_000}, [8]),
+    ],
+)
+def test_a_window_owes_returned_heap_even_when_held_growth_covers_its_booking(
+    fake_torch, monkeypatch, options, expected
+):
+    monkeypatch.setattr(memory, "ram_free_total_mb", lambda: (2_500, 64_000))
+    monkeypatch.setattr(memory, "ram_pool_mb", lambda: (None, 1_000))
+    model = Recorder()
+    payload = run_items(model, 8, ram_mb=0, **options)
+    assert [len(batch) for batch in model.batches] == expected
+    first = payload["measurements"][0]
+    if expected[0] < 8:
+        assert first["clamped"]["reason"] == "host_ram"
+    else:
+        assert "clamped" not in first
+
+
+def test_a_window_regrowing_returned_heap_is_credited_beyond_its_booking(
+    fake_torch, monkeypatch
+):
+    """2 000 MiB booked and 1 000 returned since the grant's reading: the
+    first batch of four finds 3 500 above the reserve and regrows 3 000 of
+    it. The second is credited all 3 000, not only the 2 000 booked."""
+    host = {"free": 5_500, "rss": 1_000}
+    monkeypatch.setattr(memory, "ram_free_total_mb", lambda: (host["free"], 64_000))
+    monkeypatch.setattr(memory, "_rss_bytes", lambda: host["rss"] * MIB)
+    monkeypatch.setattr(memory, "ram_pool_mb", lambda: (None, host["rss"]))
+
+    def regrow(_):
+        host.update(free=2_500, rss=4_000)
+
+    model = Recorder(on_batch=regrow)
+    payload = run_items(
+        model, 8, unit_budget=4, ram_mb=2_000, ram_reserve_mb=2_000,
+        heap_trimmed_mb=1_000,
+    )
+    assert [len(batch) for batch in model.batches] == [4, 4]
+    assert all("clamped" not in m for m in payload["measurements"])
+
+
 def test_an_apu_keeps_the_ram_reserve_in_its_ram_term(tmp_path, monkeypatch):
     """An APU's reading is free VRAM plus the smaller of unclaimed GTT and
     free RAM. The grant's RAM reserve comes off the RAM term only: it bites

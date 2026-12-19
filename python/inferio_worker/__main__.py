@@ -38,6 +38,7 @@ import logging
 import os
 import re
 import sys
+import time
 import traceback
 from typing import Any, BinaryIO, Callable
 
@@ -46,6 +47,11 @@ EXIT_HANDSHAKE_FAILED = 1
 EXIT_PROTOCOL_ERROR = 2
 EXIT_INTERNAL_ERROR = 3
 EXIT_OUT_OF_MEMORY = 4
+
+# How long a CUDA or ROCm worker keeps the C heap a predict freed while no
+# request arrives (`memory.defers_heap_trim`). Under load the next window
+# follows within about 0.1 s.
+IDLE_HEAP_TRIM_SECONDS = 1.0
 
 logger = logging.getLogger("inferio_worker")
 
@@ -192,6 +198,41 @@ def _memory_frame_emitter(
     return emit
 
 
+def _request_poller(stream: BinaryIO) -> Any | None:
+    """A poll object for the next request on the protocol pipe, or None where
+    its readiness is not the stream's: no `select.poll` (Windows), a stream
+    with a Python-side buffer or none of its own descriptor, or a descriptor
+    that is not a pipe or socket (a regular file always reads ready)."""
+    import io
+    import select
+    import stat
+
+    if not hasattr(select, "poll") or not isinstance(stream, io.FileIO):
+        return None
+    try:
+        fd = stream.fileno()
+        mode = os.fstat(fd).st_mode
+    except (OSError, ValueError):
+        return None
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        return None
+    poller = select.poll()
+    # Hang-up and errors are reported without being asked for.
+    poller.register(fd, select.POLLIN)
+    return poller
+
+
+def _request_before(poller: Any, deadline: float) -> bool:
+    """Whether the pipe turns readable (a request, end of file or an error,
+    all of which the next read handles) before `deadline` on the monotonic
+    clock. A failed poll counts as no request, so the caller trims."""
+    timeout_ms = max(0, int((deadline - time.monotonic()) * 1000) + 1)
+    try:
+        return bool(poller.poll(timeout_ms))
+    except (OSError, ValueError):
+        return False
+
+
 def _use_worker_temp_dir(path: Any) -> None:
     """Keep disposable files under the supervisor's private directory."""
     if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isdir(path):
@@ -300,6 +341,9 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
     prewarmed = False
     loaded = False
     batching_off_logged = False
+    poller = _request_poller(proto_in)
+    # When the C heap a predict freed is trimmed if no request comes first.
+    heap_trim_at: float | None = None
 
     def receipt(length: int) -> None:
         # The id lives inside the body. There is only one outstanding frame,
@@ -307,6 +351,11 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
         protocol.write_frame(proto_out, {"type": "receipt", "length": length})
 
     while True:
+        if heap_trim_at is not None and not _request_before(
+            poller, heap_trim_at
+        ):
+            memory.trim_kept_heap()
+            heap_trim_at = None
         msg = protocol.read_frame(proto_in, on_header=receipt if request_receipts else None)
         if msg is None:
             # Parent closed our stdin (orchestrator gone); exit quietly.
@@ -435,6 +484,8 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
             grant = msg.get("grant")
             if not isinstance(grant, dict):
                 grant = None
+            failed = False
+            trimmed_mb = memory.take_trimmed_heap_mb()
             try:
                 inputs = [
                     prediction_input_from_frame(entry)
@@ -462,6 +513,9 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
                     )
                 else:
                     grant["batch_starts"] = request_receipts and batch_memory_frames
+                    # The grant may count the heap trimmed since the last
+                    # reply as held (`memory.trim_kept_heap`).
+                    grant["heap_trimmed_mb"] = trimmed_mb
                     _send_ok(
                         proto_out,
                         req_id,
@@ -479,6 +533,7 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
                 # output type, oversized response): packing happens before
                 # any byte hits the stream, so we can still reply with a
                 # clean error frame and keep serving.
+                failed = True
                 logger.error(
                     "%s - predict failed: %s", inference_id, e, exc_info=True
                 )
@@ -494,9 +549,20 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
                     proto_out, req_id, str(e), traceback.format_exc(), **extra
                 )
             # The window's inputs are not held while waiting for the next
-            # request, and what they occupied goes back to the OS.
+            # request, and what they occupied goes back to the OS: at once,
+            # or, on a worker that keeps its heap for the next window, once
+            # none has come for `IDLE_HEAP_TRIM_SECONDS`. A later request
+            # other than `predict` does not extend that.
             msg = inputs = None
-            memory.return_freed_memory()
+            if not memory.defers_heap_trim():
+                memory.return_freed_memory()
+                heap_trim_at = None
+            elif failed or poller is None:
+                # The reply's last `rss_after_mb` was read before this trim.
+                memory.trim_kept_heap()
+                heap_trim_at = None
+            else:
+                heap_trim_at = time.monotonic() + IDLE_HEAP_TRIM_SECONDS
             memory.count_paging_from_last_reading(False)
 
         elif mtype == "unload":
@@ -521,6 +587,10 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
         elif mtype == "trim":
             # Release the allocator's unused pool; never an error.
             released = memory.empty_cache(memory.TRIM_RELEASE)
+            if heap_trim_at is not None:
+                # And the C heap kept for the next window.
+                memory.trim_kept_heap()
+                heap_trim_at = None
             trim_payload: dict[str, Any] = {}
             if released:
                 packing.note_trimmed()

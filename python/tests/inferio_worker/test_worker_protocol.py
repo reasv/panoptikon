@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import msgpack
@@ -957,6 +958,215 @@ def test_the_worker_returns_freed_memory_after_each_predict_reply() -> None:
     for runs in (trims, clears):
         last = [frames[-1] for frames in runs if frames and frames[-1][0] >= 4]
         assert last == [(4, "ok"), (5, "error")], runs
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("select"), "poll"), reason="select.poll"
+)
+def test_a_worker_that_keeps_its_heap_trims_it_once_no_request_follows(
+    monkeypatch,
+) -> None:
+    """A CUDA or ROCm worker keeps the C heap while requests follow each other
+    and trims it once none has come for `IDLE_HEAP_TRIM_SECONDS` after a
+    `predict` reply. A failed predict trims at once, a `ping` does not extend
+    the wait and a `trim` request trims too. Driven in-process over a real
+    pipe, logging replies, reads and trims in the order they ran."""
+    from unittest import mock
+
+    from inferio_worker import __main__ as harness
+    from inferio_worker import memory, packing, protocol
+
+    idle = 0.4
+    monkeypatch.setattr(harness, "IDLE_HEAP_TRIM_SECONDS", idle)
+    log: list[tuple] = []
+    read_frame, send_ok, send_error = (
+        protocol.read_frame,
+        harness._send_ok,
+        harness._send_error,
+    )
+
+    def logged_read(*args, **kwargs):
+        msg = read_frame(*args, **kwargs)
+        log.append(("read", msg and msg.get("id"), time.monotonic()))
+        return msg
+
+    def logged_reply(send):
+        def reply(proto_out, req_id, *args, **kwargs):
+            send(proto_out, req_id, *args, **kwargs)
+            log.append(("reply", req_id, time.monotonic()))
+
+        return reply
+
+    def window(instance, inputs):
+        if inputs[0].data == "fail":
+            raise RuntimeError("the window failed")
+        return {"outputs": [{"echo": 1}]}
+
+    read_fd, write_fd = os.pipe()
+    proto_in = os.fdopen(read_fd, "rb", buffering=0)
+
+    def send(*messages: dict) -> None:
+        for message in messages:
+            payload = msgpack.packb(message, use_bin_type=True)
+            os.write(write_fd, struct.pack("<I", len(payload)) + payload)
+
+    def trims() -> int:
+        return sum(1 for entry in log if entry[0] == "trim")
+
+    def wait_for(count: int) -> None:
+        deadline = time.monotonic() + 10
+        while trims() < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def predict(req_id: int, data: object = 1) -> dict:
+        entry = {"data": data, "file": None}
+        return {"type": "predict", "id": req_id, "inputs": [entry]}
+
+    def drive() -> None:
+        try:
+            send(
+                handshake_msg(req_id=1),
+                configure_msg(req_id=2),
+                {"type": "load", "id": 3},
+            )
+            wait_for(1)  # the load's own trim
+            send(predict(4), predict(5))
+            wait_for(2)
+            send(predict(6, "fail"))
+            wait_for(3)
+            send(predict(7))
+            # Half the wait after the reply, so the ping cannot arrive first.
+            deadline = time.monotonic() + 10
+            while not any(e[:2] == ("reply", 7) for e in log):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.005)
+            time.sleep(idle / 2)
+            send({"type": "ping", "id": 8})
+            wait_for(4)
+            send(predict(9), {"type": "trim", "id": 10})
+            wait_for(5)
+            send({"type": "unload", "id": 11})
+        finally:
+            os.close(write_fd)
+
+    driver = threading.Thread(target=drive, daemon=True)
+    with (
+        mock.patch.dict(sys.modules, {"torch": None}),
+        mock.patch.object(memory, "defers_heap_trim", lambda: True),
+        mock.patch.object(
+            memory,
+            "return_freed_memory",
+            lambda: log.append(("trim", None, time.monotonic())),
+        ),
+        mock.patch.object(protocol, "read_frame", logged_read),
+        mock.patch.object(harness, "_send_ok", logged_reply(send_ok)),
+        mock.patch.object(harness, "_send_error", logged_reply(send_error)),
+        mock.patch.object(packing, "run_grantless_window", window),
+    ):
+        driver.start()
+        try:
+            assert harness._serve(proto_in, io.BytesIO()) == 0
+        finally:
+            proto_in.close()
+            driver.join(10)
+    at = {(kind, req_id): t for kind, req_id, t in log if kind != "trim"}
+    order = [
+        entry[:2] for entry in log if entry[0] == "trim" or (entry[1] or 0) >= 4
+    ]
+    trim = (("trim", None),)
+    assert order == [
+        *trim,  # at load end
+        ("read", 4), ("reply", 4), ("read", 5), ("reply", 5),
+        *trim, ("read", 6), ("reply", 6),
+        *trim, ("read", 7), ("reply", 7), ("read", 8), ("reply", 8),
+        *trim, ("read", 9), ("reply", 9), ("read", 10),
+        *trim, ("reply", 10), ("read", 11), ("reply", 11),
+    ], order
+    trimmed = [t for kind, _, t in log if kind == "trim"]
+    # Idle after 5: trimmed once the wait ran out, not before.
+    assert idle - 0.02 <= trimmed[1] - at[("reply", 5)] < idle + 0.3
+    # After the failure: at once.
+    assert trimmed[2] - at[("reply", 6)] < idle - 0.1
+    # The ping half-way through did not restart the wait.
+    assert idle - 0.02 <= trimmed[3] - at[("reply", 7)]
+    assert trimmed[3] - at[("reply", 8)] < idle - 0.1
+
+
+def test_the_heap_wait_watches_only_a_pipe_or_socket(tmp_path) -> None:
+    """Where a poll cannot tell whether a request is waiting (an in-memory or
+    buffered stream, a regular file), the worker trims at once instead."""
+    import socket
+
+    from inferio_worker import __main__ as harness
+
+    assert harness._request_poller(io.BytesIO()) is None
+    path = tmp_path / "frames"
+    path.write_bytes(b"")
+    with open(path, "rb", buffering=0) as raw:
+        assert harness._request_poller(raw) is None
+    read_fd, write_fd = os.pipe()
+    try:
+        with os.fdopen(read_fd, "rb") as buffered:
+            assert harness._request_poller(buffered) is None
+    finally:
+        os.close(write_fd)
+    read_fd, write_fd = os.pipe()
+    with (
+        os.fdopen(read_fd, "rb", buffering=0) as raw,
+        os.fdopen(write_fd, "wb", buffering=0) as out,
+    ):
+        poller = harness._request_poller(raw)
+        assert poller is not None
+        assert not harness._request_before(poller, time.monotonic())
+        out.write(b"\x01")
+        assert harness._request_before(poller, time.monotonic() + 5)
+    left, right = socket.socketpair()
+    dup = os.dup(left.fileno())
+    with left, right, os.fdopen(dup, "rb", buffering=0) as raw:
+        assert harness._request_poller(raw) is not None
+
+
+def test_the_next_window_hears_of_heap_trimmed_after_the_last_reply() -> None:
+    """The grant may net out heap a CUDA worker held at its last reply. What
+    it trimmed since reaches the next window, once."""
+    from unittest import mock
+
+    from inferio_worker import __main__ as harness
+    from inferio_worker import memory, packing
+
+    proto_in = io.BytesIO()
+    for message in (
+        handshake_msg(req_id=1),
+        configure_msg(req_id=2),
+        {"type": "load", "id": 3},
+        {"type": "predict", "id": 4, "inputs": [{"data": 1}], "grant": {}},
+        {"type": "predict", "id": 5, "inputs": [{"data": 1}], "grant": {}},
+        {"type": "unload", "id": 6},
+    ):
+        payload = msgpack.packb(message, use_bin_type=True)
+        proto_in.write(struct.pack("<I", len(payload)) + payload)
+    proto_in.seek(0)
+    seen: list[object] = []
+
+    def window(instance, inputs, grant, emit):
+        seen.append(grant.get("heap_trimmed_mb"))
+        return {"outputs": [{"echo": 1}]}
+
+    def trim() -> None:
+        memory._heap_state["trimmed_mb"] += 300
+
+    with (
+        mock.patch.dict(sys.modules, {"torch": None}),
+        mock.patch.dict(memory._heap_state, {"trimmed_mb": 0}),
+        mock.patch.object(memory, "defers_heap_trim", lambda: True),
+        mock.patch.object(memory, "trim_kept_heap", trim),
+        mock.patch.object(packing, "batching_disabled", lambda _: False),
+        mock.patch.object(packing, "run_window", window),
+    ):
+        # An in-memory stream has no poll: the reply trims at once.
+        assert harness._serve(proto_in, io.BytesIO()) == 0
+    assert seen == [0, 300], seen
 
 
 def test_the_worker_holds_no_request_input_while_it_waits() -> None:

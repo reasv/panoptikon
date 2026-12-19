@@ -945,8 +945,9 @@ booked centrally on the CPU device. It is never a throughput signal.
   `rss_after_mb`, which reads high when the worker released memory between
   batches.
   No sample is taken from a batch that peaked no higher than the resident
-  set before it: that batch ran in memory an earlier one kept (the worker
-  trims the C heap after every batch, but partly used pages stay), so its
+  set before it: that batch ran in memory an earlier one kept (a discrete CUDA or
+  ROCm worker keeps the C heap it freed while requests keep arriving, and
+  partly used pages stay even after a trim), so its
   own cost is unknown. What a replica's first batch after load keeps is
   start-up (libraries, kernels, allocator set-up): it is added to the load
   level and gives no sample, since priced per unit it would hold a small
@@ -1042,6 +1043,9 @@ booked centrally on the CPU device. It is never a throughput signal.
   `ram_fixed_mb`. On a shortfall before a batch the worker subtracts that
   part from both the booking and spendable host RAM, then scales the
   budget by the remaining fraction, rounding down to at least one unit.
+  If the worker trimmed its heap between windows, its live check includes
+  the drop in resident memory as a fixed cost. Even a fully covered host
+  booking (`ram_mb` zero) carries the reserve for this check.
   The ledger recomputes the ceiling at every grant from the host's free
   RAM read at that moment (a cheap read, unlike a GPU driver query; skipped
   while a probe is in flight or backing off after a failure), so RAM another
@@ -1104,12 +1108,20 @@ booked centrally on the CPU device. It is never a throughput signal.
   unified devices (MPS, APUs), whose GPU memory is RAM priced on their own
   row but whose host-side buffers (decode, preprocessing) this ceiling does
   not bound; and workers that report no resident set (no torch, or older
-  than the fields). A GPU worker returns what a batch freed after every
-  batch (glibc `malloc_trim`, with the arena count capped at 4), so its
-  resident set falls back to about its load level between batches; what
-  little it still keeps (partly used pages) reads as resident growth, which
-  the replica may reuse for its next batch but no one else may book. It keeps
-  glibc's dynamic mmap threshold, so a batch after a larger one can peak
+  than the fields). A discrete GPU worker keeps freed host buffers for its next
+  batch while requests keep arriving. It returns that memory (glibc
+  `malloc_trim`, with the arena count capped at 4) after its first batch
+  since load, so the start-up added to the load level excludes freed pages.
+  After that it trims only between windows, meaning after a failed predict,
+  on a `trim` request, or after 1 s without a request. It does not trim
+  inside a window, because the grant already counted that memory as held by
+  the worker. Between busy windows its resident set can stay near the batch
+  peak. That reads as resident growth, which the replica reuses for its next
+  batch and no one else may book, and the next grant books only the RAM
+  beyond it. A trim can race that reading, so the worker subtracts the drop
+  in resident memory from available RAM when checking the next window.
+  This can reduce the batch if the orchestrator already saw the trim.
+  The worker keeps glibc's dynamic mmap threshold, so a batch after a larger one can peak
   higher than it would alone: its RAM samples over-read on a shrinking ramp.
 
 ## Dispatcher windows and the batch cap

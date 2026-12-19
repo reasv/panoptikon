@@ -1030,6 +1030,7 @@ def clamp_to_live_memory(
     ram_fixed_mb: int = 0,
     fixed_allocated_mb: int | None = None,
     device_reserve_mb: int = 0,
+    ram_shortfall_mb: int = 0,
 ) -> LiveBudget:
     """Shrink the budget if the memory this batch can spend has fallen below
     what the grant assumed.
@@ -1057,6 +1058,11 @@ def clamp_to_live_memory(
     While above the reserve, count the part of this booking the worker
     already holds from earlier batches of this window; on a RAM-priced
     worker, likewise up to `fixed_mb` of the device budget.
+    `ram_shortfall_mb` is host RAM the worker returned after a reading the
+    grant may have been priced from, and so netted out of `ram_grant_mb` as
+    held, possibly all of it (`ram_grant_mb` 0): the batch must find it free
+    again above the reserve, a fixed cost on top of the booking that this
+    window's own regrowth repays.
     """
     reading = memory.free_total_reading()
     free_mb, free_source = reading.free_mb, reading.source
@@ -1134,23 +1140,29 @@ def clamp_to_live_memory(
                     shrunk,
                 )
             clamped = {"from_units": unit_budget, "to_units": shrunk, "free_mb": free_mb}
-    if ram_grant_mb > 0:
+    host_grant_mb = ram_grant_mb + ram_shortfall_mb
+    if host_grant_mb > 0:
         host_free_mb, _ = memory.ram_free_total_mb()
         if host_free_mb is not None:
             spendable_mb = max(host_free_mb - ram_reserve_mb, 0)
-            credit_mb = min(ram_held_mb, ram_grant_mb) if spendable_mb else 0
+            credit_mb = min(ram_held_mb, host_grant_mb) if spendable_mb else 0
             host = _scaled(
-                unit_budget, spendable_mb + credit_mb, ram_grant_mb, ram_fixed_mb,
+                unit_budget,
+                spendable_mb + credit_mb,
+                host_grant_mb,
+                ram_fixed_mb + ram_shortfall_mb,
                 round_down=True,
             )
             if host < shrunk:
                 logger.info(
                     "free host RAM fell to %d MiB above its %d MiB reserve "
-                    "with %d MiB held against %d MiB booked; shrinking this "
-                    "batch's budget from %d to %d units",
+                    "with %d MiB held and %d MiB returned since the grant's "
+                    "reading against %d MiB booked; shrinking this batch's "
+                    "budget from %d to %d units",
                     spendable_mb,
                     ram_reserve_mb,
                     credit_mb,
+                    ram_shortfall_mb,
                     ram_grant_mb,
                     unit_budget,
                     host,
@@ -1770,6 +1782,16 @@ def run_window(
     ram_grant_mb = int(ram_grant_mb) if isinstance(ram_grant_mb, int) else 0
     ram_fixed_mb = grant.get("ram_fixed_mb")
     ram_fixed_mb = max(0, int(ram_fixed_mb)) if isinstance(ram_fixed_mb, int) else 0
+    # Set by the harness, not the orchestrator (`memory.trim_kept_heap`).
+    # Counted only against a RAM booking, which the reserve marks even when
+    # the held growth covers all of it (`ram_mb` 0).
+    ram_shortfall_mb = grant.get("heap_trimmed_mb")
+    ram_shortfall_mb = (
+        max(0, int(ram_shortfall_mb))
+        if isinstance(ram_shortfall_mb, int)
+        and (ram_grant_mb > 0 or ram_reserve_mb > 0)
+        else 0
+    )
     fixed_mb = grant.get("fixed_mb")
     fixed_mb = max(0, int(fixed_mb)) if isinstance(fixed_mb, int) else 0
     keep_pool = grant.get("keep_pool") is True
@@ -1828,7 +1850,11 @@ def run_window(
     # The grant already nets out earlier windows' resident growth. Like
     # the ledger, estimate reuse from RSS (which can include live outputs).
     # Count only growth left by a successful batch and still resident now.
-    resident = ram_grant_mb > 0 or memory.device_kind() == memory.DEVICE_KIND_CPU
+    resident = (
+        ram_grant_mb > 0
+        or ram_shortfall_mb > 0
+        or memory.device_kind() == memory.DEVICE_KIND_CPU
+    )
     rss_start = memory.ram_pool_mb()[1] if resident else None
     rss_after = None
     # The last batch's pre-batch reading, and whether this window released
@@ -1848,6 +1874,7 @@ def run_window(
             ram_held_mb=ram_held_mb, ram_fixed_mb=ram_fixed_mb,
             fixed_allocated_mb=fixed_allocated_mb,
             device_reserve_mb=device_reserve_mb or 0,
+            ram_shortfall_mb=ram_shortfall_mb,
         )
         # A dense sequence can fit on its own and still overrun the grant
         # when every neighbour is padded to the same length.

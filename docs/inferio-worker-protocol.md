@@ -131,7 +131,9 @@ exits with status 4. The ROCm `torch < 2.6` mask check moved from the
 handshake to `load` ("Environment"). On a CUDA GPU that fails a full
 allocation, `regrow_after = "growth"` can now appear. With per-batch memory
 frames, a granted `predict` sends a sample taken after any release before a
-batch ("Per-batch memory frames").
+batch ("Per-batch memory frames"). A discrete CUDA or ROCm worker keeps the C heap
+it freed between the batches of a window ("Freed host memory goes back to
+the OS").
 
 Contract between the Rust orchestrator (parent) and a Python inference worker
 (child process). Companion to `inferio-rust-orchestrator-design.md` §4.
@@ -227,7 +229,7 @@ continues (does not exit).
 | `configure` | `inference_id` (str, "group/name", for logs), `config` (map — resolved kwargs for the impl `__init__`) | Instantiates `impl_class(**config)`. Exactly once per worker, before `load`; a second `configure`, or `load`/`predict` before it, is a per-request `error`. |
 | `load` | — | Calls `instance.load()`. Requires prior `configure`. Idempotent (repeat → `ok` without reloading, matching today's `InferenceModel.load()` guard semantics). |
 | `predict` | `inputs`: array of maps `{ "data": <any msgpack value or nil>, "file": <bin or nil> }`, plus the optional `grant`/`fit` maps below | Calls `instance.predict(...)` with the inputs converted to `PredictionInput(data, file)` equivalents, in order. Requires a prior successful `load`; without one, reply `error` (the orchestrator always loads first — this is a sanity check, not a feature). **Without a `grant`** the whole `inputs` array goes to one `instance.predict` call, which is the pre-1b behaviour and the permanent compatibility path. **With a `grant`** the worker's packing harness splits `inputs` into several GPU batches within the granted budget and reports one measurement per batch. |
-| `trim` | — | Release the caching allocator's **unused pool** (`torch.cuda.empty_cache()`, or `torch.mps.empty_cache()` on Apple Silicon), keeping weights, live tensors and the CUDA context. Valid in every state; a worker with no live CUDA does nothing and still replies `ok`. Reply carries a fresh memory sample (below) and, **new**, `released_mb` / `release_ms`: MiB the release actually handed back and the `empty_cache()` call's own wall time. Both **absent unless the release ran and could be measured**, which is what tells a release that gave the card memory from one that gave it nothing — the reply is `ok` either way, so a reply is not evidence of a release. Never an error path: a trim that could not measure anything is still an `ok`. |
+| `trim` | — | Release the caching allocator's **unused pool** (`torch.cuda.empty_cache()`, or `torch.mps.empty_cache()` on Apple Silicon), keeping weights, live tensors and the CUDA context. Valid in every state; a worker with no live CUDA does nothing and still replies `ok`. Reply carries a fresh memory sample (below) and, **new**, `released_mb` / `release_ms`: MiB the release actually handed back and the `empty_cache()` call's own wall time. Both **absent unless the release ran and could be measured**, which is what tells a release that gave the card memory from one that gave it nothing — the reply is `ok` either way, so a reply is not evidence of a release. Never an error path: a trim that could not measure anything is still an `ok`. A discrete CUDA or ROCm worker also returns the C heap it kept for its next batch (glibc `malloc_trim`, see "Freed host memory goes back to the OS"). |
 | `unload` | — | Calls `instance.unload()` if an instance was configured+loaded, replies `ok`, flushes, then exits 0. Valid in every state (a parked prewarmed worker is dismissed the same way). |
 | `ping` | — | Liveness. Reply `ok`. |
 
@@ -266,7 +268,7 @@ ignores them per the unknown-key rule and behaves exactly as before.
 | `fixed_mb` | the part of `mb` a batch costs whatever its size: the fitted intercept, or the allocated growth the replica still holds since load when that is larger, times the pool margin; 0 before the cost is fitted, and absent from an older orchestrator, which means 0. The clamp scales only the rest: `unit_budget × (spendable − fixed_mb) / (mb − fixed_mb)`. What the worker still holds allocated since its load, up to `fixed_mb`, counts as spendable, because the batch does not allocate it again. On a discrete GPU's reading with `fixed_allocated_mb`, held MiB count at `fixed_mb / fixed_allocated_mb`. On a `"ram"` worker the held part is the resident growth earlier batches of the same window left, while free RAM is above the reserve |
 | `fixed_allocated_mb` | the same fixed part in allocated MiB, before the pool margin; 0 before a fit and on the CPU device, absent from an older orchestrator. A discrete GPU worker (an `"nvml"`, `"amdgpu-sysfs"` or `"torch"` reading without GTT) credits held memory as `min(fixed_mb, held × fixed_mb // fixed_allocated_mb)` when `0 < fixed_allocated_mb ≤ fixed_mb`. Otherwise, and on Metal and APUs, held MiB count one for one |
 | `device_reserve_mb` | the free VRAM the ledger keeps for other programs on a discrete GPU; 0 on the CPU device, an APU and a Mac, which use `ram_reserve_mb`; absent from an older orchestrator. The clamp counts a discrete reading's free memory only above it, and `free_mb` is still reported as read. Between batches it can trigger a pressure release ("Reactive shrink and trim") |
-| `ram_reserve_mb` | free host RAM the orchestrator keeps for the rest of the machine: the reserve of the grant's device when that device is host RAM (the CPU device, an APU, or the Mac GPU against `hw.memsize`), otherwise the CPU device's reserve for a RAM booking. The clamp counts free RAM only above it. 0 on a grant neither priced nor booked in host RAM |
+| `ram_reserve_mb` | free host RAM the orchestrator keeps for the rest of the machine: the reserve of the grant's device when that device is host RAM (the CPU device, an APU, or the Mac GPU against `hw.memsize`), otherwise the CPU device's reserve for any host RAM booking, including one fully covered by resident growth (`ram_mb` is zero). The clamp counts free RAM only above it. 0 on a grant neither priced nor booked in host RAM |
 | `keep_pool` | `true` only at macOS warning: free RAM below `ram_reserve_mb` then comes out of new memory only, and the pool the replica holds is kept, in the grant and in an MPS worker's clamp until its reading shows macOS paging. When `false` or absent (an older orchestrator) that deficit comes off the pool |
 | `ram_mb` | host RAM a CUDA or ROCm worker's window may add to its resident set: its booking on the CPU device less the growth it already holds. 0 when nothing is booked. The batch runs at the smaller of the device and host budgets |
 | `ram_fixed_mb` | size-independent part of `ram_mb`, including first-window startup, rounded up to MiB. Resident growth already credited against the booking reduces this part first. Defaults to 0 for older grants. If spendable host RAM falls below the booking, subtract this fixed part from both amounts before scaling the unit budget. Round down with a one-unit minimum. If the fixed part alone uses the booking, shrink to one unit on a shortfall |
@@ -601,8 +603,9 @@ the field takes no reserve from it. Its host RAM is checked separately
 against `grant.ram_mb`, and a batch that check shrank
 reports `clamped.reason = "host_ram"`. Above the reserve, this check credits
 growth since the start of this window still resident both after a successful
-batch and immediately before the next batch. Credit never exceeds the booking
-and requires both RSS measurements. Reuse is an estimate because live outputs
+batch and immediately before the next batch. Credit is bounded by the booking
+plus the heap returned between windows. It requires both RSS measurements.
+Reuse is an estimate because live outputs
 can also contribute to RSS. At or below the reserve there is no credit.
 
 Uncredited, the
@@ -1493,17 +1496,27 @@ and a "peak" under the current reading is a reading of nothing.
 fresh `"ram"` sample, like any successful trim, and the sample is unchanged
 because nothing was freed: there is no allocator pool to hand back.
 
-**Freed host memory goes back to the OS.** Every worker calls glibc's
-`malloc_trim(0)` at load end, after each batch's timed section and after each
-`predict` reply, so the resident figures (`rss_at_load_mb`, `rss_after_mb`, a
-`"ram"` sample's `allocated_mb`) hold live memory and not what the C heap kept
-of earlier batches. Without glibc it is a no-op. A CUDA or ROCm worker is
-spawned with `MALLOC_ARENA_MAX=4` rather than the fixed thresholds of a worker
-on the CPU device (which gets them on any host): with glibc's default arena
-count, pages freed on one thread stayed fragmented and the trim left about 1
-GB above the load level with doctr run on the CPU (0.1 GB with the cap), and
-the thresholds doubled the time of the host-side preprocessing (decode,
-resize, normalize) a GPU worker runs inside every batch.
+**Freed host memory goes back to the OS.** Workers call glibc's
+`malloc_trim(0)` after load. CPU, MPS, APU and unidentified devices
+also trim after each timed batch and each `predict` reply. On systems
+without the glibc function these calls have no effect.
+
+Discrete CUDA and ROCm workers default to `MALLOC_ARENA_MAX=4`.
+They trim after the first batch to measure start-up memory, then reuse
+host buffers across batches. They trim after a failed prediction, on
+a `trim` request, or when `IDLE_HEAP_TRIM_SECONDS` (1 s) elapses after a
+`predict` reply. Another prediction restarts the timer. A ping does not.
+If the worker cannot poll an unbuffered protocol pipe or socket, it
+trims immediately after the reply.
+
+A busy worker's `rss_after_mb` can stay close to `peak_rss_mb`. The
+orchestrator subtracts resident growth from the next host RAM booking.
+A trim can occur after the orchestrator reads RSS. The worker adds
+the measured drop to the next window's fixed host cost. This applies
+even when the grant expects no fresh allocation (`ram_mb` is zero).
+Memory the window regrows counts towards that cost. If the orchestrator
+already saw the trim, this conservative check can shrink the first batch
+when RAM is tight. The worker keeps this amount locally.
 
 The worker resets torch's peak counters before each measured batch, so peaks
 are per-batch rather than cumulative. A worker that packs one request frame

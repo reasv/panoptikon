@@ -72,7 +72,12 @@ Behavior (important)
   both to 131072 bytes reduced peak RSS but slowed docTR and OpenCLIP.
   Compare rising and falling batch sizes with separate local profiles
   for each setting. The calibration key omits allocator settings.
-  CUDA and ROCm workers use a separate arena limit.
+  CUDA and ROCm workers use a separate arena limit. On discrete GPUs
+  `memory.defers_heap_trim` allows host buffer reuse after the first batch.
+  Trim on a failed prediction, a `trim` request or one second after the last
+  prediction reply. Only a prediction restarts the timer. A grant can
+  count released pages as resident if a trim races the orchestrator's RSS
+  reading. Include `memory.take_trimmed_heap_mb()` in the next host check.
 - Desktop supervision: the hidden `--desktop-managed` flag enables parent
   control over stdin (`shutdown` or EOF use the normal graceful path), exposes
   policy-scoped `desktop_managed` in client config (only when that policy's
