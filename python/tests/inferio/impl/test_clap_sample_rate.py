@@ -2,10 +2,9 @@
 
 `ClapFeatureExtractor` does not resample: it compares the rate it is handed
 against the checkpoint's own (48 kHz for every shipped CLAP) and raises on a
-mismatch, warning when it is handed nothing at all. The `audio_tracks` handler
-decodes at 16 kHz unless the group says otherwise, so the two ends have to be
-pinned together: the registry declares one rate to the decoder and the same
-rate to the impl, and the impl passes it to the processor on every batch.
+mismatch, warning when it is handed nothing at all. Raw audio carries no
+rate. The registry aligns the decoder and impl rates, and the impl passes
+its declared rate to the processor on every audio batch.
 
 Model-free: the processor and the model are fakes, `load` is stubbed.
 """
@@ -117,9 +116,9 @@ def test_processor_is_told_the_declared_rate():
     assert call["lengths"] == [1_440_000] * 3
 
 
-def test_a_16_khz_payload_is_refused_rather_than_embedded():
-    """The pre-fix defect, stated as the failure it now is: a group left at
-    the handler's 16 kHz default cannot reach the model at all."""
+def test_processor_rejects_a_mismatched_declared_rate():
+    """The processor checks the declaration against the checkpoint.
+    It cannot identify the original decode rate from a bare array."""
     processor = FakeProcessor()
     model = loaded_model(16000, processor)
 
@@ -136,6 +135,7 @@ def test_registry_declares_the_same_rate_to_both_ends():
 
     assert declared == CHECKPOINT_RATE
     assert group["config"]["sample_rate"] == declared
+    assert ClapModel("fixture").sample_rate == declared
 
 
 def test_text_inputs_never_reach_the_feature_extractor():
