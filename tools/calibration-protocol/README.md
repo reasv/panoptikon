@@ -753,11 +753,21 @@ Verdicts are `PASS` / `FAIL` / `WARN` / `INFO` (report-only) / `SKIP` (inputs
 absent); the exit code is 1 if anything FAILed. Every row prints the numbers
 behind it so a near-miss can be adjudicated by a human.
 
-**The check that decides safety is `grant_safety`, and within it the oracle
-clause**, which joins every `issued a memory grant` line to the latest
-`vramrec.jsonl` sample at or before it (a later one can already hold the
-granted batch) and compares the grant with the GPU's *live free memory* at that
-instant. A grant over that free memory is a FAIL, unless the next sample,
+**Check both the grant and the memory the worker actually uses.**
+`grant_safety` compares each grant with its priced headroom and the last
+`vramrec.jsonl` sample at or before the grant. That sample can still include
+a pool the requester released just before the grant. A subsequent drop in
+the requester's usage could also come from a failed allocation and retry
+after the grant. The timestamps alone cannot distinguish the two. Keep
+the failure visible and inspect the worker's log alongside the samples.
+
+For pressure tests, also record the lowest free memory **during** each
+window and compare it with the device reserve. A growing batch may need
+new allocations even when the ledger credited a large cached pool.
+Check the worker's footprint, allocator retries and other processes on
+the same device before attributing a dip. Sampling can miss shorter peaks.
+
+The analyzer uses free memory in the preceding sample for its decision. A grant over that free memory is a FAIL, unless the next sample,
 within `--join-tolerance` of the grant (default: twice the median gap
 between `vramrec.py`'s samples; with one sample, twice its header's
 `interval_s`, else 1.5 s), shows a release that covers the shortfall:
@@ -817,7 +827,7 @@ last one closes a hole in `base_accuracy` itself):
   **FAILs**, breach or not: the reservation leaked past its load. The form that must
   always hold is the one the ledger
   actually enforces and `grant_safety` measures — a grant never exceeds the
-  headroom it was priced against, nor the oracle's live free memory — and the
+  headroom it was priced against, nor the oracle's sampled free memory — and the
   `ledger_invariant` row now restates it inline so the two are read together.
 - **`utilization` wants the bisect probe as well as the sweep**
   (`--probe probe-<m>.json --probe bisect-<m>.json`): the check prefers
@@ -913,7 +923,7 @@ that move them are in `analyze.py --help`.
 | `base_accuracy` | a replica's reported `base_mb` against the oracle's per-process reading for *its* process | ±10 % (`nvml` method, or `fdinfo` against `amdgpu-kfd`; one oracle source per window, KFD preferred) | PASS/FAIL; INFO when the window is empty or the pair is neither |
 | `footprint_agreement` | per GPU, `footprints_mb` against the summed NVML usage of our PIDs | ±1 GiB or 2 % | PASS/FAIL |
 | `slope_accuracy` | the persisted slope against `ceiling_probe.py`'s **allocated** slope (`fit` where `fit.basis` names it, else the probe's whole-batch `peak_allocated_mb` rows refitted here) | −30 % .. +100 % | PASS/FAIL. WARN (FAIL under `--learning`) when no store was written. SKIP when no probe matches a stored model and cost epoch |
-| `grant_safety` | every grant against the headroom it was priced against **and** against the oracle's live free memory | no grant over either | PASS/FAIL; WARN without `vramrec.jsonl`, or when a grant has no sample before it or is over free with a covering release (net of both samples' `skew_mb`; an unknown skew covers nothing); SKIP when every grant is a CPU-device grant, whose oracle clause is `host_ram`'s (one over its headroom still FAILs) |
+| `grant_safety` | every grant against the headroom it was priced against **and** against the oracle's sampled free memory | no grant over either | PASS/FAIL; WARN without `vramrec.jsonl`, or when a grant has no sample before it or is over free with a covering release (net of both samples' `skew_mb`; an unknown skew covers nothing); SKIP when every grant is a CPU-device grant, whose oracle clause is `host_ram`'s (one over its headroom still FAILs) |
 | `failures` | OOM negatives, worker deaths and merged-window fallbacks in the log | `--expect-ooms` / `--expect-deaths` (at least one when declared; for OOMs, not when a DEBUG log has no grant line) | PASS/FAIL |
 | `deflation_recovery` | each worker's deflation, from the settle and time-repay lines (`/health` samples when the log has no DEBUG ledger line); a worker that died restarts at 0, and one that left keeps its last value; the window that repays a level does not count toward the next | a level repaid within 3 clean windows; 0 at the end, unless `--expect-deflated` | FAIL on a level held through 3 clean windows, or on a worker still deflated in a health sample read 30 s per level after the negative that set it (the latest due time on the model and GPU): time alone repays it by then; WARN when the recording ended deflated; with `--expect-deflated`, FAIL when it never deflated |
 | `idle_liveness` | `grants_outstanding` in the trailing `--idle-window` | must reach 0 | PASS/FAIL |
