@@ -43,9 +43,10 @@ What it does, in order
    same database - fires the scenario's timed hog events, waits for the queue
    to drain. S3 then restarts the gateway (`--restarts` times) and runs the
    whole chain again each time, on a fresh database.
-6. Snapshots jobs / failures / metadata / health, copies
-   `calibration.toml` out as `calibration.after.toml`, stops everything in the
-   reverse order it started them, copies `panoptikon.log`.
+6. Snapshots jobs, failures, metadata and health, then stops the processes
+   in reverse order and copies `panoptikon.log` and `calibration.after.toml`.
+   The gateway can flush pending measurements as it shuts down. Taking the
+   snapshot after each stop captures the file the next gateway reads.
 7. Writes `legs.json`: every resolved parameter, every process, every event
    with its wall clock, and the `analyze.py` command line for this scenario.
 
@@ -2286,6 +2287,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         leg.mark("store_seeded", source=str(args.seed_calibration))
 
     fds: Optional[FdRecorder] = None
+    save_final_store = False
     outcome = "incomplete"
     stop_on_signals()
     try:
@@ -2387,12 +2389,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             suffix = "" if restart == 1 else str(restart)
             store = ("calibration.after-first.toml" if restart == 1
                      else f"calibration.before-restart{restart}.toml")
-            leg.snapshot_calibration(store)
             save(f"{base}/api/inference/health",
                  leg.path(f"health-before-restart{suffix}.json"))
             leg.mark("gateway_stopping_for_restart", round=restart)
             leg.mark("gateway_stopped",
                      how=leg.supervisor.stop(gateway))
+            leg.snapshot_calibration(store)
             if fds is not None:
                 fds.stop()
             time.sleep(3.0)
@@ -2438,7 +2440,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         leg.mark("settling", seconds=args.settle)
         time.sleep(args.settle)
         save(f"{base}/api/inference/health", leg.path("health-end.json"))
-        leg.snapshot_calibration("calibration.after.toml")
+        save_final_store = True
     except KeyboardInterrupt as exc:
         outcome = "interrupted"
         leg.mark("interrupted", signal=str(exc) or "SIGINT")
@@ -2464,6 +2466,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pass
         stopped = leg.supervisor.stop_all()
         leg.mark("processes_stopped", **stopped)
+        # Interrupted legs must not present a partial store as the final result.
+        if save_final_store:
+            try:
+                leg.snapshot_calibration("calibration.after.toml")
+            except OSError as exc:
+                outcome = f"error: {type(exc).__name__}: {exc}"
+                leg.mark("error", error=str(exc))
         leg.copy_log()
         plan["outcome"] = outcome
         plan["events"] = leg.events

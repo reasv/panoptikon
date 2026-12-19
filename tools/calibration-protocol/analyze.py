@@ -3537,8 +3537,8 @@ def check_restart_resume(ctx: Context) -> Verdict:
 def _restarts(legs: Optional[Dict[str, Any]], root: Optional[Path]
               ) -> List[Tuple[float, Optional[Dict[str, Any]], str]]:
     """Each S3 restart in `legs.json` (`gateway_stopped`), with the store
-    snapshot `legs.py` took before it: `rounds[n].store_before`, or the file
-    name it uses (`calibration.after-first.toml`, then
+    snapshot taken after the stop. Use `rounds[n].store_before` or the
+    default filename (`calibration.after-first.toml`, then
     `calibration.before-restart<n>.toml`)."""
     rounds = {row.get("round"): row for row in (legs or {}).get("rounds") or []}
     out = []

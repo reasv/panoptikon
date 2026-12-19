@@ -133,8 +133,8 @@ from a thread; wait for `/api/client-config`; create the
 extraction job — one per `--models` id, in order, in the same database — and
 fire the scenario's timed hog events (one the jobs end before is marked
 `hog_event_void` and not fired); wait for the queue;
-snapshot jobs / failures / metadata / health and `calibration.after.toml`;
-stop everything in reverse; copy `panoptikon.log`. Then `legs.json`: every
+snapshot jobs / failures / metadata / health; stop everything in reverse;
+copy `calibration.after.toml` and `panoptikon.log`. Then `legs.json`: every
 resolved parameter, every event with its wall clock and monotonic `t_mono`,
 every process and its exit code, and the `analyze.py` command line for this
 scenario. SIGTERM, SIGHUP (an ssh drop; not under nohup) or SIGBREAK ends a
@@ -169,7 +169,8 @@ gateway is stopped and restarted (`--restarts N` times, default 1), and every
 Re-creating `cal` does not empty it, so the first round's extractions would
 leave the resumed jobs nothing to do, and a resume has to show work starting
 from the persisted store. Restart *r* writes `calibration.after-first.toml`
-(r = 1) or `calibration.before-restart{r}.toml`, `health-before-restart{r}.json`
+(r = 1) or `calibration.before-restart{r}.toml` (the store as the stopped
+gateway left it, which the restarted one reads), `health-before-restart{r}.json`
 and `metadata-after-restart{r}.json` (no suffix for r = 1), and its jobs are
 tagged `-resume{r}`, `-resume{r}-2` … (`-resume` for r = 1). `legs.json`
 records each `rounds` entry (database, the store it started from) and each
@@ -926,7 +927,7 @@ that move them are in `analyze.py --help`.
 | `ramp_progress` | `unit_budget` / `fit_samples` / the working size over time | — | INFO |
 | `calibration_learned` | the same three numbers, as a verdict | see below | FAIL only under `--learning` |
 | `batch_growth` | each worker's `/health` `unit_budget`, `knee_units` (W) and `trial_units` (T) per residency (a residency ends at a sample that does not list the worker, and at an S3 restart) against the gain rule in `ramp.rs`, and the kept-size lines' logged rates where present | see below | FAIL past a bound or on a kept size its rates cannot have placed; WARN when a move cannot be tied to a trial because there is no log, or a larger size was kept at a median rate not above the one it left; SKIP without `healthrec.jsonl`, with no working size, or under the retired ramp (grant lines with `ramp_step`, none with `working_units`) |
-| `restart_resume` | after each `gateway_stopped` in `legs.json`, the first sample of each worker against the store snapshot taken before it (`plan.rounds[].store_before`, else `calibration.after-first.toml` / `calibration.before-restart<n>.toml`) | `knee_units` = the stored size, `knee_is_local`, `max_units_measured` ≥ the stored anchor | FAIL on a mismatch; WARN when nothing was comparable (no fit, so it opens at the seed; several stored rows for one model; a trial ran before the first sample); SKIP with no restart, no readable snapshot or the retired ramp |
+| `restart_resume` | after each `gateway_stopped` in `legs.json`, the first sample of each worker against the store snapshot taken after that stop, i.e. the file the restarted gateway read (`plan.rounds[].store_before`, else `calibration.after-first.toml` / `calibration.before-restart<n>.toml`) | `knee_units` = the stored size, `knee_is_local`, `max_units_measured` ≥ the stored anchor | FAIL on a mismatch; WARN when nothing was comparable (no fit, so it opens at the seed; several stored rows for one model; a trial ran before the first sample); SKIP with no restart, no readable snapshot or the retired ramp |
 | `host_ram` | each host-RAM booking (a CPU-device grant's `mb` less its own pool, exactly; a GPU grant's `ram_new_mb`, its exact fresh share, where the line logs it; on an older line `ram_mb` with a non-zero `ram_reserve_mb`, as an upper bound) against the oracle's host free RAM before it (`MemAvailable − SReclaimable`, within the commit left under strict overcommit and the cgroup's room where the sample recorded them: `cpu.rs`'s Linux rule) and the reserve (`/health` CPU `reserve_mb`, else `cpu.rs`'s total/10 within [min(2 GiB, total/4), 16 GiB]) | see below | FAIL over free with no covering release; WARN for a covered one, a booking into the reserve the gateway's own reading did not allow, a GPU `ram_mb` past the room, a booking with no sample before it, or time under the reserve our workers' growth caused; SKIP with no booking, no `mem` block, or a scope mismatch |
 | `batch_coverage` | the `seq` of each replica's `recent_batches` across health samples: a number no sample showed is a batch the recording missed; batches a worker runs after its last sample are not counted, so PASS means no gap between samples, not that every batch was seen | none missed | PASS/WARN; SKIP without `healthrec.jsonl` or when no sample showed a batch |
 

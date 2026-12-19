@@ -23,6 +23,7 @@ from calibration_test_support import load_script
 
 HERE = Path(__file__).resolve().parents[1]
 legs = load_script("_calib_legs_restart_models", HERE / "legs.py")
+analyze = load_script("_calib_analyze_store_snapshot", HERE / "analyze.py")
 
 CHAIN = ["tags/wd-vit-tagger-v3", "clip/apple_MobileCLIP-S1",
          "textembed/all-MiniLM-L6-v2"]
@@ -181,7 +182,7 @@ def test_every_model_of_the_chain_resumes_after_the_restart(run_leg):
         assert (directory / f"jobs{tag}.json").is_file()
     assert plan["restarts"] == 1
     # The store each round started from: none was seeded, and the restart's
-    # is the snapshot taken before the gateway stopped.
+    # is the file the gateway left on disk after shutdown.
     assert plan["rounds"] == [
         {"round": 0, "index_db": "cal", "store_before": None},
         {"round": 1, "index_db": "cal2",
@@ -283,3 +284,69 @@ def test_the_plan_states_how_many_restarts(scenario, restarts, tmp_path,
     assert legs.main(["--scenario", scenario, "--config", str(config),
                       "--no-dotenv", "--dry-run"]) == 0
     assert json.loads(capsys.readouterr().out)["restarts"] == restarts
+
+
+@pytest.fixture
+def shutdown_writes(monkeypatch, tmp_path):
+    """Each gateway stop writes `knee_units = <its number>` to the store."""
+    store = tmp_path / "run" / "S3" / "root" / "data" / "inferio" / "calibration.toml"
+    stop = legs.Supervisor.stop
+    count = []
+
+    def stopping(self, child, grace=None):
+        if child.name.startswith("gateway") and child.popen.poll() is None:
+            count.append(child.name)
+            store.write_text(f"[[profile]]\nknee_units = {len(count)}\n",
+                             encoding="utf-8")
+        return stop(self, child, grace)
+
+    monkeypatch.setattr(legs.Supervisor, "stop", stopping)
+    return count
+
+
+def _knee(directory, name):
+    return analyze.read_toml(directory / name)["profile"][0]["knee_units"]
+
+
+def test_snapshots_hold_the_shutdown_write(run_leg, shutdown_writes):
+    rc, plan, _, directory = run_leg(None, "--restarts", "2")
+    assert rc == 0 and len(shutdown_writes) == 3
+    assert _knee(directory, "calibration.after-first.toml") == 1
+    assert _knee(directory, "calibration.before-restart2.toml") == 2
+    assert _knee(directory, "calibration.after.toml") == 3
+    # Check the snapshots through the restart analyzer as well.
+    assert [store["profile"][0]["knee_units"]
+            for _, store, _ in analyze._restarts(plan, directory)] == [1, 2]
+
+
+@pytest.mark.parametrize("fault", [SystemExit("tail failed"),
+                                   KeyboardInterrupt()])
+def test_a_leg_stopped_before_its_tail_has_no_after_toml(
+        run_leg, shutdown_writes, monkeypatch, fault):
+    save = legs.save
+
+    def failing(url, path, *args, **kwargs):
+        if path.name == "health-end.json":
+            raise fault
+        return save(url, path, *args, **kwargs)
+
+    monkeypatch.setattr(legs, "save", failing)
+    rc, plan, _, directory = run_leg()
+    assert rc == 1 and plan["outcome"] != "drained"
+    assert _knee(directory, "calibration.after-first.toml") == 1
+    assert not (directory / "calibration.after.toml").exists()
+
+
+def test_final_store_copy_failure_preserves_run_record(run_leg, monkeypatch):
+    snapshot = legs.Leg.snapshot_calibration
+
+    def failing(self, name):
+        if name == "calibration.after.toml":
+            raise OSError("failed to copy the final store")
+        return snapshot(self, name)
+
+    monkeypatch.setattr(legs.Leg, "snapshot_calibration", failing)
+    rc, plan, _, directory = run_leg()
+    assert rc == 1 and "failed to copy the final store" in plan["outcome"]
+    assert any(e["event"] == "processes_stopped" for e in plan["events"])
+    assert not (directory / "calibration.after.toml").exists()
