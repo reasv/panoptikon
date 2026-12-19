@@ -1,6 +1,7 @@
 """Unit tests for inferio.impl.utils.run_with_oom_retry. Torch-free: an
 injected fake exception class stands in for torch.cuda.OutOfMemoryError."""
 
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -79,6 +80,37 @@ def test_halves_on_oom_and_preserves_order():
     # 8 fails -> 4 fails -> 2 ok, then the remaining items in chunks of 2.
     assert calls == [8, 4, 2, 2, 2, 2]
     assert cache.call_count == 2
+
+
+def test_the_failed_attempt_is_unreachable_before_the_release_and_retry():
+    """A traceback keeps every frame's tensors alive. A release or a retry
+    while it is still referenced cannot reuse the failed attempt's memory."""
+
+    class Activation:
+        pass
+
+    attempts: list = []
+    seen: dict = {"call": [], "release": []}
+
+    def alive():
+        return [ref() is not None for ref in attempts]
+
+    def process(chunk):
+        seen["call"].append(alive())
+        activation = Activation()
+        attempts.append(weakref.ref(activation))
+        if len(chunk) > 1:
+            raise FakeOOM("CUDA out of memory")
+        return list(chunk)
+
+    with mock.patch(
+        "inferio.impl.utils.clear_cache",
+        side_effect=lambda: seen["release"].append(alive()),
+    ):
+        result = run_with_oom_retry(process, [1, 2], oom_exceptions=(FakeOOM,))
+    assert result == [1, 2]
+    assert seen["release"] == [[False]]
+    assert seen["call"] == [[], [False], [False, False]]
 
 
 def test_batch1_oom_raises_classified_error():

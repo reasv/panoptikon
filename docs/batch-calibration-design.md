@@ -2954,14 +2954,13 @@ The worker prices Qwen3-VL text at the larger of its processed token
 count and the byte estimate on every device, not only on Metal. Before
 this, a CUDA batch of short English texts beside one text of digits
 priced near the 21,000-unit seed could pad to about 65,000 tokens and
-fail. Stored and shipped fits keep epoch 5. A new price is never below
-the old one, so a learned unit budget never admits more text than it
-did. A slope measured on text with at least one token per 4 bytes is an
-upper bound. A slope measured on English prose, where the byte estimate
-runs about 5-10 % above the processed count, can under-predict dense
-text by that fraction, against about 3-4x before. A bump to epoch 6
-would remove that residual at the cost of every stored and shipped fit,
-including the Metal ones already measured at these prices.
+fail. Stored and shipped fits keep epoch 5. An individual input never costs
+fewer units than before. The shipped CUDA rows were fitted on the
+calibration corpus's word lists. Long words can use more than four
+bytes per token, so a fit learned on them can still underestimate the
+memory needed for dense text. Off Metal, Qwen3-VL retries a failed
+allocation with a smaller batch down to a single input. Changing the
+epoch would discard the Metal fits already made at these prices.
 
 An ID that changes its group's `unit` stops inheriting `seed_units`,
 `opening_units`, `canvas_pixels`, `tile_grid` and `max_tokens`. A changed

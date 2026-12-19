@@ -418,7 +418,14 @@ def run_with_oom_retry(
     chunk_size = max(1, min(initial_chunk_size or len(items), len(items)))
     results: list = []
     pos = 0
+    release = False
     while pos < len(items):
+        if release:
+            # Only now is the failed attempt unreachable: its traceback
+            # holds every frame's tensors, so a release inside `except`
+            # could free none of them.
+            release = False
+            clear_cache()
         chunk = items[pos : pos + chunk_size]
         try:
             out = list(process_chunk(chunk))
@@ -427,9 +434,12 @@ def run_with_oom_retry(
             device = any(isinstance(error, oom_exceptions) for error in chain)
             evidence = oom_evidence(chain)
             host_ram = not device and evidence is not None and evidence.host_ram
-            if not (device or evidence or any(
+            memory_event = device or evidence or any(
                 "out of memory" in str(error).lower() for error in chain
-            )):
+            )
+            # `err` goes with the `except`; the chain would outlive it.
+            chain = None
+            if not memory_event:
                 if not looks_like_index_limit(err):
                     raise
                 # Not a memory event: no OOM count, no `clear_cache()`.
@@ -446,8 +456,8 @@ def run_with_oom_retry(
                     exc_info=True,
                 )
                 continue
-            clear_cache()
             if len(chunk) == 1:
+                clear_cache()
                 # A device OOM earlier in the call outranks host RAM here.
                 prefix = (
                     OOM_HOST_RAM_PREFIX
@@ -472,6 +482,7 @@ def run_with_oom_retry(
                 len(chunk),
                 chunk_size,
             )
+            release = True
             continue
         if len(out) != len(chunk):
             raise RuntimeError(
