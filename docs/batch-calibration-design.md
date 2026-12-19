@@ -2322,8 +2322,9 @@ native Windows per GPU, as nvidia-smi's `driver_model.current` reports it
 (TCC cards fail the allocation and are excluded; MCDM, unmeasured, counts as
 WDDM), and every GPU on WSL2 or Docker Desktop, where the GPU is `/dev/dxg`.
 The host decides per GPU and tells each worker (`PANOPTIKON_SPILLS_TO_RAM`,
-read by `memory.spill_capable()`). Linux, MPS and the CPU device are
-unchanged. ROCm under WSL2 is not covered: WSL exposes no amdgpu sysfs, so
+read by `memory.spill_capable()`). MPS and the CPU device are unchanged.
+A CUDA GPU that fails the allocation gets a narrower release ("Linux CUDA and growing batches"). ROCm under WSL2 is
+not covered: WSL exposes no amdgpu sysfs, so
 such a GPU runs unpriced and without spill handling, and the host warns at
 startup.
 
@@ -2386,6 +2387,33 @@ startup.
   size. Another replica's pool on the same GPU is not in P either. The
   release before growth is what prevents these cases; the backstop only
   catches the large spills.
+
+### Linux CUDA and growing batches
+
+A larger batch can need new allocations even when the allocator has
+enough cached bytes. Its blocks may be too small for the new tensors.
+In a WD-ViT test with another program on the card, free memory fell to
+120–197 MiB for about one to two seconds against a 1 GiB reserve.
+Smaller dips lasted up to 18.5 seconds. The allocator retried twice.
+
+On Linux CUDA and Windows TCC, the worker checks a priced batch larger
+than any since the last cache release. If free memory above the reserve
+would cover the batch without reuse, it keeps the warm pool. If memory
+is tighter or the free reading is missing, it calls `empty_cache` and
+rereads free memory. This uses the same price as a pressure release.
+The worker records `regrow_after = "growth"` on regrowth. The release
+and regrowth can repeat as batches grow.
+
+The worker sends a fresh memory sample after a successful release when
+per-batch reporting is enabled. Otherwise the orchestrator can briefly
+count the same bytes as free and cached. During regrowth it may count
+the new allocation as both external usage and part of the grant until
+the next sample. That can reduce another replica's grant.
+
+This check cannot account for competing loads or grants the worker
+cannot see. A failed release leaves the existing pool in place. Unpriced
+windows retain the existing shrink rule. The growth check leaves the
+spill-host, ROCm, Metal, APU, CPU and grantless paths unchanged.
 
 ## Base measurement
 

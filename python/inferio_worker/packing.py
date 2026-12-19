@@ -1165,6 +1165,61 @@ def clamp_to_live_memory(
     return LiveBudget(shrunk, free_mb, free_source, ram_mb, clamped, gtt_mb, held_mb)
 
 
+def _batch_need_mb(
+    live: LiveBudget, grant_mb: int, fixed_mb: int, granted: int, priced: int
+) -> int:
+    """The grant's price of `priced` of its `granted` units: its fixed part
+    less what is held, and the per-unit rest pro rata, rounded up."""
+    per_unit_mb = max(grant_mb - fixed_mb, 0)
+    need_mb = max(fixed_mb - live.held_mb, 0)
+    return need_mb - (-per_unit_mb * priced // max(granted, 1))
+
+
+def release_before_growth(
+    live: LiveBudget,
+    device_reserve_mb: int | None,
+    grant_mb: int | None,
+    fixed_mb: int,
+    granted: int,
+    priced: int,
+) -> bool:
+    """Release the pool before a batch larger than every batch since the last
+    release on a CUDA GPU that fails a full allocation (Linux, a TCC card),
+    when free memory above the grant's `device_reserve_mb` is less than the
+    grant's price of this batch, or unread; returns whether it ran.
+
+    The ledger counts the whole pool as reusable, but a larger batch reuses
+    only part of the cached blocks of smaller ones and allocates the rest
+    beside them. Where free memory above the reserve could hold the batch
+    with no reuse at all, nothing is released. A grant without a price
+    (`mb` 0 or absent) is left to the window-start rule (`maybe_shrink`).
+    The caller asks only for a batch that outgrows the pool.
+    """
+    if (
+        not grant_mb
+        or grant_mb <= 0
+        or memory.device_kind() != "cuda"
+        or live.gtt_mb is not None
+    ):
+        return False
+    need_mb = _batch_need_mb(live, grant_mb, fixed_mb, granted, priced)
+    reserve_mb = device_reserve_mb or 0
+    if live.free_mb is not None and live.free_mb - reserve_mb >= need_mb:
+        return False
+    if not memory.empty_cache(memory.GROWTH_RELEASE):
+        return False
+    logger.info(
+        "free GPU memory (%s MiB) above the %d MiB reserve cannot hold a "
+        "batch of %d units priced at %d MiB without reusing cached blocks "
+        "too small for it; released the pool (empty_cache) before it",
+        "unread" if live.free_mb is None else live.free_mb,
+        reserve_mb,
+        priced,
+        need_mb,
+    )
+    return True
+
+
 def release_under_pressure(
     live: LiveBudget,
     previous_free_mb: int | None,
@@ -1210,9 +1265,7 @@ def release_under_pressure(
     if pool_mb is None:
         return False
     slack_mb = max(0, pool_mb - (memory.unreturnable_split_mb() or 0))
-    per_unit_mb = max(grant_mb - fixed_mb, 0)
-    need_mb = max(fixed_mb - live.held_mb, 0)
-    need_mb += -(-per_unit_mb * priced // max(granted, 1))
+    need_mb = _batch_need_mb(live, grant_mb, fixed_mb, granted, priced)
     if slack_mb - need_mb < MIN_RELEASE_MB:
         return False
     if not memory.empty_cache(memory.SHRINK_RELEASE):
@@ -1698,8 +1751,10 @@ def run_window(
 
     `emit_memory` (handshake `batch_memory_frames`) receives a fresh memory
     sample after every batch but the last, so the orchestrator sees the pool
-    grow mid-window. With negotiated receipts the frame also announces
-    the next attempted batch, including the first one and retries."""
+    grow mid-window, and after a release before a batch, so it sees the pool
+    shrink. With negotiated receipts the frame also announces the next
+    attempted batch, including the first one and retries, and carries the
+    sample taken after such a release."""
     unit = str(grant.get("unit") or "item")
     aggregation = str(grant.get("aggregation") or "count")
     budget = grant.get("unit_budget")
@@ -1828,14 +1883,18 @@ def run_window(
             _warn_mixed_batch_once(batch, raw_units)
         priced = batch_units(batch, units, aggregation)
 
-        # Where the driver spills instead of failing an allocation, the
-        # allocator never frees its cache to retry, so a larger batch would
-        # add fresh blocks beside cached ones too small to reuse.
+        # A larger batch adds fresh blocks beside cached ones too small to
+        # reuse. Where the driver spills instead of failing an allocation, the
+        # allocator never frees its cache to retry, so release always.
+        # Elsewhere the retry saves this worker, not the reserve kept for
+        # other programs: release only when free memory cannot cover that.
         spill_host = memory.spill_capable()
-        released = (
-            spill_host
-            and memory.outgrows_pool(priced)
-            and memory.empty_cache(memory.GROWTH_RELEASE)
+        released = memory.outgrows_pool(priced) and (
+            memory.empty_cache(memory.GROWTH_RELEASE)
+            if spill_host
+            else release_before_growth(
+                live, device_reserve_mb, grant_mb, fixed_mb, granted, priced
+            )
         )
         # The throughput comparator is kept: every growing batch on a spill
         # host regrows from a release, so they stay comparable.
@@ -1851,6 +1910,15 @@ def run_window(
             # The pre-batch free reading must include what was released.
             reading = memory.free_total_reading()
             live = live._replace(free_mb=reading.free_mb, free_source=reading.source)
+            if emit_memory is not None:
+                # The host nets free memory against our pool figure: a free
+                # reading of its own beside the pre-release pool would count
+                # the released memory twice.
+                fresh = memory.device_memory_sample()
+                if announce:
+                    previous_sample = fresh or previous_sample
+                elif fresh is not None:
+                    emit_memory(fresh)
         previous = live
 
         if announce and emit_memory is not None:

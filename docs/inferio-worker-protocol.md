@@ -124,11 +124,14 @@ silent.
 | `rss_before_mb` | a measurement map | the resident set at batch start |
 | `"nvml_process"` | `load` `ok`, a `base_method` value | a CTranslate2 engine's verified own-process CUDA footprint |
 
-Four behaviour changes ride with them. `max_input_units` is also sent to a
-GPU worker that books host RAM. A worker whose impl has batching off still
+These behaviour changes ride with them. `max_input_units` is also sent to
+a GPU worker that books host RAM. A worker whose impl has batching off still
 applies it. A worker that runs out of host RAM outside a request handler
 exits with status 4. The ROCm `torch < 2.6` mask check moved from the
-handshake to `load` ("Environment").
+handshake to `load` ("Environment"). On a CUDA GPU that fails a full
+allocation, `regrow_after = "growth"` can now appear. With per-batch memory
+frames, a granted `predict` sends a sample taken after any release before a
+batch ("Per-batch memory frames").
 
 Contract between the Rust orchestrator (parent) and a Python inference worker
 (child process). Companion to `inferio-rust-orchestrator-design.md` §4.
@@ -1252,7 +1255,7 @@ A measurement map describes one GPU batch the worker actually ran:
 | `spilled` | `true` when, after this batch, the worker's pool exceeded NVML's used memory on the GPU by more than 512 MiB, both from one sample: part of the pool is in system memory. Only on CUDA under the Windows display driver (native Windows, WSL2, Docker Desktop). A negative sample the host deflates on without further corroboration; the batch's outputs are valid. The worker then releases the pool and runs the rest of the window at half this batch's size, never above the grant; once a spill outlives its release, it releases nothing until a batch does not spill, and still halves. On the grantless path it halves nothing, since the window is one call (design doc, "Windows display driver: the pool outgrows the card") |
 | `next_over_budget` | `true` when the next item in packing order would have pushed this batch past the grant's `unit_budget`, as the harness priced it, and the batch carries at least half of that budget: it is as full as whole items allow. Never on a window's last batch, nor on a batch the shape ceiling, the memory clamp or `user_cap_items` stopped while the next item still fit. The orchestrator counts such a batch as having run at its budget even below `FULL_BATCH_RATIO` of it. Absent/false otherwise |
 | `regrow_mb` | **new**: pool MiB the **first** batch after a release grew back, `peak_reserved_mb − reserved_before_mb`. Absent on every other batch, and after a release that returned nothing. The `cudaMalloc`s happen inside `predict`, so this batch's `duration_ms` *contains* the re-grow and is not a measurement of it |
-| `regrow_after` | **new**: which release the re-grow followed — `"trim"` (the orchestrator asked), `"shrink"` (this worker's own reactive rule, including a mid-window pressure release), or on a host whose driver spills to system memory `"growth"` (released before a batch larger than every batch since the last release) or `"spill"` (released after a `spilled` batch). Present with `regrow_mb`. Each is a different population with a different remedy; the orchestrator reports only `"trim"` |
+| `regrow_after` | **new**: which release the re-grow followed — `"trim"` (the orchestrator asked), `"shrink"` (this worker's own reactive rule, including a mid-window pressure release), `"growth"` (released before a batch larger than every batch since the last release, always on a host whose driver spills to system memory, and on a CUDA GPU that fails a full allocation only when free memory above the grant's `device_reserve_mb` is below the grant's price for that batch or unread), or on a spilling host `"spill"` (released after a `spilled` batch). Present with `regrow_mb`. Each is a different population with a different remedy; the orchestrator reports only `"trim"` |
 | `trimmed` | `true` on the **first** measurement of a window the worker's reactive shrink released the allocator pool before (see "Reactive shrink and trim"). Advisory: it explains why this batch grew the pool from (near) nothing and why its throughput is not comparable to the previous window's. Absent/false normally |
 | `oom_class` | **new 2026-09-04**: present exactly when `oom` is `true`, as `{source, exception, free_mb_at_failure, device, host_ram?}` — *why* the harness called this an out-of-memory condition, so the orchestrator can trust a structural signal and corroborate a textual one instead of guessing from a message it never sees. Absent when `oom` is absent, and **absent means the worker saw no out-of-memory condition**, including on a batch that failed for some other reason: the orchestrator must not deflate on such a failure |
 | `free_mb` | **new 2026-09-04**: driver-reported free memory on the worker's GPU, read immediately **before** this batch ran — the very sample the defensive clamp compares against `grant.mb`, reported rather than discarded. Absent when nothing could be read, and absent on the grantless compatibility path, which takes no pre-batch reading |
@@ -1558,6 +1561,12 @@ every consumer rule is by capture instant. The rules:
   measurement watermark.
 - Frames are skipped after the window's **last** batch: the reply that follows
   carries the same sample.
+- **After a release before a batch** (a growth, spill-host or pressure
+  release), the next frame carries a sample taken after the release. With
+  announcements on, it rides in that batch's announcement. Otherwise it is
+  sent as a frame of its own, the first batch included. Without it, the
+  orchestrator's own free reading would count the released memory as both
+  free and our pool until the reply, and overstate the headroom.
 - **Batch-start announcements**, only when `request_receipts` was negotiated
   as well. The worker then writes one frame per packed batch attempt,
   immediately before `predict`, the first batch and retries included. Its

@@ -388,6 +388,11 @@ Behavior (important)
     before the pressure check. Respect probe backoff and check for cancelled
     requests after waiting. Debounce pressure requests separately so a
     recent trial release cannot delay the first response to a deficit.
+  - On a CUDA GPU that fails a full allocation, a worker releases its pool
+    before a batch larger than any since the last release only when free
+    memory above `device_reserve_mb` is below the batch's price or unread.
+    Otherwise keep the warm pool. After any release before a batch, send the
+    host a sample taken after the release.
   - Qwen3-VL embedding uses sliced SDPA on MPS. Keep the keys intact and
     preserve the original causal offset and padding for each query slice.
     The limit covers attention scores only. Verify vision and mixed text

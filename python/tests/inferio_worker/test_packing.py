@@ -3050,11 +3050,11 @@ def test_only_cuda_under_the_windows_display_driver_can_spill(
     assert memory.spill_capable()
 
 
-def run_growing_windows(cuda):
+def run_growing_windows(cuda, **options):
     """Windows of 2, 2, then 4 + 1, then 4 items at 100 MiB per item."""
     impl = caching_impl(cuda, [100])
     return [
-        run_items(impl, count, unit_budget=budget)
+        run_items(impl, count, unit_budget=budget, **options)
         for count, budget in ((2, 2), (2, 2), (5, 4), (4, 4))
     ]
 
@@ -3091,6 +3091,123 @@ def test_no_release_or_spill_flag_off_a_spill_capable_host(
     assert fake_torch.reserved == 2 * (8192 + 1000) * MIB
     assert fake_torch.empty_cache_calls == 0
     assert not any(m.get("spilled") for p in payloads for m in p["measurements"])
+
+
+@pytest.fixture
+def linux_cuda(fake_torch, monkeypatch, tmp_path):
+    """CUDA on Linux, where a full card fails the allocation."""
+    monkeypatch.setattr(memory, "DXG_DEVICE", str(tmp_path / "dxg"))
+    monkeypatch.setattr(memory.sys, "platform", "linux")
+    monkeypatch.delenv(memory.SPILL_VERDICT_ENV, raising=False)
+    monkeypatch.setattr(memory, "_malloc_trim", lambda: None)
+    return fake_torch
+
+
+# Every window granted 600 MiB, with 1024 MiB kept free for other programs.
+TIGHT = {"mb": 600, "device_reserve_mb": 1024}
+
+
+@pytest.mark.parametrize(
+    "others_mb, releases", [(6_369, True), (6_368, False), (6_000, False)]
+)
+def test_linux_cuda_releases_before_a_growing_batch_when_free_cannot_hold_it(
+    linux_cuda, monkeypatch, others_mb, releases
+):
+    """Before the batch of 4 the pool holds 200 MiB from batches of 2, and
+    free memory is 8192 - others - 200: 1623 leaves 599 above the reserve,
+    one short of the batch's 600 MiB price, so the pool is released first;
+    1624 leaves exactly the price, and more is ample. The clamp shrinks
+    nothing (the pool counts as spendable). Only the growing batch can
+    release."""
+    nvml_card(linux_cuda, monkeypatch, others_mb=others_mb)
+    payloads = run_growing_windows(linux_cuda, **TIGHT)
+    growing = payloads[2]["measurements"][0]
+    assert [m["items"] for m in payloads[2]["measurements"]] == [4, 1]
+    assert linux_cuda.empty_cache_calls == int(releases)
+    if releases:
+        assert growing["reserved_before_mb"] == 0, "released just before it"
+        assert growing["regrow_after"] == memory.GROWTH_RELEASE
+        assert growing["free_mb"] == 8192 - others_mb, "read after the release"
+    else:
+        assert growing["reserved_before_mb"] == 200
+        assert growing["free_mb"] == 8192 - others_mb - 200
+    others = [m for p in payloads for m in p["measurements"] if m is not growing]
+    assert all("regrow_after" not in m for m in others)
+    assert linux_cuda.reserved == 400 * MIB
+
+
+def test_linux_cuda_releases_before_a_growing_batch_without_a_free_reading(
+    linux_cuda, monkeypatch
+):
+    """Neither NVML nor torch can read free memory: the batch is treated as
+    one free memory may not hold."""
+
+    def unreadable():
+        raise RuntimeError("no device query")
+
+    monkeypatch.setattr(memory, "_nvml_memory", lambda: (None, None))
+    monkeypatch.setattr(linux_cuda, "mem_get_info", unreadable)
+    monkeypatch.setitem(memory._release_state, "armed", False)
+    monkeypatch.setitem(memory._release_state, "largest_units", None)
+    payloads = run_growing_windows(linux_cuda, **TIGHT)
+    assert linux_cuda.empty_cache_calls == 1
+    growing = payloads[2]["measurements"][0]
+    assert growing["regrow_after"] == memory.GROWTH_RELEASE
+    assert "free_mb" not in growing
+
+
+@pytest.mark.parametrize("case", ["memory-blind", "rocm", "release fails"])
+def test_no_growth_release_without_a_price_off_cuda_or_when_it_fails(
+    linux_cuda, monkeypatch, case
+):
+    """The tight card above (599 MiB above the reserve before the batch of 4).
+    A memory-blind grant has no price to compare; ROCm is not covered; a
+    release that raises is attempted once and the window runs on the pool
+    it has, as before."""
+    nvml_card(linux_cuda, monkeypatch, others_mb=6_369)
+    options = dict(TIGHT)
+    if case == "memory-blind":
+        options["mb"] = 0
+    elif case == "rocm":
+        monkeypatch.setattr(memory, "device_kind", lambda: "rocm")
+    else:
+
+        def fails():
+            linux_cuda.empty_cache_calls += 1
+            raise RuntimeError("driver busy")
+
+        monkeypatch.setattr(linux_cuda, "empty_cache", fails)
+    payloads = run_growing_windows(linux_cuda, **options)
+    assert [len(p["outputs"]) for p in payloads] == [2, 2, 5, 4]
+    assert all("regrow_after" not in m for p in payloads for m in p["measurements"])
+    assert payloads[2]["measurements"][0]["reserved_before_mb"] == 200
+    assert linux_cuda.empty_cache_calls == (case == "release fails")
+
+
+@pytest.mark.parametrize("announce", [True, False])
+def test_a_release_before_a_batch_reaches_the_host_before_the_batch(
+    linux_cuda, monkeypatch, announce
+):
+    """The host nets its own free readings against our pool figure. After
+    the release before the growing batch it gets a sample taken after the
+    release, both halves together; before, the release reached it only with
+    the reply. With batch announcements the sample rides in the announcement;
+    without, it is a frame of its own."""
+    nvml_card(linux_cuda, monkeypatch, others_mb=6_369)
+    impl = caching_impl(linux_cuda, [100])
+    run_items(impl, 2, **TIGHT)
+    frames = []
+    packing.run_window(
+        impl,
+        items(4),
+        grant(unit_budget=4, batch_starts=announce, **TIGHT),
+        emit_memory=frames.append,
+    )
+    assert linux_cuda.empty_cache_calls == 1
+    assert len(frames) == 1
+    assert frames[0]["reserved_mb"] == 0
+    assert frames[0]["free_mb"] == 8192 - 6_369
+    assert ("next_batch_units" in frames[0]) is announce
 
 
 def test_the_backstop_needs_nvml(fake_torch, monkeypatch):
@@ -3634,6 +3751,8 @@ def test_a_pressure_release_is_not_repeated_until_the_pressure_deepens(
     def window(drop_mb):
         fake_torch.reserved = 6_000 * MIB
         fake_torch.free = 9_000 * MIB
+        # The pool has run batches of two: its first batch is no growth.
+        monkeypatch.setitem(memory._release_state, "largest_units", 2)
 
         def batch(n):
             fake_torch.free = drop_mb * MIB

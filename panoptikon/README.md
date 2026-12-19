@@ -829,7 +829,11 @@ Docker Desktop), the default reserve on each CUDA GPU is that 1 GiB flat:
 another program's growth into the last gigabyte would spill our batches
 silently and make inference several times slower. On an 8 GiB card that
 reserve is an eighth of the memory, which only a model whose batches would
-otherwise fill the card gives up. The Desktop app edits `margin` under
+otherwise fill the card gives up. On Linux, before an NVIDIA GPU worker
+runs a batch larger than any since it last released its cached GPU memory,
+it releases that cache first when the free memory above the reserve could
+not hold the batch. This makes it less likely that the batch uses memory
+held in reserve. The Desktop app edits `margin` under
 Server → GPU memory.
 That is why the shipped configs carry these keys as comments — an uncommented
 default would freeze on your disk and never track a later change. And UUID
