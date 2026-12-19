@@ -304,6 +304,8 @@ def no_spawn(monkeypatch):
 def test_without_any_pidfd_the_worker_runs_unguarded(no_spawn, caplog) -> None:
     import ctypes
 
+    # A container's PID 1 shell can be pytest's parent and bypass pidfd lookup.
+    no_spawn.setattr(os, "getppid", lambda: 2)
     no_spawn.delattr(os, "pidfd_open", raising=False)
     no_spawn.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: object())
     entry._arm_group_guard()
