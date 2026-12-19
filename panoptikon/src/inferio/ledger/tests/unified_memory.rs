@@ -1,6 +1,43 @@
 //! Unified-memory devices: MPS, AMD APUs and CPU-only hosts.
 use super::*;
 
+#[test]
+fn exhausted_metal_workers_back_off_across_reloads_without_a_permanent_refusal() {
+    let ledger = mps_ledger();
+    let window = |outcome| {
+        let handle = loaded_mps(Some(110_100));
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+        push_ram(&handle, 110_100, 100_000, 1732, 360);
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        let before = token.grant().unit_budget;
+        let verdict = token.finish(outcome);
+        let worker = &ledger.health()[0].workers[0];
+        assert_eq!(worker.grants_outstanding, 0);
+        (before, worker.death_cap_units, verdict)
+    };
+    let exhausted = WindowOutcome::Responded {
+        oom: Some(ErrorFrameOom::ExhaustedMps),
+    };
+    let ordinary = WindowOutcome::Responded {
+        oom: Some(ErrorFrameOom::Marker),
+    };
+    assert_eq!(window(ordinary).1, None);
+    let (units, cap, first) = window(exhausted);
+    assert!(first.is_none());
+    assert_eq!(cap, Some((units / 2).max(1)));
+    let (next, _, clean) = window(WindowOutcome::Responded { oom: None });
+    assert!(next <= cap.unwrap() && clean.is_none());
+    for _ in 1..OOM_WINDOWS_AT_FLOOR {
+        assert!(window(exhausted).2.is_none());
+    }
+    let verdict = window(exhausted)
+        .2
+        .expect("bound consecutive cold failures");
+    assert!(verdict.refusal_duration.is_some());
+    assert!(ledger.was_condemned("g/a", MPS_GPU));
+    assert!(ledger.lock().remembered_working_sets.is_empty());
+}
+
 /// The unified-memory total is adopted from the first worker, unmoved by an
 /// agreeing report, re-adopted when the wired limit moves, and refused
 /// outside `0 < reported <= host RAM`.

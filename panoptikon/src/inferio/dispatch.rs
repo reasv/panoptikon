@@ -11,8 +11,10 @@
 //! is the GPU batch, bounded in items. Windows never mix user cap values.
 //! Unit counts here are estimates; the worker reprices after decode.
 //!
-//! A merged window failing with a [`WorkerError`] is retried per request; a
-//! fatal error fails the requests the dead worker held and takes the whole
+//! A merged window failing with a [`WorkerError`] is retried per request
+//! unless a granted prediction exhausted the process's Metal allocator.
+//! In that case the dispatcher retires it and returns transient slots.
+//! A fatal error fails the requests the dead worker held and takes the whole
 //! model down; the requests still queued go back to their callers
 //! ([`Unsent`]) for the reloaded model. Every exit settles the window's grant.
 //! See docs/batch-calibration-design.md, "Dispatcher windows and the batch
@@ -1297,6 +1299,39 @@ async fn run_batch_inner(
     (batch, outcome)
 }
 
+fn exhausted_mps(err: &anyhow::Error, grant: Option<&Grant>) -> bool {
+    // Only a booked window has the restart cap and consecutive-failure guard.
+    grant.is_some()
+        && err
+            .downcast_ref::<WorkerError>()
+            .is_some_and(|e| e.exhausted_mps)
+}
+
+/// The worker attempted this window. Never return it as unsent, retry it on
+/// the stalled allocator, or report a verdict on any input's contents.
+fn retire_mps(
+    requests: impl IntoIterator<Item = (DispatchRequest, usize)>,
+) -> (BatchOutcome, WindowOutcome, HeldReplies) {
+    use super::slot_error::{SlotError, SlotErrorClass};
+
+    let message = "Prediction ran out of Metal memory even at one input. The worker retained its pool with no allocator room and will be stopped. Free memory or check the GPU-MPS limit before retrying.";
+    let error = WorkerOutput::Error(SlotError {
+        class: SlotErrorClass::Transient,
+        message: message.to_owned(),
+    });
+    let replies = requests
+        .into_iter()
+        .map(|(request, count)| (request.reply, vec![error.clone(); count]))
+        .collect();
+    (
+        BatchOutcome::Fatal(message.to_owned().into()),
+        WindowOutcome::Responded {
+            oom: Some(ErrorFrameOom::ExhaustedMps),
+        },
+        HeldReplies(replies),
+    )
+}
+
 async fn run_window(
     inference_id: &str,
     worker: &mut Worker,
@@ -1331,6 +1366,7 @@ async fn run_window(
                 .collect();
             (BatchOutcome::Continue, outcome, HeldReplies(held))
         }
+        Err(err) if exhausted_mps(&err, grant) => retire_mps(window.into_iter().zip(counts)),
         Err(err) if err.downcast_ref::<WorkerError>().is_some() => {
             // The worker is alive: retry each request alone.
             let mut oom = error_reports_oom(&err);
@@ -1357,6 +1393,11 @@ async fn run_window(
                 {
                     Ok(outputs) => {
                         let _ = request.reply.send(Ok(outputs));
+                    }
+                    Err(individual_err) if exhausted_mps(&individual_err, retry_grant) => {
+                        // All remaining requests were part of the attempted
+                        // merged window. Already delivered replies stand.
+                        return retire_mps(std::iter::once((request, count)).chain(remaining));
                     }
                     Err(individual_err) => {
                         let fatal = individual_err.downcast_ref::<WorkerError>().is_none();
@@ -1470,6 +1511,10 @@ async fn run_single_held(
             let outcome = output_outcome(grant, &outputs);
             let held = HeldReplies(vec![(request.reply, outputs)]);
             (BatchOutcome::Continue, outcome, held)
+        }
+        Err(err) if exhausted_mps(&err, grant) => {
+            let count = request.inputs.len();
+            retire_mps([(request, count)])
         }
         Err(err) => {
             let fatal = err.downcast_ref::<WorkerError>().is_none();
@@ -1622,6 +1667,91 @@ mod tests {
             items,
             cap,
         }
+    }
+
+    #[tokio::test]
+    async fn exhausted_metal_windows_settle_each_request_without_replay() {
+        use super::super::worker::testing::frame_harness;
+
+        for mode in ["mps-single", "mps-merged", "mps-fallback"] {
+            let mut worker = frame_harness(mode, vec![]).await.unwrap();
+            let requests = if mode == "mps-single" {
+                vec![vec![1]]
+            } else {
+                vec![vec![0], vec![1], vec![2, 3]]
+            };
+            let mut replies = Vec::new();
+            let mut window = Vec::new();
+            for data in requests {
+                let (mut request, answer) = lone_request();
+                replies.push((answer, data.len()));
+                request.inputs = data.into_iter().map(|n| json_input(json!(n))).collect();
+                window.push(enqueue(request, &item_cost(4)));
+            }
+            let grant = test_grant(4, false);
+            let (batch, outcome) =
+                run_batch_inner("test/frames", &mut worker, window, Some(&grant), None, None).await;
+            assert!(matches!(batch, BatchOutcome::Fatal(death) if death.unsent.is_empty()));
+            assert_eq!(
+                outcome,
+                WindowOutcome::Responded {
+                    oom: Some(ErrorFrameOom::ExhaustedMps)
+                }
+            );
+            for (index, (mut answer, count)) in replies.into_iter().enumerate() {
+                let slots = answer.try_recv().unwrap().unwrap();
+                if mode == "mps-fallback" && index == 0 {
+                    assert_eq!(slots, vec![WorkerOutput::Json(json!(0))]);
+                    continue;
+                }
+                assert_eq!(slots.len(), count);
+                for slot in slots {
+                    let WorkerOutput::Error(err) = slot else {
+                        panic!("unexpected success")
+                    };
+                    assert_eq!(err.class.as_str(), "transient");
+                    assert!(
+                        err.message.contains("Metal memory") && !err.message.contains("private")
+                    );
+                }
+            }
+            // One measurement per predict, including the failing attempt.
+            // No fallback follows allocator exhaustion. In fallback mode
+            // the first request completed before the second hit the limit.
+            let calls: Vec<_> = worker
+                .telemetry()
+                .lock()
+                .unwrap()
+                .measurements()
+                .map(|s| (s.measurement.items.unwrap(), s.measurement.oom))
+                .collect();
+            match mode {
+                "mps-single" => assert_eq!(calls, [(1, true)]),
+                "mps-merged" => assert_eq!(calls, [(4, true)]),
+                _ => assert_eq!(calls, [(4, false), (1, false), (1, true)]),
+            }
+            worker.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_metal_without_a_grant_keeps_the_request_error() {
+        use super::super::worker::testing::frame_harness;
+
+        let mut worker = frame_harness("mps-single", vec![]).await.unwrap();
+        let (request, answer) = lone_request();
+        let (batch, outcome) =
+            run_single("test/frames", &mut worker, request, None, None, None).await;
+        assert!(matches!(batch, BatchOutcome::Continue));
+        assert_eq!(
+            outcome,
+            WindowOutcome::Responded {
+                oom: Some(ErrorFrameOom::Marker)
+            }
+        );
+        let error = answer.await.unwrap().unwrap_err();
+        assert!(error.downcast_ref::<WorkerError>().unwrap().exhausted_mps);
+        worker.shutdown().await.unwrap();
     }
 
     fn bounds(units: u64, items: usize, bytes: usize) -> WindowBounds {
@@ -2228,6 +2358,7 @@ mod tests {
     fn a_failure_that_merely_says_out_of_memory_is_not_a_negative() {
         let worker_error = |message: &str, traceback: &str, stderr_tail: &str| {
             anyhow::Error::new(WorkerError {
+                exhausted_mps: false,
                 message: message.to_owned(),
                 traceback: traceback.to_owned(),
                 stderr_tail: stderr_tail.to_owned(),

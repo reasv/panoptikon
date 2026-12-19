@@ -19,6 +19,8 @@ sequence named by INFERIO_FAKE_FRAMES before each `predict` reply:
              succeeds is the assertion that it did
     receipt-*  opt in to header receipts, then violate that contract on
              predict. Other modes exercise peers predating the extension.
+    mps-*    report one measurement per predict so the dispatcher test
+             can account for each attempted frame, including retries.
 
 INFERIO_FAKE_REPLY_MEMORY=0 drops the response-level sample from the reply,
 which is how a test reads what the frames alone left behind.
@@ -83,6 +85,31 @@ def _mid_request_frames(out, req_id: int, mode: str, count: int) -> None:
                            "memory": _sample(100 * index)})
 
 
+def _metal_reply(req_id: int, inputs: list[dict], fallback: bool) -> dict:
+    data = [item["data"] for item in inputs]
+    batch: dict = {"items": len(data), "units": len(data)}
+    reply = {"id": req_id, "measurements": [batch]}
+    if fallback and len(data) > 1:
+        return {**reply, "type": "error", "message": "retry requests separately"}
+    if 1 not in data:
+        return {**reply, "type": "ok", "outputs": data}
+    batch.update(
+        oom=True, reserved_after_mb=1732,
+        oom_class={
+            "device": "mps", "source": "marker", "host_ram": False,
+            "exception": "inferio.impl.utils.InferenceOOMError", "free_mb_at_failure": 0,
+        },
+    )
+    message = "INFERENCE_OOM_BATCH_SIZE_1: MPS backend out of memory (private)"
+    if len(data) > 1:
+        message = f"INFERENCE_OOM_WINDOW: packed inputs: {message}"
+    return {
+        **reply, "type": "error", "message": message,
+        "memory": {"free_source": "mps", "free_mb": 100_000,
+                   "reserved_mb": 1732, "allocated_mb": 360},
+    }
+
+
 def main() -> None:
     mode = os.getenv("INFERIO_FAKE_FRAMES", "memory")
     count = int(os.getenv("INFERIO_FAKE_FRAME_COUNT", "2"))
@@ -144,6 +171,11 @@ def main() -> None:
                     **({"request_receipts": True} if receipts else {}),
                 },
             )
+        elif mtype == "load" and mode.startswith("mps-"):
+            _write_frame(proto_out, {"type": "ok", "id": req_id,
+                                     "device_kind": "mps", "reserved_at_load_mb": 1384})
+        elif mtype == "predict" and mode.startswith("mps-"):
+            _write_frame(proto_out, _metal_reply(req_id, msg["inputs"], mode == "mps-fallback"))
         elif mtype == "predict":
             _mid_request_frames(proto_out, req_id, mode, count)
             inputs = msg.get("inputs") or []

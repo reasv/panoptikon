@@ -912,6 +912,12 @@ impl VramLedger {
             }
         }
         let died = matches!(outcome, WindowOutcome::WorkerDied);
+        let exhausted_mps = frame_oom == Some(ErrorFrameOom::ExhaustedMps);
+        if exhausted_mps {
+            // This measured OOM was already charged as a negative. Carry only
+            // the restart cap and bounded strike count across the retirement.
+            Self::cap_restart_locked(&mut state, worker, charge, attempted, true);
+        }
         let death = died
             .then(|| Self::note_death_locked(&mut state, worker, charge, attempted))
             .flatten();
@@ -943,6 +949,7 @@ impl VramLedger {
             match outcome {
                 WindowOutcome::WorkerDied => oom::FloorEvent::Death,
                 WindowOutcome::WorkerCrashed => oom::FloorEvent::Crash,
+                _ if exhausted_mps => oom::FloorEvent::ExhaustedMps,
                 WindowOutcome::Aborted => oom::FloorEvent::Other,
                 _ if host_oom && attempted.is_some_and(|batch| batch.items == 1) => {
                     oom::FloorEvent::HostSingle

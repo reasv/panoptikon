@@ -699,15 +699,25 @@ Wire shape — a map with the reserved key `__error__`:
 
 - `class` `"input"`: the worker's own decoder rejected **this input's
   payload**. This is the only class a consumer may treat as a verdict on the
-  media. Nothing else — not OOM, not a model error, not a missing dependency
-  — may be reported this way; those keep failing the whole `predict`, which
-  is what the orchestrator retries.
+  media. An OOM, a model error or a missing dependency still fails the
+  whole worker `predict` with an `error` frame.
 - `class` `"transient"`: this slot failed for a reason that says nothing about
   the payload. The worker uses it for an input above `grant.max_input_units`;
   the orchestrator can also generate a transient slot for each input if
   the window still lacks memory after a bounded wait. For example, the
   dispatcher can refuse a window that cannot fit a single input in host
   RAM. This sends no worker frame and supplies no batch measurement.
+  A separate case follows an **attempted** prediction on Metal. If a
+  granted window fails even at one input, the gateway checks the retry
+  helper's OOM marker and exception type alongside the error frame's
+  measurements. With zero allocator headroom, positive system free
+  memory and a retained pool above the load footprint, the gateway
+  records the measured OOM and returns a transient slot for
+  every affected input. Already delivered replies stand. The gateway
+  retires the exhausted worker without replaying the attempted requests
+  or marking them unattempted. Only untouched queued work can go back
+  for automatic resubmission. The next load inherits a reduced batch cap
+  when possible. Consecutive retirements trigger a temporary cooldown.
   A single `transient` slot leaves the entire item eligible for retry,
   even when other slots succeeded. It may appear in the job audit but
   never suppresses future work. An `input` slot among survivors is a

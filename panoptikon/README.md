@@ -696,6 +696,12 @@ As pressure eases, successful full batches let Auto increase the size
 again. If returning to a larger batch triggers more paging, Auto lowers
 the limit until memory pressure returns to normal.
 
+If Metal runs out of memory even at one input and its retained pool
+leaves no room despite free system memory, the server stops that worker.
+The affected inputs remain eligible for retry. A fresh worker starts with
+a smaller batch limit when possible. Repeated failures pause reloads.
+Free memory or check the GPU-MPS limit before retrying.
+
 On Apple Silicon, Auto leaves extra room for Metal's memory pool from
 the first batch. It uses measured memory for repeats and leaves extra
 room again when trying a larger batch, since the driver can reserve

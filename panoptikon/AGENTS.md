@@ -394,6 +394,13 @@ Behavior (important)
     trigger a temporary item cap in `ledger/grants.rs`. Preserve independent
     GPU negatives. CPU, MPS and unified AMD devices price RAM directly.
     Keep worker and Rust allocator classification in sync.
+  - On a granted MPS prediction, retire a worker only when a singleton
+    allocator OOM leaves a retained pool above load and zero allocator
+    room despite positive system free memory. Require the retry helper's
+    exception and fresh frame telemetry. Settle the measured OOM, return
+    transient slots for the attempted window without replay, and preserve
+    the restart cap and temporary cooldown across loads. Only untouched
+    queued requests go back for automatic resubmission.
   - On macOS, mark readings zeroed by paging even on CPU-only inventories.
     Reprobe before a load when possible. Keep the full estimate for admitted
     loads until the zero is replaced, and retain the known Metal weight check.

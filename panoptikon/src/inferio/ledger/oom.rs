@@ -8,6 +8,8 @@ use crate::inferio::worker::BatchAttempt;
 /// carries no `oom_class`). Host failures are priced separately on discrete GPUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorFrameOom {
+    /// A confirmed singleton Metal OOM left this process without allocator room.
+    ExhaustedMps,
     /// The worker's own `INFERENCE_OOM_*` sentinel. Logged as `marker`.
     Marker,
     /// The message matched [`message_oom_tier`]'s patterns. Logged as
@@ -21,6 +23,7 @@ impl ErrorFrameOom {
     /// The tier's name in the log.
     fn as_str(self) -> &'static str {
         match self {
+            Self::ExhaustedMps => "mps_allocator",
             Self::Marker => OOM_SOURCE_MARKER,
             Self::Prose => OOM_SOURCE_ERROR_FRAME,
             Self::HostRam => "host_ram",
@@ -68,6 +71,7 @@ pub(super) struct OomEvidence {
 }
 
 pub(super) enum FloorEvent {
+    ExhaustedMps,
     Clean,
     Death,
     Crash,
@@ -109,7 +113,10 @@ impl VramLedger {
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         // Confirmed single-item host failures cannot be solved by freeing
         // VRAM. Use the same expiring refusal as a possible host OOM kill.
-        let fatal = matches!(event, FloorEvent::Death | FloorEvent::Crash);
+        let fatal = matches!(
+            event,
+            FloorEvent::Death | FloorEvent::Crash | FloorEvent::ExhaustedMps
+        );
         let temporary = fatal || matches!(event, FloorEvent::HostSingle);
         let at_floor = matches!(event, FloorEvent::HostSingle)
             || charge.is_some_and(|charge| {
@@ -315,6 +322,46 @@ impl VramLedger {
         );
     }
 
+    /// Carry a conservative cap across an allocator retirement or memory kill.
+    pub(super) fn cap_restart_locked(
+        state: &mut LedgerState,
+        worker: WorkerId,
+        charge: Option<GrantCharge>,
+        attempted: Option<BatchAttempt>,
+        exhausted_mps: bool,
+    ) {
+        let (Some(charge), Some(entry)) = (charge, state.workers.get(&worker)) else {
+            return;
+        };
+        let units = attempted.map_or(charge.unit_budget, |batch| batch.units);
+        let cap = if attempted.is_some_and(|batch| batch.items == 1) {
+            units.min(charge.unit_budget)
+        } else {
+            (units / 2).max(1)
+        };
+        let key = (entry.inference_id.clone(), entry.gpu.clone());
+        let cal = state.calibration.entry(key.clone()).or_default();
+        let cap = cal.death_cap_units.map_or(cap, |held| held.min(cap));
+        cal.death_cap_units = Some(cap);
+        cal.death_confirmations = 0;
+        cal.death_retest_after = RETEST_WINDOWS << cal.death_retests;
+        cal.death_retests = (cal.death_retests + 1).min(RETEST_MAX_DOUBLINGS);
+        if exhausted_mps {
+            tracing::warn!(model = %key.0, gpu = %key.1, failed_units = units,
+                batch_cap_units = cap, retest_after = cal.death_retest_after,
+                "Metal allocator retained a full pool after singleton OOM, retiring worker and limiting the next load");
+        } else {
+            tracing::warn!(
+                model = %key.0,
+                gpu = %key.1,
+                died_at_units = units,
+                batch_cap_units = cap,
+                retest_after = cal.death_retest_after,
+                "possible memory kill, limiting batches until full windows run cleanly"
+            );
+        }
+    }
+
     /// A replica whose process died holding a granted window (`charge`).
     ///
     /// Halve the batch the packer actually started. For an older worker or a
@@ -332,31 +379,10 @@ impl VramLedger {
         attempted: Option<BatchAttempt>,
     ) -> Option<DeathNegative> {
         let charge = charge?;
+        Self::cap_restart_locked(state, worker, Some(charge), attempted, false);
         let entry = state.workers.get(&worker)?;
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         let unified_ram_mb = state.gpus.get(&key.1)?.unified_ram_mb;
-        {
-            let units = attempted.map_or(charge.unit_budget, |batch| batch.units);
-            let cap = if attempted.is_some_and(|batch| batch.items == 1) {
-                units.min(charge.unit_budget)
-            } else {
-                (units / 2).max(1)
-            };
-            let cal = state.calibration.entry(key.clone()).or_default();
-            let cap = cal.death_cap_units.map_or(cap, |held| held.min(cap));
-            cal.death_cap_units = Some(cap);
-            cal.death_confirmations = 0;
-            cal.death_retest_after = RETEST_WINDOWS << cal.death_retests;
-            cal.death_retests = (cal.death_retests + 1).min(RETEST_MAX_DOUBLINGS);
-            tracing::warn!(
-                model = %key.0,
-                gpu = %key.1,
-                died_at_units = units,
-                batch_cap_units = cap,
-                retest_after = cal.death_retest_after,
-                "possible memory kill, limiting batches until full windows run cleanly"
-            );
-        }
         let ram_mb = unified_ram_mb?;
         let anchor_before = Self::anchor_locked(state, entry);
         if let Some(entry) = state.workers.get_mut(&worker) {

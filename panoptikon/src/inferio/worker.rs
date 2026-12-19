@@ -500,13 +500,58 @@ impl WorkerTelemetry {
 /// Shared handle to one worker's [`WorkerTelemetry`].
 pub type TelemetryHandle = Arc<Mutex<WorkerTelemetry>>;
 
-/// A per-request failure reported by a live worker (`error` frame). The
-/// worker remains serviceable after this — do not respawn on it.
+/// A per-request failure reported by a live worker (`error` frame). Only
+/// confirmed exhaustion of the process-local Metal allocator retires it.
 #[derive(Debug)]
 pub struct WorkerError {
     pub message: String,
     pub traceback: String,
     pub stderr_tail: String,
+    pub(super) exhausted_mps: bool,
+}
+
+/// Require a singleton allocator failure and a retained pool in this very
+/// error reply. A large input alone, stale stderr or low host RAM cannot
+/// establish that the next small input would find no allocator headroom.
+fn exhausted_mps(
+    message: &str,
+    load: &LoadReport,
+    sample: &MemorySample,
+    last: &BatchMeasurement,
+) -> bool {
+    let Some(class) = &last.oom_class else {
+        return false;
+    };
+    let (Some(base), Some(pool), Some(active)) = (
+        load.reserved_at_load_mb,
+        sample.reserved_mb,
+        sample.allocated_mb,
+    ) else {
+        return false;
+    };
+    // The packer can wrap the retry helper's singleton marker in a
+    // whole-window marker. Ignore quoted diagnostics on later lines.
+    let line = message.lines().next().unwrap_or_default();
+    let cause = line
+        .strip_prefix("INFERENCE_OOM_WINDOW:")
+        .and_then(|window| window.split_once(": "))
+        .map_or(line, |(_, cause)| cause);
+    load.device_kind.as_deref() == Some("mps")
+        && sample.free_source.as_deref() == Some("mps")
+        // Without a Metal ceiling, free_at_failure_mb falls back to system
+        // free. Require independent evidence of positive system capacity.
+        && sample.free_mb.is_some_and(|free| free > 0)
+        && last.oom
+        && class.source == "marker"
+        && class.exception == "inferio.impl.utils.InferenceOOMError"
+        && class.device == "mps"
+        && !class.host_ram
+        && class.free_mb_at_failure == Some(0)
+        && pool > base
+        && active <= base
+        && last.reserved_after_mb == Some(pool)
+        && cause.starts_with("INFERENCE_OOM_BATCH_SIZE_1:")
+        && cause.contains("MPS backend out of memory")
 }
 
 impl fmt::Display for WorkerError {
@@ -1152,19 +1197,27 @@ impl Worker {
     }
 
     /// Record a `predict` reply's memory fields, for `ok` and `error` frames.
-    fn record_telemetry(&self, payload: &[(Value, Value)]) {
+    fn record_telemetry(&self, payload: &[(Value, Value)], error: Option<&str>) -> bool {
         let measurements = BatchMeasurement::parse_list(map_get(payload, "measurements"));
         let sample = MemorySample::parse(map_get(payload, "memory"));
         if sample.is_none() && measurements.is_empty() {
-            return;
+            return false;
         }
         if let Ok(mut telemetry) = self.telemetry.lock() {
+            let exhausted = match (error, &telemetry.load, &sample, measurements.last()) {
+                (Some(message), Some(load), Some(sample), Some(last)) => {
+                    exhausted_mps(message, &load.value, sample, last)
+                }
+                _ => false,
+            };
             // Measurements first: the free reading is freshest-wins.
             telemetry.record_measurements(measurements);
             if let Some(sample) = sample {
                 telemetry.memory = Some(Timestamped::now(sample));
             }
+            return exhausted;
         }
+        false
     }
 
     /// Send `predict` with the given inputs and return one output per input,
@@ -1204,7 +1257,7 @@ impl Worker {
                     .await);
             }
         };
-        self.record_telemetry(&payload);
+        self.record_telemetry(&payload, None);
         // A count mismatch would silently mis-route outputs once the
         // dispatcher splits batches per request; the worker cannot be
         // trusted after it.
@@ -1241,6 +1294,7 @@ impl Worker {
                         // The stream is still in sync: a per-request failure.
                         Err(err) => {
                             return Err(anyhow::Error::new(WorkerError {
+                                exhausted_mps: false,
                                 message: format!(
                                     "predict output {index} is not representable as JSON: {err:#}"
                                 ),
@@ -1263,7 +1317,7 @@ impl Worker {
             .roundtrip("trim", Vec::new(), Some(deadline))
             .await
             .with_context(|| format!("trim failed for inferio worker {}", self.label))?;
-        self.record_telemetry(&payload);
+        self.record_telemetry(&payload, None);
         Ok(TrimReply::parse(&payload))
     }
 
@@ -1475,6 +1529,7 @@ impl Worker {
             Ok(bytes) => bytes,
             Err(err) => {
                 return Err(anyhow::Error::new(WorkerError {
+                    exhausted_mps: false,
                     message: format!("request refused before send: {err:#}"),
                     traceback: String::new(),
                     stderr_tail: String::new(),
@@ -1583,7 +1638,6 @@ impl Worker {
                 // is still in sync and the worker stays alive (protocol doc,
                 // `error` semantics).
                 self.in_flight = false;
-                self.record_telemetry(&map);
                 let message = map_get(&map, "message")
                     .and_then(Value::as_str)
                     .unwrap_or("<worker sent an error frame without a message>")
@@ -1592,7 +1646,10 @@ impl Worker {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                let exhausted_mps =
+                    self.record_telemetry(&map, inputs.is_some().then_some(message.as_str()));
                 Err(anyhow::Error::new(WorkerError {
+                    exhausted_mps,
                     message,
                     traceback,
                     stderr_tail: self.stderr_tail_snapshot(),
@@ -2420,6 +2477,26 @@ pub(super) mod testing {
         }
     }
 
+    /// A worker on the fake harness that writes the mid-request frame sequence
+    /// named by `mode` before each `predict` reply, already loaded.
+    pub(crate) async fn frame_harness(mode: &str, env: Vec<(&str, &str)>) -> Result<Worker> {
+        let mut cfg = test_spawn_config();
+        cfg.pythonpath.insert(
+            0,
+            workspace_root().join("python/tests/inferio_worker/fake_memory_frames_harness"),
+        );
+        cfg.env
+            .push(("INFERIO_FAKE_FRAMES".to_owned(), mode.to_owned()));
+        cfg.env.extend(
+            env.into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        let mut worker =
+            Worker::spawn_configured(&cfg, "test/frames", &spec("echo_test"), None).await?;
+        worker.load().await?;
+        Ok(worker)
+    }
+
     pub(crate) fn spec(impl_class: &str) -> SpawnSpec {
         SpawnSpec {
             impl_class: impl_class.to_owned(),
@@ -2436,6 +2513,89 @@ mod tests {
     use super::testing::*;
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn metal_retirement_needs_a_matching_singleton_failure_and_retained_pool() {
+        let singleton = "INFERENCE_OOM_BATCH_SIZE_1: out of GPU memory on a single input: MPS backend out of memory";
+        let packed = format!("INFERENCE_OOM_WINDOW: batch failed: {singleton}");
+        let message = packed.as_str();
+        let load = LoadReport {
+            device_kind: Some("mps".into()),
+            reserved_at_load_mb: Some(1384),
+            ..Default::default()
+        };
+        let sample = MemorySample {
+            free_source: Some("mps".into()),
+            free_mb: Some(100_000),
+            reserved_mb: Some(1732),
+            allocated_mb: Some(360),
+            ..Default::default()
+        };
+        let mut last = BatchMeasurement {
+            oom: true,
+            reserved_after_mb: sample.reserved_mb,
+            oom_class: Some(OomClass {
+                source: "marker".into(),
+                exception: "inferio.impl.utils.InferenceOOMError".into(),
+                device: "mps".into(),
+                free_mb_at_failure: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(exhausted_mps(message, &load, &sample, &last));
+        assert!(exhausted_mps(singleton, &load, &sample, &last));
+        for unrelated in [
+            "INFERENCE_OOM_WINDOW: MPS backend out of memory".to_owned(),
+            "INFERENCE_OOM_BATCH_SIZE_1: out of host RAM".to_owned(),
+            format!("INFERENCE_OOM_HOST_RAM: {singleton}"),
+            format!("INFERENCE_OOM_WINDOW: unrelated\n{singleton}"),
+            format!("INFERENCE_OOM_WINDOW: inputs: unrelated: {singleton}"),
+        ] {
+            assert!(!exhausted_mps(&unrelated, &load, &sample, &last));
+        }
+        for free_mb in [None, Some(0)] {
+            let system = MemorySample {
+                free_mb,
+                ..sample.clone()
+            };
+            assert!(!exhausted_mps(message, &load, &system, &last));
+        }
+        let mut unrelated = last.clone();
+        let class = unrelated.oom_class.as_mut().unwrap();
+        class.exception = "builtins.ValueError".into();
+        assert!(!exhausted_mps(message, &load, &sample, &unrelated));
+        let mut pattern = last.clone();
+        pattern.oom_class.as_mut().unwrap().source = "message_pattern".into();
+        assert!(!exhausted_mps(message, &load, &sample, &pattern));
+        let cuda = LoadReport {
+            device_kind: Some("cuda".into()),
+            ..load.clone()
+        };
+        assert!(!exhausted_mps(message, &cuda, &sample, &last));
+        let active = MemorySample {
+            allocated_mb: Some(1700),
+            ..sample.clone()
+        };
+        assert!(!exhausted_mps(message, &load, &active, &last));
+        let unchanged = LoadReport {
+            reserved_at_load_mb: sample.reserved_mb,
+            ..load.clone()
+        };
+        assert!(!exhausted_mps(message, &unchanged, &sample, &last));
+        let released = MemorySample {
+            reserved_mb: Some(1400),
+            ..sample.clone()
+        };
+        assert!(!exhausted_mps(message, &load, &released, &last));
+        last.oom_class.as_mut().unwrap().host_ram = true;
+        assert!(!exhausted_mps(message, &load, &sample, &last));
+        last.oom_class.as_mut().unwrap().host_ram = false;
+        for room in [Some(1), None] {
+            last.oom_class.as_mut().unwrap().free_mb_at_failure = room;
+            assert!(!exhausted_mps(message, &load, &sample, &last));
+        }
+    }
 
     /// One JSON-data input — the shape most of these predicts use.
     fn one(data: JsonValue) -> [WorkerInput; 1] {
@@ -3574,26 +3734,6 @@ os.close(fd)
             err.downcast_ref::<WorkerError>().is_none(),
             "a version mismatch is fatal supervision, not an error frame"
         );
-    }
-
-    /// A worker on the fake harness that writes the mid-request frame sequence
-    /// named by `mode` before each `predict` reply, already loaded.
-    async fn frame_harness(mode: &str, env: Vec<(&str, &str)>) -> Result<Worker> {
-        let mut cfg = test_spawn_config();
-        cfg.pythonpath.insert(
-            0,
-            workspace_root().join("python/tests/inferio_worker/fake_memory_frames_harness"),
-        );
-        cfg.env
-            .push(("INFERIO_FAKE_FRAMES".to_owned(), mode.to_owned()));
-        cfg.env.extend(
-            env.into_iter()
-                .map(|(key, value)| (key.to_owned(), value.to_owned())),
-        );
-        let mut worker =
-            Worker::spawn_configured(&cfg, "test/frames", &spec("echo_test"), None).await?;
-        worker.load().await?;
-        Ok(worker)
     }
 
     /// The pool figure and free reading the worker's telemetry currently holds.
