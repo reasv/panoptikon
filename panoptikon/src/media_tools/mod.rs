@@ -202,6 +202,25 @@ pub(crate) fn ffmpeg_inputs_all_exist<S: AsRef<OsStr>>(args: &[S]) -> bool {
     inputs > 0
 }
 
+/// The arguments with `-vsync` for `-fps_mode`, when ffmpeg says it does not
+/// know the latter. ffmpeg 5.1 introduced `-fps_mode` and 9 removed `-vsync`;
+/// a system ffmpeg can be older than 5.1 (Ubuntu 22.04 has 4.4).
+fn args_for_old_ffmpeg(args: &[OsString], stderr: &[u8]) -> Option<Vec<OsString>> {
+    String::from_utf8_lossy(stderr)
+        .contains("Unrecognized option 'fps_mode'")
+        .then(|| {
+            args.iter()
+                .map(|arg| {
+                    if arg == "-fps_mode" {
+                        "-vsync".into()
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect()
+        })
+}
+
 /// Runs ffmpeg to completion with its output captured, retrying once with
 /// [`cache_wrapped_args`] if the first attempt could not open an input that
 /// [`ffmpeg_inputs_all_exist`] says is really there.
@@ -221,7 +240,12 @@ pub(crate) fn ffmpeg_output_with_input_retry(
         configure(&mut command);
         command.output()
     };
-    let first = run(args)?;
+    let mut first = run(args)?;
+    let old_args = args_for_old_ffmpeg(args, &first.stderr);
+    if let Some(args) = &old_args {
+        first = run(args)?;
+    }
+    let args = old_args.as_deref().unwrap_or(args);
     if first.status.success()
         || !String::from_utf8_lossy(&first.stderr).contains(FFMPEG_INPUT_OPEN_FAILURE)
         || !ffmpeg_inputs_all_exist(args)
@@ -482,6 +506,16 @@ fn venv_static_ffmpeg(python: &Path) -> Option<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The message is what ffmpeg 4.4.2 prints.
+    #[test]
+    fn an_ffmpeg_without_fps_mode_gets_vsync() {
+        let args = ["-i", "a.mp4", "-fps_mode", "vfr", "f_%04d.png"].map(OsString::from);
+        let old = b"Unrecognized option 'fps_mode'.\nError splitting the argument list: Option not found\n";
+        let expected = ["-i", "a.mp4", "-vsync", "vfr", "f_%04d.png"].map(OsString::from);
+        assert_eq!(args_for_old_ffmpeg(&args, old), Some(expected.to_vec()));
+        assert_eq!(args_for_old_ffmpeg(&args, b"Error opening input"), None);
+    }
 
     #[test]
     fn bare_names_are_the_fallback_without_venv_or_overrides() {
