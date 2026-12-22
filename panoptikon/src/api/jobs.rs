@@ -502,7 +502,7 @@ fn config_if_match(headers: &HeaderMap) -> Result<ConfigIfMatch<'_>, ApiError> {
     tag = "jobs",
     summary = "Update the system configuration",
     params(DbQueryParams, ConfigUpdateQuery,
-        ("If-Match" = Option<String>, Header, description = "ETag from GET /api/jobs/config. Accepts a list of tags or * for an existing file. Omit for an unconditional save.")
+        ("If-Match" = Option<String>, Header, description = "Strong ETag from GET /api/jobs/config. Accepts a list of tags or * for an existing file. Omit for an unconditional save.")
     ),
     request_body(content = SystemConfig, description = "The new system configuration"),
     responses(

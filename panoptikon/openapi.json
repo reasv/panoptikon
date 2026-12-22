@@ -2393,7 +2393,7 @@
           {
             "name": "If-Match",
             "in": "header",
-            "description": "ETag from GET /api/jobs/config. Accepts a list of tags or * for an existing file. Omit for an unconditional save.",
+            "description": "Strong ETag from GET /api/jobs/config. Accepts a list of tags or * for an existing file. Omit for an unconditional save.",
             "required": false,
             "schema": {
               "type": [
