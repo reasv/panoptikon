@@ -1,4 +1,4 @@
-//! Out-of-memory handling: condemnation at the floor, collapses, and OOM tiers.
+//! Out-of-memory handling: condemnation at the floor, spills, and OOM tiers.
 use super::*;
 
 /// A replica that runs out of memory on a **memory-blind one-item** window
@@ -811,278 +811,6 @@ fn one_item_windows_that_spill_never_condemn_the_replica() {
     }
 }
 
-/// The Windows sysmem fallback, whose 304 MiB of growth had 297 MiB of card
-/// to grow into, against a heterogeneous-corpus drop whose growth all fitted
-/// (docs/batch-calibration-design.md, "The worker's verdict is a candidate").
-#[test]
-fn the_two_measured_collapses_are_told_apart() {
-    for (label, total_mb, free_mb, before_mb, peak_mb, units, rate, deflation) in [
-        (
-            "sysmem spill",
-            32_607u64,
-            297u64,
-            41_374u64,
-            41_678u64,
-            8u64,
-            0.278,
-            1u32,
-        ),
-        ("fitted", 24_576, 20_975, 2_830, 5_762, 116, 13.0, 0),
-    ] {
-        let ledger = ledger(total_mb, no_margin());
-        let handle = loaded(Some(1000), Some(0));
-        let admission = ledger
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .unwrap();
-        push_memory(&handle, total_mb / 2, 0);
-        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-        handle
-            .lock()
-            .unwrap()
-            .record_measurements(vec![BatchMeasurement {
-                throughput_collapse: true,
-                free_mb: Some(free_mb),
-                free_source: Some("nvml".to_owned()),
-                reserved_before_mb: Some(before_mb),
-                peak_reserved_mb: Some(peak_mb),
-                ..warm_batch(units, rate)
-            }]);
-        token.finish(WindowOutcome::Responded { oom: None });
-        assert_eq!(
-            ledger.health()[0].workers[0].deflation,
-            deflation,
-            "{label}: {before_mb} -> {peak_mb} MiB of pool against \
-             {free_mb} MiB free"
-        );
-    }
-}
-
-/// An uncorroborated collapse is discarded **whole**: it deflates nothing,
-/// and the size is neither a measured-clean floor nor a stored row.
-#[test]
-fn an_uncorroborated_collapse_is_discarded_whole() {
-    let profiles = Arc::new(FakeProfiles::default());
-    let ledger = ledger_with(100_000, no_margin(), &profiles);
-    let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 90_000, 0);
-    for expected in [4, 8, 16, 32] {
-        assert_eq!(measured_window(&handle, &admission, expected), expected);
-    }
-    let before = anchors(&ledger, "g/a", GPU);
-    let samples_before = fit_sample_count(&ledger);
-    let stored_before = stored_anchor(&profiles);
-
-    let logs = captured_logs(|| {
-        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-        assert_eq!(token.grant().unit_budget, 64);
-        handle
-            .lock()
-            .unwrap()
-            .record_measurements(vec![BatchMeasurement {
-                throughput_collapse: true,
-                ..measurement(64, 0, 5_000)
-            }]);
-        token.finish(WindowOutcome::Responded { oom: None });
-    });
-
-    assert_eq!(
-        ledger.health()[0].workers[0].deflation,
-        0,
-        "5 000 MiB of growth with 90 000 free spilled nothing"
-    );
-    assert_eq!(anchors(&ledger, "g/a", GPU), before, "not a clean size");
-    assert_eq!(fit_sample_count(&ledger), samples_before, "not a fit point");
-    assert_eq!(stored_anchor(&profiles), stored_before, "and not persisted");
-    assert_eq!(
-        logs.iter()
-            .filter(|(level, message)| *level == tracing::Level::DEBUG
-                && message.contains("grew by less than the device had free"))
-            .count(),
-        1,
-        "said once for the window, at debug"
-    );
-}
-
-/// A collapse is judged on this batch's figures only: a replica with no load
-/// footprint does not deflate on a batch that over-committed nothing.
-#[test]
-fn a_collapse_is_judged_on_the_batch_not_on_the_load_report() {
-    let ledger = ledger(24_576, no_margin());
-    let handle = loaded(None, Some(20_000));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 2_000, 20_000);
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            throughput_collapse: true,
-            free_mb: Some(2_000),
-            free_source: Some("nvml".to_owned()),
-            reserved_before_mb: Some(20_000),
-            peak_reserved_mb: Some(20_100),
-            ..warm_batch(64, 1.0)
-        }]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(ledger.health()[0].workers[0].deflation, 0);
-}
-
-/// The peak is the evidence, not the pool the batch ended on: an allocator
-/// that released its blocks mid-batch reports a small after-figure.
-#[test]
-fn a_spill_the_allocator_released_mid_batch_still_deflates() {
-    let ledger = ledger(100_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 5_000, 3_000);
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            throughput_collapse: true,
-            free_mb: Some(5_000),
-            free_source: Some("nvml".to_owned()),
-            reserved_before_mb: Some(3_000),
-            peak_reserved_mb: Some(200_000),
-            reserved_after_mb: Some(3_000),
-            ..warm_batch(64, 1.0)
-        }]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(ledger.health()[0].workers[0].deflation, 1);
-}
-
-/// A RAM-priced host is judged on available RAM against the RSS pool's
-/// growth, not the load report's basis: a batch that grew 100 MiB with
-/// 500 MiB available does not deflate.
-#[test]
-fn a_ram_priced_collapse_is_judged_on_the_same_growth() {
-    let ledger = cpu_ledger(no_margin());
-    let handle = loaded_cpu(Some(CPU_RAM_MB));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, CPU_RAM_MB / 2, 3_000);
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            throughput_collapse: true,
-            free_mb: Some(500),
-            free_source: Some("rss".to_owned()),
-            reserved_before_mb: Some(3_000),
-            peak_reserved_mb: Some(3_100),
-            ..warm_batch(64, 1.0)
-        }]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(ledger.health()[0].workers[0].deflation, 0);
-}
-
-/// On MPS the room a pool grows into is the machine's available RAM, the
-/// domain [`VramLedger::external_locked`] sums in, not
-/// `recommended_max_memory()`.
-#[test]
-fn a_collapse_on_a_unified_device_is_judged_in_the_ram_domain() {
-    const TOTAL: u64 = 110_100;
-    const BASE: u64 = 1_000;
-    for (label, hog, pool, peak_mb, deflation) in [
-        // 35 072 MiB of RAM is left under a 70 000 MiB hog: 15 500 MiB of
-        // growth fits in it and 36 000 MiB does not.
-        ("inside the room", 70_000u64, 25_000u64, 40_500u64, 0u32),
-        ("past the room", 70_000, 25_000, 61_000, 1),
-        // On an idle machine the free reading is clipped to
-        // `recommended_max`, 14 972 MiB below the RAM this growth had.
-        ("past the clipped reading only", 0, 5_000, 120_000, 0),
-    ] {
-        let available = MAC_RAM_MB - hog - BASE - pool;
-        let mps = mps_ledger();
-        let handle = loaded_mps(Some(TOTAL));
-        let admission = mps
-            .register_worker("g/a", item_cost(4), &handle, None)
-            .expect("registers");
-        push_ram(&handle, TOTAL, available, pool, 12_000);
-        clean_window(&admission);
-        assert_eq!(mps.health()[0].external_mb, hog, "{label}");
-        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-        handle
-            .lock()
-            .unwrap()
-            .record_measurements(vec![BatchMeasurement {
-                throughput_collapse: true,
-                reserved_before_mb: Some(pool),
-                peak_reserved_mb: Some(peak_mb),
-                ..warm_batch(4, 1.0)
-            }]);
-        token.finish(WindowOutcome::Responded { oom: None });
-        assert_eq!(
-            mps.health()[0].workers[0].deflation,
-            deflation,
-            "{label}: {pool} -> {peak_mb} MiB of pool with {available} MiB \
-             of RAM available"
-        );
-    }
-}
-
-/// A throughput collapse reported from a window a neighbour was running
-/// through is not a negative sample.
-#[test]
-fn a_collapse_only_deflates_when_the_replica_had_the_gpu_to_itself() {
-    let ledger = priced_ledger(100_000);
-    let handle = loaded(Some(1000), Some(0));
-    let neighbour_handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    let neighbour = ledger
-        .register_worker("g/b", item_cost(4), &neighbour_handle, None)
-        .unwrap();
-    push_memory(&handle, 90_000, 1000);
-
-    let held = neighbour.request_grant(4, None, 1, 0).unwrap();
-    let token = admission.request_grant(8, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![spilled_past_free(8, 10.0, 90_000)]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    held.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(
-        ledger.health()[0]
-            .workers
-            .iter()
-            .find(|worker| worker.inference_id == "g/a")
-            .expect("registered")
-            .deflation,
-        0,
-        "a neighbour's window explains the rate drop"
-    );
-
-    // Alone, the identical measurement is the WDDM spill signal.
-    let token = admission.request_grant(8, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![spilled_past_free(8, 10.0, 90_000)]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(
-        ledger.health()[0]
-            .workers
-            .iter()
-            .find(|worker| worker.inference_id == "g/a")
-            .expect("registered")
-            .deflation,
-        1
-    );
-}
-
 /// A spill is a negative on the worker's own evidence (its pool exceeded the
 /// GPU's used memory), with no rate drop or pool growth past free needed.
 #[test]
@@ -1112,45 +840,6 @@ fn a_spill_deflates_on_its_own_flag() {
             "spilled = {spilled}"
         );
     }
-}
-
-/// Suppressing the collapse verdict must not suppress the **OOM** riding on the
-/// same measurement.
-#[test]
-fn a_suppressed_collapse_still_reports_the_oom_it_rode_in_with() {
-    let ledger = priced_ledger(100_000);
-    let handle = loaded(Some(1000), Some(0));
-    let neighbour_handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    let neighbour = ledger
-        .register_worker("g/b", item_cost(4), &neighbour_handle, None)
-        .unwrap();
-    push_memory(&handle, 90_000, 1000);
-
-    let held = neighbour.request_grant(4, None, 1, 0).unwrap();
-    let token = admission.request_grant(8, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            oom: true,
-            ..spilled_past_free(8, 10.0, 90_000)
-        }]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    held.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(
-        ledger.health()[0]
-            .workers
-            .iter()
-            .find(|worker| worker.inference_id == "g/a")
-            .expect("registered")
-            .deflation,
-        1,
-        "the neighbour explains the rate drop; it does not explain the \
-         allocator giving up"
-    );
 }
 
 /// A typed exception deflates without corroboration, whatever the free
@@ -1868,20 +1557,12 @@ fn an_out_of_memory_window_the_room_did_not_size_leaves_the_pool_margin() {
     assert_eq!(steps(), 1, "two units the room sized");
 }
 
-/// A spill or a throughput collapse in a window the room sized deflates, as
-/// any negative does, and leaves the pool margin: only running out of memory
+/// A spill in a window the room sized deflates, as any negative does, and leaves the pool margin: only running out of memory
 /// says the price was too low.
 #[test]
-fn a_spill_or_collapse_at_the_rooms_limit_leaves_the_pool_margin() {
+fn a_spill_at_the_rooms_limit_leaves_the_pool_margin() {
     let (ledger, handle, admission) = at_the_rooms_limit();
-    let negatives = [
-        BatchMeasurement {
-            spilled: true,
-            ..measurement(100, 0, 1_000)
-        },
-        spilled_past_free(100, 100.0, 1_000),
-    ];
-    for (window, batch) in negatives.into_iter().enumerate() {
+    for deflation in 1..=2 {
         let token = admission
             .request_grant(u64::MAX, None, 1, 0)
             .expect("granted");
@@ -1889,10 +1570,15 @@ fn a_spill_or_collapse_at_the_rooms_limit_leaves_the_pool_margin() {
             (token.grant().unit_budget, token.grant().squeezed),
             (100, true)
         );
-        handle.lock().unwrap().record_measurements(vec![batch]);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                spilled: true,
+                ..measurement(100, 0, 1_000)
+            }]);
         token.finish(CLEAN);
-        let deflation = ledger.health()[0].workers[0].deflation;
-        assert_eq!(deflation as usize, window + 1, "a negative");
+        assert_eq!(ledger.health()[0].workers[0].deflation, deflation);
         assert_eq!(margin_steps(&ledger, "g/a", GPU), 0);
     }
 }

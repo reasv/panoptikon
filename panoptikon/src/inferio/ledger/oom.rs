@@ -550,27 +550,6 @@ pub(super) fn oom_verdict(
     }
 }
 
-/// Whether a batch's pool growth (`peak − reserved_before`) exceeds the free
-/// memory before it plus [`SPILL_SLACK_MB`], corroborating a collapse as a
-/// spill. Uses the peak, not the post-batch pool. A missing figure is not
-/// corroboration. See docs/batch-calibration-design.md, "The worker's verdict
-/// is a candidate".
-pub(super) fn pool_grew_past_free(
-    measurement: &BatchMeasurement,
-    free_before: Option<u64>,
-) -> bool {
-    let (Some(peak), Some(before), Some(free)) = (
-        measurement
-            .peak_reserved_mb
-            .max(measurement.reserved_after_mb),
-        measurement.reserved_before_mb,
-        free_before,
-    ) else {
-        return false;
-    };
-    peak.saturating_sub(before) > free.saturating_add(SPILL_SLACK_MB)
-}
-
 /// `value`, or `fallback` when it is empty: an empty `tracing` field would
 /// print as a bare `source=`.
 fn named(value: &str, fallback: &'static str) -> String {

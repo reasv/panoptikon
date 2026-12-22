@@ -587,7 +587,7 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
                 heap_trim_at = None
             trim_payload: dict[str, Any] = {}
             if released:
-                packing.note_trimmed()
+                packing.reset_shrink_state()
                 released_mb, release_ms = memory.last_release()
                 if released_mb is not None:
                     trim_payload["released_mb"] = released_mb

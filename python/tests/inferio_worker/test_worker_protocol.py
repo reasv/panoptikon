@@ -830,12 +830,8 @@ def test_trim_is_ok_in_every_state_and_leaves_the_worker_serving(
 
 
 def test_a_trim_that_released_nothing_leaves_the_shrink_state_alone() -> None:
-    """`note_trimmed()` runs only when `empty_cache()` actually released.
-
-    It invalidates the throughput comparator and the reactive-shrink
-    hysteresis, neither of which is stale on a worker that released nothing —
-    and discarding the comparator anyway would let a stream of trims to an
-    idle-but-torchless resident keep throwing away the WDDM signal.
+    """The reactive-shrink hysteresis is reset only when `empty_cache()`
+    actually released.
 
     Driven in-process because the assertion is about module state no frame
     reports; torch is hidden for the duration (an import raises instead of
@@ -855,7 +851,6 @@ def test_a_trim_that_released_nothing_leaves_the_shrink_state_alone() -> None:
         buffer.seek(0)
         return buffer
 
-    packing._last_growth = (4096, 123.0)
     packing._under_grant_windows = 1
     try:
         proto_in = frames(
@@ -866,14 +861,11 @@ def test_a_trim_that_released_nothing_leaves_the_shrink_state_alone() -> None:
         proto_out = io.BytesIO()
         with mock.patch.dict(sys.modules, {"torch": None}):
             assert harness._serve(proto_in, proto_out) == 0
-        assert packing._last_growth == (4096, 123.0), (
-            "a trim that freed nothing must not retire the comparator"
-        )
         assert packing._under_grant_windows == 1, (
-            "nor reset the hysteresis that is counting towards a real release"
+            "a trim that freed nothing must not reset the hysteresis that "
+            "is counting towards a real release"
         )
     finally:
-        packing.reset_comparator()
         packing.reset_shrink_state()
 
 

@@ -751,15 +751,11 @@ overlay marks it unavailable wherever models run on another backend: MPS or
 the CPU device. That is independent of the capability floor, which still
 filters nothing on ROCm.
 
-### D8 (G8) — Windows machinery: structurally dormant, comparator stays
+### D8 (G8) — Windows machinery: structurally dormant
 
 ROCm-on-Windows/WSL is **out of scope and unreachable through managed
 setup**: the `rocm` extra carries `sys_platform == 'linux'` markers, so
-no supported install has ROCm torch on Windows. The WDDM throughput
-comparator is platform-neutral and already runs on Linux-CUDA hosts; it
-stays active on ROCm as a generic over-admission guard (research
-confirms Linux dGPU OOMs crisply, so it should never fire spuriously —
-the 0.4 ratio has the same false-positive margin it has on Linux-CUDA).
+no supported install has ROCm torch on Windows.
 APU/iGPU hosts are a documented caveat: kernel/BIOS quirks can misreport
 VRAM totals; admission still functions (the numbers are merely worse),
 and such hosts were never priced before this branch either.

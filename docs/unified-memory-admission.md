@@ -142,10 +142,6 @@ Everything else is inherited:
 - **Ratchet / knee / deflation**: unchanged. The ×2 extrapolation ratchet
   and the throughput knee are what keep a 60 GB budget from ever being
   *used* by a model whose curve flattens at 2 GB.
-- **Collapse detector**: already platform-neutral (`packing.py`), and it is
-  load-bearing on every unified backend, because all three degrade into
-  slowdown regimes (MPS compression/swap, GTT spill, CPU swap) where the
-  hard error fires late or never.
 - **Margins**: defaults unchanged (`margin = 0.10`, unconfirmed-bonus
   +0.15 until 5 local samples). **DP-1 (decided)**: no unified-specific
   default margin — the RAM-clamped free already prices external pressure
@@ -328,7 +324,7 @@ Single synthetic device:
   - **Any window above normal** (the ledger reads `MemoryPressure` itself at
     grant and at settle and keeps the higher) earns no ramp step, feeds no
     knee, does not count as the size the ramp reached or toward a knee's
-    expiry, and its throughput-collapse flags are ignored. A grant above
+    expiry. A grant above
     normal asks for at most the working size: no trial size and no doubling.
     So at warning no batch runs above the working size; its grant can still
     be smaller while free memory is short. Below the working size a
@@ -350,8 +346,7 @@ Single synthetic device:
     also have grown during the window. Regrowing a released pool counts.
     On CPU or without pool figures, the grant must instead follow the last
     reduction. Once reduced, the bound changes only on another qualifying
-    window. A batch whose throughput collapse pressure suppressed still
-    counts here.
+    window.
   - **Growing back.** Each clean window that filled a budget of at least
     the cap doubles the cap: above normal up to that bound, at normal until
     it reaches what the ramp admits, where the cap lifts and the bound is
@@ -556,8 +551,7 @@ ledger logs one WARN per GPU when it disagrees.
 ### Failure modes
 
 - The GTT spill regime is priced now (grants budget against carve+GTT and
-  external RAM pressure), and the collapse detector covers what pricing
-  misses. HSA/HIP OOM strings on APUs may differ from dGPU ones — a
+  external RAM pressure). HSA/HIP OOM strings on APUs may differ from dGPU ones — a
   field-pass item; the substring classifier is data, easy to extend.
 - The `HSA_OVERRIDE_GFX_VERSION` overrides BC-250-class hardware needs
   are user-managed env and pass through the worker env untouched — they
@@ -741,7 +735,7 @@ carrying a footnote forever, and the footnote is the whole complaint.
   That is exactly the CUDA caching allocator pool's shape, so mapping them
   onto `reserved`/`peak_reserved` (with live RSS as `allocated`) keeps
   `peak > before` meaning "this batch grew the envelope", and with it the
-  knee's warm/high-water split and the WDDM comparator. The cost fit
+  knee's warm/high-water split. The cost fit
   regresses `peak_allocated − allocated_at_load`, which is *not* the pool
   delta: both of its terms are live resident-set readings, the peak sampled
   every 20 ms while the batch runs (see the bullet below). The alternative — RSS as the pool, high-water as the peak — would have made
@@ -935,9 +929,7 @@ bullet, which backend B superseded without updating the prose.
     the *lower* one after a raise — and self-correcting at the next load;
     end-to-end
     grants/ratchet/knee on CLIP + mpnet; jetsam behaviour
-    under deliberate over-budget (does DP-2's death-negative fire);
-    compression-regime collapse detection (over-allocate, watch for the
-    flag).
+    under deliberate over-budget (does DP-2's death-negative fire).
   - *BC-250*: KFD topology shape (`unique_id` present? `cpu_cores_count`
     value?); what HIP reports as `total_memory`; GTT spill behaviour
     (crisp error vs slowdown, OOM string forms); fdinfo GTT counter
@@ -960,7 +952,7 @@ bullet, which backend B superseded without updating the prose.
     nothing, because macOS ages still-held anonymous pages onto the inactive
     queue; the ledger priced 37–51 GiB of an 89 600 MiB hog and let the
     external term reach 0 with the hog still up. The containment named here
-    (margin lever, collapse detector) never fired, because nothing was
+    (margin lever) never fired, because nothing was
     compressed or swapped — the machine was not under pressure, the reading
     was wrong. Fixed by the counter formula above, on both sides.
   - *Peak approximation quality.* **−18.0 % worst case** (16 460 read back

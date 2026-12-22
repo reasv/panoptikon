@@ -86,10 +86,7 @@ use measurements::ShapeCeilingEvent;
 pub(super) use measurements::push_fit_sample;
 #[cfg(test)]
 pub use oom::message_reports_oom;
-use oom::{
-    DeathNegative, OomEvidence, OomVerdict, oom_evidence, oom_negative, oom_verdict,
-    pool_grew_past_free,
-};
+use oom::{DeathNegative, OomEvidence, OomVerdict, oom_evidence, oom_negative, oom_verdict};
 pub use oom::{ErrorFrameOom, UnrunnableReplica, message_oom_tier};
 use ramp::{admitted_units, deflation_cap, median};
 pub use registration::Admission;
@@ -265,11 +262,6 @@ pub const WINDOW_DEPTH_MULTIPLIER: u64 = 3;
 /// be asked to trim. See docs/batch-calibration-design.md, "Trim for idle
 /// residents".
 pub const TRIM_SLACK_MB: u64 = 256;
-
-/// How far a batch's pool growth must exceed the free reading for a
-/// throughput collapse to count as a spill: not at all. See
-/// docs/batch-calibration-design.md, "The worker's verdict is a candidate".
-const SPILL_SLACK_MB: u64 = 0;
 
 /// Cooldown for repeated trim requests to the same replica.
 pub const TRIM_DEBOUNCE: Duration = Duration::from_secs(30);
@@ -631,10 +623,9 @@ struct GrantCharge {
     ram_bound: bool,
     /// macOS's memory pressure while this window was out, the higher of its
     /// grant and its settle. Above normal the window did not run at its
-    /// budget, feeds no throughput sample, and its throughput-collapse flags
-    /// are ignored. While
-    /// paging it also sets the [`PressureCap`] and its out-of-memory failures
-    /// do not count toward [`OOM_WINDOWS_AT_FLOOR`].
+    /// budget and feeds no throughput sample. While paging it also sets the
+    /// [`PressureCap`] and its out-of-memory failures do not count toward
+    /// [`OOM_WINDOWS_AT_FLOOR`].
     pressure: mps::MemoryPressure,
     /// Items per batch during host allocation backoff or until the replica
     /// has measured RAM cost at two sizes ([`VramLedger::item_cap_locked`]). It only limits the
@@ -1041,8 +1032,7 @@ impl WorkerEntry {
         }
     }
 
-    /// An OOM or throughput collapse: one more halving, capped at
-    /// [`deflation_cap`].
+    /// An OOM or spill: one more halving, capped at [`deflation_cap`].
     fn note_negative_sample(&mut self, anchor: u64) {
         self.deflation = self
             .deflation
@@ -1205,8 +1195,7 @@ struct Ingested {
     /// means the worker omitted the batch size.
     host_oom_items: Option<u64>,
     filled_item_cap: bool,
-    /// At least one measurement reported an OOM, a throughput collapse or a
-    /// spill.
+    /// At least one measurement reported an OOM or a spill.
     negative: bool,
     /// Samples that entered the cost fit.
     fit_samples: usize,
@@ -1223,7 +1212,6 @@ struct Ingested {
     throughput_samples: usize,
     /// Which kind of negative, for the log; all fold into `negative`.
     oom: bool,
-    throughput_collapse: bool,
     spill: bool,
     /// The first trusted OOM classification, and how many measurements had one.
     oom_evidence: Option<OomEvidence>,

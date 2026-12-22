@@ -276,7 +276,7 @@ enum Step {
 enum Over {
     /// Its comparisons were decided, or ran out of windows.
     Judged,
-    /// A window ran out of memory, collapsed, or its worker died.
+    /// A window ran out of memory, spilled, or its worker died.
     Failed,
     /// A window ran under memory pressure.
     PutOff,

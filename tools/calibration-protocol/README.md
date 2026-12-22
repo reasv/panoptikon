@@ -84,8 +84,7 @@ deflates on nothing at all — ROCm and MPS are where a missing wording first
 bites, and this is the one-command check for it. **On
 Windows/WDDM nothing raises**: over-admission there spills to host memory
 through the driver's sysmem fallback and shows up only as a throughput
-collapse, which is what `packing._note_throughput` and `COLLAPSE_RATIO` exist
-to catch. So when the filler exhausts the GPU without an exception the tool
+collapse. So when the filler exhausts the GPU without an exception the tool
 runs one more real batch and compares its units/sec against the clean one, and
 reports `oom.kind = "throughput_collapse"` with both rates and no `oom_class`.
 The ladder stops 4 096 MiB past the GPU's total, and the flag is refused
@@ -1339,7 +1338,7 @@ $V $T/analyze.py --scenario $T/results/<run>/S2 --checks all --learning \
 | the oracle | NVML per-process (`oracle_source: "nvml"`). On ROCm, `mem_info_vram_*` (+`gtt` on a unified GPU, its free bounded by the RAM `vramrec.py`'s own cgroup leaves, so record in the gateway's) with the gateway's arithmetic, keyed from `/health` `gpus[]` under `--health-url` (which `legs.py` passes on ROCm), so `oracle_agreement` is a consistency check there; per process, KFD's `proc/<pid>/vram_<gpu_id>` (`"amdgpu-kfd"`, discrete GPUs only; found by PID in the host PID namespace, else by the PASID in the process's DRM fdinfo) or DRM fdinfo (`"amdgpu-fdinfo"`, the worker's own counter, so `base_accuracy` reports an `fdinfo` base against it without judging); a KFD entry two PIDs reach (a descriptor inherited across fork) is credited once. A row whose `unreadable_pids` (another user's processes, without CAP_SYS_PTRACE) names one of our workers prices no PID for `oracle_agreement` | no per-process GPU counter at all. `vramrec.py` runs its darwin branch with no NVML: one `GPU-MPS` row whose free is `min(total, RAM available)`, per-sample RAM from psutil or `vm_stat`, and our workers listed with RSS only — `oracle_source: "mps-ram"`. Its **total is the worker's recommended-max**, resolved best-first and named in `gpu_total_source`: the gateway's `/health` `vram` row under `--health-url` (which `legs.py` passes on macOS), else `torch.mps.recommended_max_memory()` in a child process, else `sysctl iogpu.wired_limit_mb`, else `hw.memsize × 0.75` — the last a seed that under-states (98 304 against the M3 Max's real 110 100) and failed `grant_safety` on seven legs of an idle machine, on which `oracle_agreement` / `base_accuracy` / `footprint_agreement` all SKIP. The GPU-side self-reports are `selftest.py`'s `mps` tier (`torch.mps.driver_allocated_memory()`, per-process by construction) and the worker's own `driver_allocated` from `/health` | **no per-process oracle at all**: NVML answers N/A for every process and `nvidia-smi --query-compute-apps` answers `[N/A]` too (measured on driver 610.74), so the oracle is GPU-level used/free from NVML plus our own worker's footprint from its `/health` figures, and `oracle_agreement` / `base_accuracy` / `footprint_agreement` all SKIP. NVML is also the only trustworthy *free* reading here: torch's `mem_get_info` over-reports free memory by the desktop's own usage (30 577 vs 25 354 MiB at the same instant, 5.2 GB), so the `torch` free tier is a last resort on WDDM, not a second opinion |
 | expected `base_method` | `nvml` (CUDA), `fdinfo` (ROCm) | `mps` (`driver_allocated_memory()` after the load — tier-1, no delta fallback on the happy path) | **`free_delta`** — the degraded tier, and the reason this platform matters. Exercised on an RTX 5090 under WDDM (2026-09 legs: wd-vit-tagger-v3 base 829–898 MiB, 838–857 on most; doctr 677, clip 613, MiniLM 535, florence2 1914), never judged against a per-process oracle, which WDDM has none of |
 | pressure | `hog.py --target gpu` | `hog.py --target mps` (torch tensors on the unified device, released with `torch.mps.empty_cache()`) **and** `--target ram` (numpy on the RAM term of the same budget). Prefer `--target ram`: an `mps` hold decays out of every free reading at ~1.5 GiB/min while holding, and `--touch-period` was measured and does not fix it | `hog.py --target gpu` |
-| over-admission looks like | an OOM exception the classifier tiers | an OOM exception, or jetsam killing the process | **a throughput collapse, never an exception** — read `throughput_collapse` and per-batch `duration_ms`, and run S4c a second time with the driver's "Prefer No Sysmem Fallback" set |
+| over-admission looks like | an OOM exception the classifier tiers | an OOM exception, or jetsam killing the process | **a throughput collapse, never an exception** — read `spilled` and per-batch `duration_ms`, and run S4c a second time with the driver's "Prefer No Sysmem Fallback" set |
 | descriptors | `/proc/<pid>/fd`, recorded automatically | needs `psutil`; `psutil.Process.rlimit` is Linux-only, so `fds.jsonl` carries no `limit=` — record `ulimit -Hn` in the shell that starts the leg (the gateway inherits it and raises its soft limit to it), and note that macOS `nofile` defaults are low | needs `psutil`; handles, not descriptors |
 
 Two things that are the same everywhere and are easy to get wrong: the
@@ -1478,9 +1477,6 @@ Five more items, none of which is a `legs.py` scenario:
   fixture that really consumes the memory it asks for (`free_mb_at_failure <
   grant.mb`); this one cannot reach it.
 
-* **Compression-regime collapse.** Over-allocate with `--target ram` and watch
-  for the `throughput_collapse` flag: macOS compresses before it swaps, so
-  over-admission degrades rather than raising.
 * **Wired-limit re-adoption — needs sudo, so the user runs the sysctl.** With
   the gateway running, raise the limit
   (`sudo sysctl iogpu.wired_limit_mb=<N>`), then trigger a model **(re)load**

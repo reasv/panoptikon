@@ -251,7 +251,10 @@ fn only_clean_priceable_batches_reach_the_throughput_ring() {
             oom: true,
             ..warm_batch(8, 500.0)
         },
-        spilled_past_free(8, 10.0, 90_000),
+        BatchMeasurement {
+            spilled: true,
+            ..warm_batch(8, 10.0)
+        },
         // Unpriceable: sub-batched inside `predict`, or no grant.
         BatchMeasurement {
             units: None,

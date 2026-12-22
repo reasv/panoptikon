@@ -1942,7 +1942,7 @@ def check_failures(ctx: Context) -> Verdict:
         reason = str(event["fields"].get("reason", "?"))
         reasons[reason] = reasons.get(reason, 0) + 1
     ooms = reasons.get("oom", 0)
-    collapses = reasons.get("throughput_collapse", 0)
+    spills = reasons.get("spill", 0)
     # `"unified_board_death"` is the pre-rename spelling in older recordings.
     unified_deaths = (reasons.get("unified_device_death", 0)
                       + reasons.get("unified_board_death", 0))
@@ -1978,7 +1978,7 @@ def check_failures(ctx: Context) -> Verdict:
     return Verdict(
         "failures", "FAIL" if bad else "PASS",
         f"{ooms} OOM negatives ({expected(expected_ooms, priced)}), "
-        f"{collapses} throughput-collapse negatives, "
+        f"{spills} spill negatives, "
         f"{unified_deaths} unified-memory-device death negatives, "
         f"{deaths} fatal worker deaths ({expected(expected_deaths, True)}), "
         f"{len(fallbacks)} merged-window fallbacks ({oom_fallbacks} OOM)"

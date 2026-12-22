@@ -127,19 +127,17 @@ fn deflation_halves_and_clean_windows_restore() {
     });
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
     assert_eq!(token.grant().unit_budget, 32, "halved");
-    // A worker-reported throughput collapse the window's own memory figures
-    // corroborate is the same signal (the WDDM case, with no OOM).
+    // A spill is the same signal (the WDDM case, with no OOM).
     handle
         .lock()
         .unwrap()
-        .record_measurements(vec![spilled_past_free(64, 1.0, 90_000)]);
+        .record_measurements(vec![BatchMeasurement {
+            spilled: true,
+            ..warm_batch(64, 1.0)
+        }]);
     token.finish(WindowOutcome::Responded { oom: None });
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    assert_eq!(
-        token.grant().unit_budget,
-        16,
-        "halved again by the collapse signal"
-    );
+    assert_eq!(token.grant().unit_budget, 16, "halved again by the spill");
     assert_eq!(
         ledger.health()[0].workers[0].max_units_measured,
         anchor_before,

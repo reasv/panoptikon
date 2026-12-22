@@ -286,18 +286,10 @@ fn no_size_is_earned_past_the_shape_ceiling() {
 fn an_index_limit_clamp_produces_no_negative_sample() {
     let (ledger, handle, admission) = clippable(64);
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle.lock().unwrap().record_measurements(vec![
-        BatchMeasurement {
-            throughput_collapse: true,
-            peak_reserved_mb: Some(192_024),
-            ..clipped_batch(8, 64, 10.0)
-        },
-        BatchMeasurement {
-            throughput_collapse: true,
-            peak_reserved_mb: Some(192_024),
-            ..clipped_batch(8, 64, 9.0)
-        },
-    ]);
+    handle
+        .lock()
+        .unwrap()
+        .record_measurements(vec![clipped_batch(8, 64, 10.0), clipped_batch(8, 64, 9.0)]);
     token.finish(WindowOutcome::Responded { oom: None });
 
     let worker = &ledger.health()[0].workers[0];
@@ -305,30 +297,7 @@ fn an_index_limit_clamp_produces_no_negative_sample() {
     assert_eq!(worker.clean_windows, 1, "the window settled clean");
     assert_eq!(worker.shape_ceiling_units, Some(8));
 
-    // The control, twice over.
-    let (ledger, handle, admission) = clippable(64);
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            clamped: Some(ClampReport {
-                from_units: 64,
-                to_units: 8,
-                free_mb: Some(900),
-                reason: None,
-            }),
-            ..spilled_past_free(8, 10.0, 190_000)
-        }]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(
-        ledger.health()[0].workers[0].deflation,
-        1,
-        "the memory clamp's collapse verdict is untouched"
-    );
-
-    // …and a genuine out-of-memory on a clipped batch is read independently: the
-    // ceiling suppresses the *collapse* verdict, never the allocator's own report.
+    // A genuine out-of-memory on a clipped batch is read independently.
     let (ledger, handle, admission) = clippable(64);
     let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
     handle
@@ -336,8 +305,6 @@ fn an_index_limit_clamp_produces_no_negative_sample() {
         .unwrap()
         .record_measurements(vec![BatchMeasurement {
             oom: true,
-            throughput_collapse: true,
-            peak_reserved_mb: Some(192_024),
             ..clipped_batch(8, 64, 10.0)
         }]);
     token.finish(WindowOutcome::Responded { oom: None });

@@ -582,17 +582,6 @@ fn priced_ledger(total_mb: u64) -> Arc<VramLedger> {
     ledger_with(total_mb, no_margin(), &profiles)
 }
 
-/// A collapse the window's memory figures corroborate: the batch grew the
-/// pool a GiB past `free_mb`, the free reading the device carried before
-/// it ran. [`warm_batch`] holds 1 000 MiB of pool to start with.
-fn spilled_past_free(units: u64, units_per_sec: f64, free_mb: u64) -> BatchMeasurement {
-    BatchMeasurement {
-        throughput_collapse: true,
-        peak_reserved_mb: Some(2_000 + free_mb + 1_024),
-        ..warm_batch(units, units_per_sec)
-    }
-}
-
 /// A replica capped by a knee on a wide-open GPU, with an anchor big enough that
 /// the knee is the binding constraint.
 fn knee_capped(knee: u64) -> (Arc<VramLedger>, TelemetryHandle, Admission) {

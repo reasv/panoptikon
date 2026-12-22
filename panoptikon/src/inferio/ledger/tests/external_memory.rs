@@ -1414,13 +1414,8 @@ async fn a_cpu_only_mac_prices_paging_even_when_the_probe_is_busy() {
     ledger.set_memory_pressure_for_test(mps::MemoryPressure::Paging);
     ledger.refresh_external_for_load("g/a", device).await;
     assert_eq!(ledger.probe_calls(), 0);
-    assert_eq!(
-        VramLedger::free_before_locked(&ledger.lock(), device),
-        Some(0)
-    );
+    let free = || ledger.lock().gpus[device].free.as_ref().unwrap().free_mb;
+    assert_eq!(free(), 0);
     ledger.record_free_for_test(device, 40_000);
-    assert_eq!(
-        VramLedger::free_before_locked(&ledger.lock(), device),
-        Some(0)
-    );
+    assert_eq!(free(), 0);
 }

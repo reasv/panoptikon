@@ -237,7 +237,7 @@ pub struct LedgerWorkerHealth {
     pub pending_requests: usize,
     /// Initial batch size before calibration, zero for a resident-only model.
     pub seed_units: u64,
-    /// Halvings currently applied by OOM / throughput-collapse deflation.
+    /// Halvings currently applied by OOM / spill deflation.
     pub deflation: u32,
     /// Clean windows since the last negative sample or deflation repayment.
     pub clean_windows: u32,

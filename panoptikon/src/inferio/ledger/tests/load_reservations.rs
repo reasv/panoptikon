@@ -488,32 +488,6 @@ async fn a_clean_window_clears_a_condemnation() {
     );
 }
 
-/// WDDM's sysmem fallback answers a window that does not fit with a
-/// **throughput collapse**, never an out-of-memory. The floor rule reads
-/// memory failures only, so the collapse condemns nothing.
-#[test]
-fn a_collapse_at_the_one_item_floor_condemns_nothing() {
-    let ledger = ledger(10_000, no_margin());
-    let (handle, admission) = resident(&ledger, "g/big", 9_900, 0);
-    for _ in 0..(4 * OOM_WINDOWS_AT_FLOOR) {
-        let token = admission
-            .request_grant(u64::MAX, None, 1, 0)
-            .expect("granted");
-        assert_eq!(token.grant().mb, 0);
-        assert_eq!(token.grant().unit_budget, 1);
-        let mut collapsed = measurement(1, 0, 0);
-        collapsed.throughput_collapse = true;
-        handle.lock().unwrap().record_measurements(vec![collapsed]);
-        assert!(
-            token
-                .finish(WindowOutcome::Responded { oom: None })
-                .is_none(),
-            "a collapse at the floor is not an out-of-memory, so it never \
-             condemns the replica"
-        );
-    }
-}
-
 /// The calibration store supplies the expected base of a first-ever load,
 /// which has no dtype or torch build yet, so the store answers with its
 /// most conservative figure.

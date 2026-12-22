@@ -1257,7 +1257,6 @@ A measurement map describes one GPU batch the worker actually ran:
 | `duration_ms` | wall time of `instance.predict(batch)` |
 | `alloc_retries` | **new**: `torch.cuda.memory_stats()["num_alloc_retries"]` measured across this batch — how many times the caching allocator had to release its cached blocks and retry a `cudaMalloc`. A **per-batch delta**, not the process total, and reported only when both ends of the delta could be read. It is what a full card costs before it costs an out-of-memory: a window that stretched with `alloc_retries = 0` was slow for some other reason. CUDA only, and gated on the *currency* rather than on what torch can see — MPS and a RAM-priced host keep no such counter and omit the key, and so does a RAM-priced host with a CUDA device visible to torch |
 | `oom` | `true` when this batch raised an out-of-memory condition the harness **classified** as one (see `oom_class`), **or** when the impl's own halving loop absorbed one *anywhere* inside the `predict` call (an impl that calls `run_with_oom_retry` more than once per `predict` — a text tower and an image tower, say — has its halvings counted across all of those calls, not just the last). A negative sample for the orchestrator's deflation path; absent/false normally. **Changed 2026-09-04:** a failure the classifier does not recognise now leaves this absent, where before any error text containing the words "out of memory" set it — measured: 15 spurious negatives on a GPU with 96 GB free from one impl's wording |
-| `throughput_collapse` | `true` when this *pool-growing* batch was an upward-or-equal step in `units` against the previous pool-growing batch **and** its units/sec fell below the collapse ratio times that batch's. On Windows' WDDM the driver's sysmem fallback turns over-admission into a silent throughput collapse rather than an OOM, so this is the synthetic negative sample that stands in for the missing exception. A smaller (e.g. tail) batch or a non-growing one is not comparable and is never flagged; a flagged batch does not become the new comparator, so a persistent spill cannot normalise itself. **A candidate, not a negative**: the host deflates on it only where the same batch's pool grew past the device's free reading (design doc, "The worker's verdict is a candidate") |
 | `spilled` | `true` when, after this batch, the worker's pool exceeded NVML's used memory on the GPU by more than 512 MiB, both from one sample: part of the pool is in system memory. Only on CUDA under the Windows display driver (native Windows, WSL2, Docker Desktop). A negative sample the host deflates on without further corroboration; the batch's outputs are valid. The worker then releases the pool and runs the rest of the window at half this batch's size, never above the grant; once a spill outlives its release, it releases nothing until a batch does not spill, and still halves. On the grantless path it halves nothing, since the window is one call (design doc, "Windows display driver: the pool outgrows the card") |
 | `next_over_budget` | `true` when the next item in packing order would have pushed this batch past the grant's `unit_budget`, as the harness priced it, and the batch carries at least half of that budget: it is as full as whole items allow. Never on a window's last batch, nor on a batch the shape ceiling, the memory clamp or `user_cap_items` stopped while the next item still fit. The orchestrator counts such a batch as having run at its budget even below `FULL_BATCH_RATIO` of it. Absent/false otherwise |
 | `regrow_mb` | **new**: pool MiB the **first** batch after a release grew back, `peak_reserved_mb − reserved_before_mb`. Absent on every other batch, and after a release that returned nothing. The `cudaMalloc`s happen inside `predict`, so this batch's `duration_ms` *contains* the re-grow and is not a measurement of it |
@@ -1317,8 +1316,7 @@ none of this changes what it sends):
   line, so a window whose batches were shortened says so and says by what.
   A `reason: "index_limit"` clamp also sets the replica's **shape
   ceiling**: the ledger caps `unit_budget` at the reported size, keeps the
-  clipped batches out of the throughput series, and does not read the
-  smaller batch's rate as a throughput collapse. It is reported on `/health`
+  clipped batches out of the throughput series. It is reported on `/health`
   as `shape_ceiling_units` (design doc, "shape ceiling").
 - **`oom_class`** rides alongside the `oom` flag the deflation path already
   keys on. Its absence beside a failure means the worker saw no out-of-memory
@@ -1395,7 +1393,7 @@ figure and is what the cost fit regresses against.
 
 `duration_ms` covers the `instance.predict(batch)` call only — the harness's
 own per-item unit pricing (image-header reads, byte counts) happens **before**
-the timed section, deliberately, so the throughput-collapse comparator sees
+the timed section, deliberately, so the throughput series sees
 GPU throughput rather than CPU decode noise. Decode *inside* the impl is
 still inside the timing; nothing outside the impl can separate it.
 
@@ -1417,8 +1415,8 @@ watermark, and that is not a corner — measured on the M3 Max, a batch of 128
 on wd-vit read back **16 460 MiB against a true peak of 20 064, −18.0 %**, and
 a batch of 64 held at 80 % of the ceiling learnt 8 866 instead of 9 454 MiB
 (−6.2 %). Under-stating cost exactly where cost matters most is
-what the sampler removes; the collapse detector and the death-as-negative
-signal (DP-2) still carry the near-ceiling regime. The sampler runs on MPS and
+what the sampler removes; the death-as-negative
+signal (DP-2) still carries the near-ceiling regime. The sampler runs on MPS and
 on a CPU-priced host, never on CUDA, which has real peak counters, and costs
 ~0.2 ms of thread setup plus one read per `MPS_SAMPLE_SECONDS` (20 ms). The
 read is 1.2 µs on the MPS counters — under 0.1 % of a 250 ms batch — but
@@ -1449,8 +1447,7 @@ folds every peak a reset removed back into what it reports as `reserved`, so
 that figure is monotone for the process's whole life — which is exactly the
 shape of the CUDA caching allocator's pool, and reporting it as `reserved_mb` / `peak_reserved_mb` is
 what keeps `peak > before` meaning "this batch grew the envelope" here as
-everywhere else. The knee's warm/high-water split and the WDDM throughput
-comparator keep their meanings unchanged. The ledger does not charge it as
+everywhere else. The knee's warm/high-water split keeps its meaning. The ledger does not charge it as
 the replica's footprint, though: memory a batch gave back would stay counted
 as ours and as room for the next grant. A CPU replica's footprint is the
 resident set it holds (`rss_after_mb` per batch, `allocated_mb` in a sample,
@@ -1668,9 +1665,8 @@ residents"):
   least 256 MiB of its slack in the pool, or more than it returned, the rule
   does not count again for 30 s (the orchestrator's trim interval) unless the
   slack grows 256 MiB past what it left. A trim or the OOM-retry loop's
-  release ends that wait. A shrink or trim release that returned less than
-  256 MiB is too small to make the next batch's rate incomparable: it keeps
-  the throughput comparator, and a shrink's does not flag `trimmed`. A
+  release ends that wait. A shrink release that returned less than 256 MiB
+  does not flag `trimmed`. A
   **memory-blind** window (`grant.mb` is `0`: the GPU had nothing left to
   price it against) is the strongest squeeze there is and counts as one of
   the two, provided the slack is worth returning (256 MiB) — without that
@@ -1702,11 +1698,7 @@ reload cost.
 
 Both events are **calibration opportunities**, not just hygiene: the batches
 that regrow the pool afterwards are high-water batches, which are the only
-ones the cost fit accepts. Both therefore also reset the worker's
-throughput-collapse comparator, unless the release returned under 256 MiB
-(above) — a post-`empty_cache()` batch is legitimately slower than one on a
-warm pool, and comparing across the event would manufacture a spurious
-`throughput_collapse`.
+ones the cost fit accepts.
 
 The orchestrator sends `trim` only to a replica it believes is **idle** — no
 window in flight, no demand behind it, and none for the last few seconds — with

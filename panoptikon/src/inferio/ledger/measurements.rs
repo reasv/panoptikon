@@ -410,7 +410,6 @@ impl VramLedger {
             .gpus
             .get(&gpu)
             .is_some_and(|device| device.unified_ram_mb.is_none());
-        let mut saw_collapse = false;
         let mut saw_spill = false;
         let mut new_watermark = watermark;
         let mut fit_samples: Vec<FitSample> = Vec::new();
@@ -438,15 +437,13 @@ impl VramLedger {
         // under memory pressure, which also feeds no throughput sample.
         let ram_bound = window.is_some_and(|charge| charge.ram_bound);
         let pressure = window.is_some_and(|charge| charge.pressure != mps::MemoryPressure::Normal);
-        let paging = window.is_some_and(|charge| charge.pressure.paging());
         let item_capped = window.is_some_and(|charge| charge.item_cap.is_some());
         let mut filled_cap = false;
-        // Contention tag for the throughput samples and the collapse verdict. No
-        // window counts as contended.
+        // Contention tag for the throughput samples. No window counts as
+        // contended.
         let occupants = window
             .map(|charge| charge.peak_occupants)
             .unwrap_or(u32::MAX);
-        let sole_occupancy = occupants == 0;
         // The replica's first settled window is warm-up.
         let settled_windows = state
             .workers
@@ -458,8 +455,6 @@ impl VramLedger {
             .workers
             .get(&worker)
             .map_or(0, |entry| entry.ran_batches);
-        let mut suppressed_collapses = 0usize;
-        let mut pressure_collapses = 0usize;
         // `(free at failure, granted envelope)` per contradicted OOM.
         let mut contradicted_ooms: Vec<(u64, u64)> = Vec::new();
         // Trusted OOMs, for the negative's log line: the first and the count.
@@ -480,10 +475,6 @@ impl VramLedger {
         // `(MiB the pool grew back, that batch's wall time)` after a release
         // the host asked for.
         let mut regrow: Option<(u64, Option<f64>)> = None;
-        // Collapse verdicts dropped: batch cut by the shape ceiling, or not
-        // corroborated by its memory figures.
-        let mut clipped_collapses = 0usize;
-        let mut uncorroborated_collapses = 0usize;
         // The window's time from grant to settle over the time its batches
         // ran, at least 1: each batch is charged its share of the rest.
         let batch_ms: f64 = samples
@@ -600,9 +591,6 @@ impl VramLedger {
                 ram_before = rss;
                 ram_base = ram_base.map(|base| base.min(rss));
             }
-            // A collapse verdict counts only from a window with the GPU to
-            // itself and a batch the shape ceiling did not cut. A suppressed
-            // or uncorroborated collapse drops the sample without deflating.
             let clipped = clamp_reason_is(measurement, CLAMP_REASON_INDEX_LIMIT);
             // Before the negative branch: the clamp states what executed.
             if clipped && let Some(clamp) = &measurement.clamped {
@@ -612,27 +600,6 @@ impl VramLedger {
                         Some(index_limit_to.map_or(to_units, |seen: u64| seen.min(to_units)));
                 }
             }
-            let collapse_suppressed =
-                measurement.throughput_collapse && (!sole_occupancy || clipped || pressure);
-            if collapse_suppressed {
-                if clipped {
-                    clipped_collapses += 1;
-                } else if pressure {
-                    pressure_collapses += 1;
-                } else {
-                    suppressed_collapses += 1;
-                }
-            }
-            // Corroboration: the pool grew past the free reading taken before
-            // the batch ([`pool_grew_past_free`]).
-            let uncorroborated = measurement.throughput_collapse
-                && !collapse_suppressed
-                && !pool_grew_past_free(measurement, Self::free_before_locked(state, &gpu));
-            if uncorroborated {
-                uncorroborated_collapses += 1;
-            }
-            let collapse =
-                measurement.throughput_collapse && !collapse_suppressed && !uncorroborated;
             // A message-only OOM the free reading contradicts is not a
             // negative ([`oom_verdict`]).
             let host_failure = private_gpu
@@ -644,9 +611,9 @@ impl VramLedger {
             if host_failure {
                 let items = measurement.items.unwrap_or(0);
                 host_oom_items = Some(host_oom_items.map_or(items, |prior| prior.min(items)));
-                // A failed batch has no usable cost. Independent spill or
-                // collapse evidence still counts against the GPU.
-                if !collapse && !measurement.spilled {
+                // A failed batch has no usable cost. A spill still counts
+                // against the GPU.
+                if !measurement.spilled {
                     continue;
                 }
             }
@@ -663,13 +630,12 @@ impl VramLedger {
                         false
                     }
                 };
-            if oom || collapse || measurement.spilled {
-                // A negative (trusted OOM, corroborated collapse or spill)
-                // deflates and is discarded: its peak under-states the cost,
-                // and the anchor must not advance on a failing size.
+            if oom || measurement.spilled {
+                // A negative (trusted OOM or spill) deflates and is discarded:
+                // its peak under-states the cost, and the anchor must not
+                // advance on a failing size.
                 negative = true;
                 saw_oom |= oom;
-                saw_collapse |= collapse;
                 saw_spill |= measurement.spilled;
                 continue;
             }
@@ -691,17 +657,6 @@ impl VramLedger {
                 measurement.units.is_some_and(|units| units >= floor)
                     || measurement.next_over_budget
             });
-            // While paging, a batch whose collapse the pressure suppressed
-            // still ran: its pool growth and its size count for the
-            // [`PressureCap`].
-            if measurement.throughput_collapse && paging {
-                window_grew_pool = window_grew_pool.max(grew_pool);
-                window_pool = window_pool.max(pool_after);
-                ran_full |= full;
-            }
-            if collapse_suppressed || uncorroborated {
-                continue;
-            }
             let units = measurement.units.filter(|units| *units > 0);
             // The batch's envelope in host RAM, over the baseline. A batch
             // that peaked no higher than the resident set before it ran in
@@ -728,8 +683,7 @@ impl VramLedger {
             let high_water = grew_pool == Some(true);
             window_grew_pool = window_grew_pool.max(grew_pool);
             window_pool = window_pool.max(pool_after);
-            // Every batch that ran counts toward the warm-up, except negatives
-            // and dropped collapses (skipped above).
+            // Every batch that ran counts toward the warm-up, except negatives.
             ran_batches = ran_batches.saturating_add(1);
             // Throughput samples (units/sec) exclude negatives, unpriced
             // batches, batches below the full-batch floor, and clamped
@@ -886,52 +840,6 @@ impl VramLedger {
                  envelope this window was priced at still free. A batch this \
                  size was not what the GPU ran out of, so halving the budget \
                  would cost throughput and fix nothing"
-            );
-        }
-        if suppressed_collapses > 0 {
-            tracing::debug!(
-                model = %key.0,
-                gpu = %gpu,
-                suppressed_collapses,
-                occupants,
-                "ignored this window's throughput-collapse flags: another \
-                 replica held a window on the same GPU while it ran, so the \
-                 rate drop the worker compared against has a neighbour to \
-                 explain it and is not evidence about the batch size"
-            );
-        }
-        if pressure_collapses > 0 {
-            tracing::debug!(
-                model = %key.0,
-                gpu = %gpu,
-                pressure_collapses,
-                "ignored this window's throughput-collapse flags: macOS reported \
-                 memory pressure while it ran, so the rate drop is not evidence \
-                 about the batch size"
-            );
-        }
-        if uncorroborated_collapses > 0 {
-            tracing::debug!(
-                model = %key.0,
-                gpu = %gpu,
-                uncorroborated_collapses,
-                "ignored this window's throughput-collapse flags: the pool grew \
-                 by less than the device had free, so no batch this window ran \
-                 spilled to host memory and the rate drop is the impl's own \
-                 decode cost. Discarded rather than counted clean"
-            );
-        }
-        if clipped_collapses > 0 {
-            tracing::debug!(
-                model = %key.0,
-                gpu = %gpu,
-                clipped_collapses,
-                "ignored this window's throughput-collapse flags: the impl's \
-                 own shape ceiling cut these batches (clamped.reason = \
-                 index_limit), so the rate the worker compared against was \
-                 taken over a fraction of the work and the drop is arithmetic \
-                 rather than a spill. A shape ceiling carries no out-of-memory \
-                 and never deflates anything"
             );
         }
         if let Some(entry) = state.workers.get_mut(&worker) {
@@ -1180,7 +1088,6 @@ impl VramLedger {
             grew_pool: window_grew_pool,
             throughput_samples,
             oom: saw_oom,
-            throughput_collapse: saw_collapse,
             spill: saw_spill,
             oom_evidence: trusted_oom,
             oom_samples: trusted_ooms,

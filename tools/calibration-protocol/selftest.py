@@ -72,8 +72,7 @@ check for it.
 
 **Windows/WDDM has no exception to classify.** Over-admission there is a
 silent spill to system memory through the driver's sysmem fallback: the batch
-succeeds and only its throughput collapses, which is what
-`packing._note_throughput` / `COLLAPSE_RATIO` exist to catch. So when the
+succeeds and only its throughput collapses. So when the
 filler ladder exhausts the device *without* raising, this tool runs one more
 real batch and compares its units/sec against the clean batch from section 5:
 below `COLLAPSE_RATIO` the verdict is a **spill**, reported as
@@ -137,6 +136,9 @@ FILLER_CHUNK_MB = 1024
 # absolute figure rather than a multiple, so an over-subscribed GPU spills a
 # bounded amount into host RAM instead of 1.25x its own VRAM.
 FILLER_OVERSHOOT_MB = 4096
+
+# Units/sec under the filler below this ratio of the clean rate is a spill.
+COLLAPSE_RATIO = 0.4
 
 # The two ratios the spawner pins on MPS workers (`accelerator_env.rs`), and
 # with them the only thing that decides where an MPS allocation raises.
@@ -562,8 +564,7 @@ def induce_oom(
     WDDM); or, on a unified device, the ladder stops itself before host RAM
     runs out. The second is not an error condition anywhere in the stack - it
     is a throughput collapse - so it is detected by re-running the section-5
-    batch and comparing its rate, which is exactly what
-    `packing._note_throughput` does inside a real window.
+    batch and comparing its rate.
 
     **On MPS the ladder is bounded differently.** The device total is host
     memory, so `FILLER_OVERSHOOT_MB` past it is not slack on a GPU but
@@ -587,7 +588,7 @@ def induce_oom(
         "oom_class": None,
         "clean_units_per_s": clean_rate,
         "stressed_units_per_s": None,
-        "collapse_ratio_threshold": getattr(packing, "COLLAPSE_RATIO", None),
+        "collapse_ratio_threshold": COLLAPSE_RATIO,
         "watermark": {name: os.environ.get(name)
                       for name in MPS_WATERMARK_ENV},
     }
@@ -681,7 +682,7 @@ def induce_oom(
             return result
 
         # Nothing raised with the GPU over-subscribed: the WDDM shape. Run
-        # one real batch against it and let the throughput comparator decide.
+        # one real batch against it and compare its rate.
         if not quiet:
             print(f"  filler held {held_mb} MiB without an exception; "
                   f"re-running the batch to test for a spill", file=sys.stderr)
@@ -696,10 +697,9 @@ def induce_oom(
             result["message_head"] = record.get("message_head")
             result["oom_class"] = record.get("oom_class")
             return result
-        ratio_floor = getattr(packing, "COLLAPSE_RATIO", 0.4)
         stressed = record.get("units_per_s")
         if (clean_rate and stressed is not None
-                and stressed < ratio_floor * clean_rate):
+                and stressed < COLLAPSE_RATIO * clean_rate):
             result["kind"] = "throughput_collapse"
         else:
             result["kind"] = "no_failure"

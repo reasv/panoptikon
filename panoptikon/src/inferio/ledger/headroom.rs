@@ -521,18 +521,6 @@ impl VramLedger {
             .flatten()
     }
 
-    /// Free device memory in the allocator pool's domain (RAM `available` on
-    /// a Metal allocator). `None` with no reading: "cannot be proved".
-    pub(super) fn free_before_locked(state: &LedgerState, gpu: &str) -> Option<u64> {
-        let sample = state.gpus.get(gpu)?.free.as_ref()?;
-        if state.metal_allocator
-            && let Some(ram) = sample.ram
-        {
-            return Some(ram.available_mb);
-        }
-        Some(sample.free_mb)
-    }
-
     pub(super) fn limit_locked(&self, state: &LedgerState, gpu: &str) -> u64 {
         self.limit_with_margin_locked(state, gpu, self.budgets.for_gpu(gpu).margin_in_force())
     }

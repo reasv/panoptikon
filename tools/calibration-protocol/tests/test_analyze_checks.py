@@ -1421,7 +1421,7 @@ def test_deflation_still_listed_after_its_repay_time_fails():
     # A later negative restarts the clock; one logged 2.5 s after the sample
     # does not; neither does a clean window.
     assert judge(*late, log=[negative(2, 100.0), negative(
-        2, 140.0, reason="throughput_collapse")]).verdict == "WARN"
+        2, 140.0, reason="spill")]).verdict == "WARN"
     assert judge(*late, log=[negative(2, 100.0),
                              negative(2, 163.0)]).verdict == "FAIL"
     assert judge(*late, log=[negative(2, 100.0),

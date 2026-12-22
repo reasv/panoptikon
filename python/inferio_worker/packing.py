@@ -68,10 +68,6 @@ HOST_RAM_MESSAGE_PAIRS = (("defaultcpuallocator", "allocate memory"),)
 OOM_DEVICE_TOKENS = re.compile(r"\b(cuda|hip|rocm|nvml|xpu|sycl)\b")
 OOM_DEVICE_PHRASE = "out of memory"
 
-# Units/sec ratio below which a pool-growing batch is judged to have spilled to
-# system RAM (Windows WDDM sysmem fallback fails silently, not with an OOM).
-COLLAPSE_RATIO = 0.4
-
 # Our pool may exceed NVML's device-used memory by this much before part of it
 # is judged to be in system RAM. See docs/batch-calibration-design.md,
 # "Windows display driver: the pool outgrows the card".
@@ -126,15 +122,6 @@ AUDIO_FALLBACK_SECONDS = 30
 # Bytes per token, matching the dispatcher's estimate.
 BYTES_PER_TOKEN = 4
 
-# Consecutive non-comparable batches after which the comparator is discarded.
-COMPARATOR_MAX_AGE = 8
-
-# The last comparable pool-growing batch, `(units, units_per_sec)`.
-_last_growth: "tuple[int, float] | None" = None
-
-# Consecutive non-comparable batches since `_last_growth` was set.
-_non_comparable_streak = 0
-
 # Reactive shrink: a grant below this ratio of releasable slack for this many
 # consecutive windows releases the pool. See docs/inferio-worker-protocol.md
 # "Reactive shrink and trim".
@@ -142,8 +129,7 @@ SHRINK_RATIO = 0.8
 SHRINK_WINDOWS = 2
 
 # Minimum useful pool release. Less slack cannot trigger a memory-blind
-# squeeze, and a smaller release keeps the next batch's rate comparable.
-# Mirrors the host's `TRIM_SLACK_MB`.
+# squeeze. Mirrors the host's `TRIM_SLACK_MB`.
 MIN_RELEASE_MB = 256
 
 # Set once a spill outlived its release, or had no release: later spills
@@ -191,14 +177,6 @@ class WindowFailure(Exception):
         self.cause = cause
 
 
-def reset_comparator() -> None:
-    """Forget the throughput comparator; called on a pool release, since a
-    regrowing pool is not comparable to a warm one."""
-    global _last_growth, _non_comparable_streak
-    _last_growth = None
-    _non_comparable_streak = 0
-
-
 def reset_shrink_state() -> None:
     """Forget the reactive-shrink hysteresis."""
     global _under_grant_windows, _blind_released, _unreleased_slack
@@ -209,26 +187,13 @@ def reset_shrink_state() -> None:
     _pressure_release = None
 
 
-def note_trimmed() -> None:
-    """Reset everything a completed `empty_cache()` invalidates; the throughput
-    comparator is kept when the release returned less than
-    `MIN_RELEASE_MB`, too little to make the next batch's rate
-    incomparable."""
-    released = memory.last_release()[0]
-    if released is None or released >= MIN_RELEASE_MB:
-        reset_comparator()
-    reset_shrink_state()
-
-
 def release_pool() -> bool:
     """Release the pool for `inferio.impl.utils.clear_cache()` (the OOM-retry
-    loop); returns whether it ran. Resets the throughput comparator and
-    forgets the slack a shrink release left.
+    loop); returns whether it ran. Forgets the slack a shrink release left.
     """
     global _unreleased_slack
     if not memory.empty_cache(memory.IMPL_RELEASE, arm=False):
         return False
-    reset_comparator()
     _unreleased_slack = None
     return True
 
@@ -296,7 +261,7 @@ def maybe_shrink(grant_mb: int | None) -> bool:
         return False
     windows = _under_grant_windows
     released = memory.last_release()[0]
-    note_trimmed()
+    reset_shrink_state()
     _blind_released = grant_mb == 0
     if released is not None:
         left = slack_mb - released
@@ -1306,7 +1271,7 @@ def release_under_pressure(
         return False
     if not memory.empty_cache(memory.SHRINK_RELEASE):
         return False
-    note_trimmed()
+    reset_shrink_state()
     _pressure_release = (free_mb, time.monotonic())
     logger.info(
         "free GPU memory fell to %d MiB, below the %d MiB reserve, while this "
@@ -1588,66 +1553,6 @@ def _batch_shape(
     return (executed, max(across_call, halvings))
 
 
-def _note_throughput(
-    measurement: dict[str, Any],
-    priced: int | None,
-    elapsed: float,
-    items: int,
-    unit: str,
-) -> None:
-    """Mark `throughput_collapse` in place when a pool-growing batch, no smaller
-    than the previous one, runs below `COLLAPSE_RATIO` of its rate (a WDDM
-    spill to system RAM)."""
-    global _last_growth, _non_comparable_streak
-
-    # A spilled batch is already a negative, and never the comparator.
-    if measurement.get("spilled"):
-        return
-    grew = (measurement.get("peak_reserved_mb") or 0) > (
-        measurement.get("reserved_before_mb") or 0
-    )
-    rate = (priced / elapsed) if (priced and elapsed > 0) else None
-    previous = _last_growth
-    comparable = (
-        grew
-        and rate is not None
-        and priced is not None
-        and (previous is None or priced >= previous[0])
-    )
-    if not comparable:
-        if previous is not None:
-            _non_comparable_streak += 1
-            if _non_comparable_streak >= COMPARATOR_MAX_AGE:
-                logger.debug(
-                    "retiring the throughput comparator after %d non-comparable "
-                    "batches",
-                    _non_comparable_streak,
-                )
-                reset_comparator()
-        return
-    _non_comparable_streak = 0
-    if previous is not None and rate < COLLAPSE_RATIO * previous[1]:
-        measurement["throughput_collapse"] = True
-        # Only a spill-capable host can spill; elsewhere a first batch of a new
-        # shape (per-shape kernel selection) is the usual cause, and the server
-        # decides whether the flag counts.
-        logger.log(
-            logging.WARNING if memory.spill_capable() else logging.DEBUG,
-            "batch of %d inputs (%d %s units) ran at %.0f units/sec against "
-            "%.0f for the previous growing batch of %d units; flagged as a "
-            "throughput collapse (possible memory spill)",
-            items,
-            priced,
-            unit,
-            rate,
-            previous[1],
-            previous[0],
-        )
-        # A collapsed batch does not become the comparator.
-        return
-    _last_growth = (priced, rate)
-
-
 def pool_off_device_mb(sample: dict[str, Any] | None) -> int | None:
     """Our pool minus NVML's device-used memory, both from one sample; None
     without an NVML reading."""
@@ -1881,8 +1786,6 @@ def run_window(
                 live, device_reserve_mb, grant_mb, fixed_mb, granted, priced
             )
         )
-        # The throughput comparator is kept: every growing batch on a spill
-        # host regrows from a release, so they stay comparable.
         if not released and not pressure_released and previous is not None:
             # A delta is only meaningful within one free source.
             same_source = previous.free_source == live.free_source
@@ -1923,7 +1826,6 @@ def run_window(
             halvings_before = _utils_total("total_oom_halvings")
             host_ram_before = _utils_total("total_host_ram_halvings")
             index_limits_before = _utils_total("total_index_limit_events")
-            started = time.perf_counter()
             try:
                 produced = list(instance.predict([inputs[index] for index in batch]))
             except Exception as exc:
@@ -2027,7 +1929,6 @@ def run_window(
                         else:
                             done["clamped"] = original
                 raise WindowFailure(message, measurements, exc) from exc
-            elapsed = time.perf_counter() - started
             if len(produced) != len(batch):
                 exc = RuntimeError(
                     f"impl predict returned {len(produced)} outputs for a batch of "
@@ -2132,7 +2033,6 @@ def run_window(
                 rss_after = measurement.get("rss_after_mb")
             if next_over_budget:
                 measurement["next_over_budget"] = True
-            _note_throughput(measurement, priced if priceable else None, elapsed, len(batch), unit)
             record(measurement)
             memory.note_batch_units(priced)
         finally:

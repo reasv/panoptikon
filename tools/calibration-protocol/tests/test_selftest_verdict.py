@@ -86,8 +86,7 @@ def _memory(unified):
 
 
 def _packing():
-    return types.SimpleNamespace(COLLAPSE_RATIO=0.4,
-                                 classify_oom=lambda exc, absorbed: None)
+    return types.SimpleNamespace(classify_oom=lambda exc, absorbed: None)
 
 
 def test_the_unified_ladder_stops_on_this_process_s_ram(monkeypatch):

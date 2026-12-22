@@ -378,8 +378,8 @@ SCENARIOS: Dict[str, Scenario] = {
         checks="all",
         preconditions=(
             "the GPU is idle apart from the hog",
-            "on Windows/WDDM the spike shows as a THROUGHPUT COLLAPSE, not an "
-            "OOM: read `throughput_collapse` and per-batch `duration_ms`, and "
+            "on Windows/WDDM the spike shows as a SPILL, not an "
+            "OOM: read `spilled` and per-batch `duration_ms`, and "
             "run the leg once more with 'Prefer No Sysmem Fallback' set",
         ),
     ),

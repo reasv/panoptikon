@@ -7,12 +7,12 @@ revised the same day after design review (grant ledger, dispatcher window
 rule, profile-key fallback, tiered base measurement); second review pass the
 same day (envelope fit, pool-aware ledger + idle-resident trim, grant dual
 denomination, reset and residual questions settled); third review pass the
-same day (WDDM throughput-collapse signal, extrapolation ratchet,
+same day (extrapolation ratchet,
 non-local-profile margins, dispatcher pricing declared estimate-only);
 fourth review pass the same day (single-currency driver-MB ledger,
 load-phase reservations, universal worker→GPU pinning, free-intercept
 fit); fifth review pass the same day (persisted ratchet state, local-store
-write policy, pre-fit WDDM comparator, dtype-unknown load reservations,
+write policy, dtype-unknown load reservations,
 concrete per-DB migration mechanics); sixth review pass the same day, on
 the implemented steps 4 and 5 (knee-fit mechanics settled and its downward
 ratchet closed, cost dimension made part of the profile key). Supersedes
@@ -228,7 +228,7 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   for `2 W` again. Once `W` has run, a speculative request at this
   limit asks idle neighbours to trim only if their pools could fund the
   doubling. The first grant above `W` starts a trial. A window that runs
-  out of memory, collapses, or loses its worker ends the trial and the
+  out of memory, spills, or loses its worker ends the trial and the
   requests to grow. A window under memory pressure puts the trial
   off for 12 windows. Either way `W` keeps what the trial had measured below
   that window's size.
@@ -361,12 +361,8 @@ things with it:
    throughput ring, so a run of clipped windows neither starts a trial nor
    moves the working size.
 4. **It never deflates anything.** An `index_limit` clamp carries no `oom` —
-   the impl said "not this shape", not "not this much memory". The trap is the
-   throughput-collapse flag: a batch trimmed from 200 units to 28 runs a
-   fraction of the work at a fraction of the amortization and the worker's
-   rate comparison sees a collapse, which used to be a negative sample. That
-   verdict is now suppressed for an `index_limit` clamp, and only that verdict
-   — a genuine allocator failure on the same measurement is read as usual.
+   the impl said "not this shape", not "not this much memory". A genuine
+   allocator failure on the same measurement is read as usual.
 5. **It is reported** on `/health` per replica as `shape_ceiling_units`, and
    logged at INFO once per (model, GPU) when it is set, lowered or cleared.
 
@@ -2020,7 +2016,7 @@ Worker, per batch within its window:
     window; one the queue, the ramp, host RAM or an item cap sized; a share
     of the room beside another replica that is asking; a one-unit window;
     a window while macOS is paging (the pressure cap holds the batch
-    there); an aborted window; a worker death; a spill or a collapse; a
+    there); an aborted window; a worker death; a spill; a
     failure where, read again at settle, a new external allocation or a
     neighbour's overrun had taken the room the grant booked.
     Deflation alone answers those. A Mac at warning with nothing paged out
@@ -2236,71 +2232,14 @@ Worker, per batch within its window:
   the very signal meant to prevent it; and anchoring on it would enshrine the
   failing batch size as the measured-clean floor the ramp resumes at, so
   deflation could never take hold.
-- **WDDM synthetic negative sample**: on Windows the OOM signal is
-  unreliable by construction — driver sysmem fallback (default on since
-  ~536) lets an over-budget allocation succeed by spilling to system
-  RAM, so over-admission usually manifests as a silent throughput
-  collapse, never an exception, and the OOM path above would simply not
-  fire. The worker already times every batch for knee capture; a
-  pool-growing batch whose units/sec craters far below the fitted
-  throughput curve is therefore recorded as a synthetic negative sample
-  feeding the same deflation path. **Pre-fit the comparator is the
-  previous ramp step**: a ×2 units step whose units/sec drops by the
-  collapse ratio relative to the prior step is a spill — without this
-  the ramp, the riskiest phase (especially under a wrong shipped
-  profile), would be exactly the window the signal cannot cover. No new
-  machinery — it reuses the timing and the deflation mechanism. The
-  comparison is only valid **upward**: a batch is compared to the previous
-  pool-growing batch only when it is an upward-or-equal step in units, so a
-  window's small tail batch — inherently slower per unit, since fixed
-  per-call overhead is amortized over less work — is never mistaken for a
-  spill. A flagged batch does not become the new comparator (a persistent
-  spill must not normalise itself), but the comparator ages out after a run
-  of non-comparable batches so a stale reference cannot flag forever.
-  Collapse threshold and that run length: implementation detail, tune
-  empirically. Corollary at
-  batch 1: a single over-budget item "goes through anyway" and on WDDM
-  it does not fail as it would under Package 1's batch-1-OOM rule — it
-  silently runs slow, once. Accepted: `slice_settings` bounds decoded
-  pixels upstream, and it is one item, not a regime. Documentation (and later the Desktop tab)
-  should additionally recommend the driver's "Prefer No Sysmem
-  Fallback" setting (NVIDIA control panel, driver ≥ 546; not settable
-  programmatically) — with it, Windows regains a crisp OOM signal and
-  the synthetic path becomes the fallback for default-configured
-  machines rather than the primary signal.
-- **The worker's verdict is a candidate; the host's memory figures decide.**
-  No wall-clock ratio separates a spill from the corpus: the impls decode and
-  resize inside the timed `predict` call, so an item-priced batch's rate
-  follows its inputs' pixels. The worker's verdict alone scored wd-vit a
-  synthetic negative on all three tagging jobs — 116 units at 13 units/sec
-  against 63 at 34 — with 20 975 MiB free and a pool that went
-  2 830 → 5 762 MiB,
-  every MiB of it on the card. So a collapse deflates only where the **same
-  batch's** memory figures show the spill: `max(peak_reserved,
-  reserved_after) − reserved_before` above the device's free reading from
-  before that batch. Both figures in one memory domain — the driver's free
-  reading on CUDA and on a RAM-priced host, the machine's available RAM on a
-  Metal allocator, where a pool is spent out of unified memory and
-  `recommended_max_memory()` is not the room; MPS is covered by the rule, not
-  exempt from it. The peak and not the pool the batch ended on: an allocator
-  that released blocks mid-batch to retry reports a small after-figure, and
-  that is precisely the population under pressure. The slack
-  (`SPILL_SLACK_MB`) is **zero**, because the only spill on record (a
-  Windows `selftest.py --induce-oom`: 41 374 → 41 678 MiB of pool against a
-  297 MiB free reading) clears the bar by 7 MiB, so any tolerance worth the
-  name would swallow it, while the synthetic wd-vit negative misses it by
-  18 GB. A measurement missing any of the three figures is
-  uncorroborated, and an uncorroborated collapse is discarded **whole**,
-  exactly as one a neighbour or a shape ceiling explains: no deflation, no
-  ratchet anchor, no fit sample, one debug line for the window — a size the
-  worker called a spill is not evidence that the size worked. What the rule
-  misses is a spill inside a pool that does not grow: the driver can page out
-  blocks the allocator already holds, and a replica that goes on spilling
-  after the first deflation reports no further growth. What bounds that: the
-  batch which *reaches* the spill has to grow the pool past the free reading
-  and is caught, every later one is charged to the deflation that one
-  produced, and a pool paged out under another process's pressure was never
-  this host's over-admission to correct.
+- **Spills under the Windows display driver.** There an over-budget
+  allocation usually succeeds by moving memory to system RAM, so no
+  exception is raised. The worker flags such a batch `spilled` and it feeds
+  the same deflation path ("Windows display driver: the pool outgrows the
+  card", below). A single item too large for the card runs slowly, once.
+  The driver's "Prefer No Sysmem Fallback" setting (NVIDIA control panel,
+  driver ≥ 546; not settable programmatically) makes the allocation fail
+  instead.
 
 The only timing assumption left: external usage doesn't swing by more
 than the margin within one window. The backstop covers the exceptions.
@@ -2334,12 +2273,9 @@ startup.
   run since the pool was last released, the worker releases the pool
   (`empty_cache`, `regrow_after = "growth"`). It then re-reads free memory, so
   the batch's `free_mb` and `reserved_before_mb` are both from after the
-  release. Otherwise the growth-past-free test above would compare a regrowth
-  from the released pool with a free reading that still counts the old pool
-  as used. The release is skipped for a batch that fits the pool already
+  release. The release is skipped for a batch that fits the pool already
   held: that batch reuses the pool with no new allocation, and releasing
-  would make it pay the regrowth every time. The throughput comparator is
-  kept, because every growing batch now regrows from a release.
+  would make it pay the regrowth every time.
 - **Backstop: our pool is larger than what the card holds.** After each
   batch, the worker takes one memory sample and compares our pool P
   (`memory_reserved`) with NVML's used memory U (total − free).
@@ -2357,7 +2293,6 @@ startup.
     Its later spills release nothing, since the next batch would only regrow the
     pool, but still halve the rest of the window, until a batch that does not
     spill re-arms the release and the warning.
-  - A spilled batch never becomes the throughput-collapse comparator.
   - P and U must come from the same sample. A remembered P paired with a
     later NVML reading was wrong by up to 58 GB around a release.
   - **Tolerance.** The largest P − U seen without a spill was −533 MiB under
@@ -3194,7 +3129,7 @@ separate change, which would need, on real hardware:
    corpus — thumbnails through 8000×6000 scans — with core pipelining as
    users get it, not a hand-fed window.
 3. Confirm the worker's bucketed `max-times-count` packing keeps batches
-   size-homogeneous (batch logs), that no OOM or WDDM throughput collapse
+   size-homogeneous (batch logs), that no OOM or spill
    is recorded, and that throughput beats the per-image path.
 
 Item 8 of the parent doc (evict residents pre-load using recorded `base`)
@@ -3214,7 +3149,6 @@ script, not a subsystem.
   depth multiplier (2–4×), the widened-margin factor for
   non-local profiles, the `residual_mb` margin-widening clamp, the
   squeeze threshold that triggers an idle-resident trim, the
-  throughput-collapse ratio behind the WDDM synthetic negative sample,
   the non-local-profile confirmation sample count, and the
   extrapolation-ratchet factor (default 2×).
 - Placement policy on multi-GPU hosts: v1 pins every worker but keeps

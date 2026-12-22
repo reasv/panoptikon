@@ -69,12 +69,9 @@ class FakeCuda(MemoryCuda):
 
 @pytest.fixture(autouse=True)
 def clean_state():
-    """Every test starts with no cross-window throughput comparator and no
-    accumulated reactive-shrink hysteresis."""
-    packing.reset_comparator()
+    """Every test starts with no accumulated reactive-shrink hysteresis."""
     packing.reset_shrink_state()
     yield
-    packing.reset_comparator()
     packing.reset_shrink_state()
 
 
@@ -2075,50 +2072,6 @@ def test_a_failed_batch_is_never_priced(fake_torch):
     assert measurements[1]["items"] == 2
 
 
-@pytest.mark.parametrize("backend", ["fake_torch", "fake_rocm_torch"], ids=["cuda", "rocm"])
-def test_throughput_collapse_flags_a_spilling_growth_batch(request, backend):
-    """On CUDA and HIP, compare equally sized growing batches even when the
-    backend has other OOM signals. A smaller tail can be slow from overhead."""
-    cuda = request.getfixturevalue(backend)
-    # Advance only the packing clock. Scheduler delays on busy runners
-    # can otherwise mask the fourfold slowdown between growing batches.
-    elapsed = 0.0
-    durations = iter((0.01, 0.04, 0.16))
-
-    def grow(_):
-        nonlocal elapsed
-        cuda.grow_pool(100)
-        elapsed += next(durations)
-
-    with mock.patch.object(packing, "time", wraps=packing.time) as clock:
-        clock.perf_counter.side_effect = lambda: elapsed
-        payload = run_items(Recorder(on_batch=grow), 5, unit_budget=2)
-    flags = [m.get("throughput_collapse") for m in payload["measurements"]]
-    assert flags[0] is None, "the first growing batch has no comparator"
-    assert flags[1] is True, "units/sec fell far below the previous growth batch"
-    assert not flags[2], "the tail batch is a downward step, however slow"
-
-
-def test_the_comparator_ages_out_after_a_run_of_non_comparable_batches(fake_torch):
-    """A collapsed batch must not become the new comparator (that would make a
-    spill the new normal), but a comparator kept forever would be measured
-    against a rate the model no longer runs at — so it retires, and
-    `reset_comparator` clears it outright."""
-
-    primer = Recorder(on_batch=lambda _: fake_torch.grow_pool(1))
-    run_items(primer, 2)
-    assert packing._last_growth is not None
-    warm = idle_impl()
-    for _ in range(packing.COMPARATOR_MAX_AGE):
-        run_items(warm, 1)
-    assert packing._last_growth is None, "the stale comparator was retired"
-
-    run_items(primer, 2)
-    assert packing._last_growth is not None
-    packing.reset_comparator()
-    assert packing._last_growth is None
-
-
 # --- Impl-internal sub-batching (unpriceable batches) ---
 
 
@@ -2217,13 +2170,7 @@ def test_batching_disabled_detects_the_registry_knobs():
     )
 
 
-def test_a_warm_pool_batch_is_never_a_collapse(fake_torch):
-    """Only pool-*growing* batches carry information about admission: a warm
-    repeat that happens to be slow says nothing. The growing ones carry the
-    allocator deltas the fit is built on."""
-
-    import time
-
+def test_a_growing_batch_carries_its_allocator_deltas(fake_torch):
     growing = Recorder(on_batch=lambda _: fake_torch.grow_pool(64))
     primed = run_items(growing, 2)
     measurement = primed["measurements"][0]
@@ -2231,12 +2178,6 @@ def test_a_warm_pool_batch_is_never_a_collapse(fake_torch):
     assert measurement["peak_reserved_mb"] == 64
     assert measurement["duration_ms"] is not None
     assert primed["memory"]["reserved_mb"] == 64
-
-    warm = Recorder(on_batch=lambda _: time.sleep(0.02))
-    payload = run_items(warm, 2, unit_budget=1)
-    assert all(
-        m.get("throughput_collapse") is None for m in payload["measurements"]
-    ), "no pool growth, no synthetic negative"
 
 
 def test_a_window_with_no_grant_never_reaches_the_harness():
@@ -2291,33 +2232,14 @@ def test_reactive_shrink_needs_two_consecutive_under_grant_windows(fake_torch):
     assert fake_torch.empty_cache_calls == 1, "the count restarted from zero"
 
 
-@pytest.fixture
-def primed_pool(fake_torch):
-    """Prime the comparator, then drop the batch's tensors while keeping its pool."""
-    run_items(Recorder(on_batch=lambda _: fake_torch.grow_pool(500)), 1)
-    assert packing._last_growth is not None
-    fake_torch.allocated = 0
-
-
-def test_a_shrink_resets_the_throughput_comparator(fake_torch, primed_pool):
-    """Comparing cold regrowth to a warm batch could spuriously flag a spill."""
-    impl = idle_impl()
-    squeezed = grant(unit_budget=1, mb=100)  # 100 < 0.8 * 500
-    packing.run_window(impl, items(1), squeezed)
-    assert packing._last_growth is not None, "still just counting"
-    packing.run_window(impl, items(1), squeezed)
-    assert fake_torch.empty_cache_calls == 1
-    assert packing._last_growth is None, "the released pool retired the comparator"
-
-
-def test_an_impl_clearing_the_cache_goes_through_the_accounted_path(primed_pool):
-    """The OOM-retry ladder must also retire the warm-pool comparator."""
+def test_an_impl_clearing_the_cache_goes_through_the_accounted_path(fake_torch):
     from inferio.impl.utils import clear_cache
 
+    run_items(Recorder(on_batch=lambda _: fake_torch.grow_pool(500)), 1)
+    fake_torch.allocated = 0
     with mock.patch.dict(memory._release_state, {"released_mb": None}, clear=False):
         clear_cache()
         assert memory.last_release()[0] == 500, "the memory module sized it"
-    assert packing._last_growth is None, "the cold pool retired the comparator"
 
 
 def test_an_impl_release_stamps_no_regrow_on_the_next_batch(fake_torch):
@@ -2466,7 +2388,7 @@ def test_after_a_release_that_returned_nothing_the_slack_must_grow_first():
     After a release that left at least 256 MiB of its slack in the pool, or
     more than it returned, the rule waits up to 30 s for the slack to grow
     256 MiB past what it left, instead of releasing it again every other
-    window. A release that returned under 256 MiB keeps the comparator."""
+    window."""
 
     class FragmentedMps(FakeMpsAllocator):
         kept = 0
@@ -2486,9 +2408,7 @@ def test_after_a_release_that_returned_nothing_the_slack_must_grow_first():
     with mps_host(available_mb=40 * 1024, mps=mps):
         mps.allocate(3000, driver_mb=5000)
         mps.kept = 1000 * MIB
-        packing._last_growth = (8, 100.0)
         assert windows(6) == 1, "the release left 1000 MiB of 2000"
-        assert packing._last_growth is None, "it returned 1000 MiB"
         assert windows(6, grow_mb=1) == 1, "the slack grew 6 MiB"
         mps.driver += 250 * MIB
         assert windows(2) == 2, "the slack grew 256 MiB past what was left"
@@ -2500,7 +2420,7 @@ def test_after_a_release_that_returned_nothing_the_slack_must_grow_first():
         assert windows(1) == 4
         mps.driver += 256 * MIB
         assert windows(2, grant_mb=0) == 5, "a grant with memory re-armed it"
-        packing.note_trimmed()
+        packing.reset_shrink_state()
         mps.kept = 0
         assert windows(2) == 6, "a trim forgets what a release left"
         mps.driver += 200 * MIB
@@ -2517,13 +2437,11 @@ def test_after_a_release_that_returned_nothing_the_slack_must_grow_first():
         assert windows(2) == 10, "a release that left 256 MiB is waited on"
         packing.release_pool()
         assert windows(2) == 12, "another release forgets what was left"
-        packing.note_trimmed()
+        packing.reset_shrink_state()
         mps.driver = mps.allocated + 200 * MIB
         mps.kept = 200 * MIB
-        packing._last_growth = (8, 100.0)
         assert windows(2) == 13
         before = packing.time.monotonic()
-        assert packing._last_growth == (8, 100.0), "it returned nothing"
         assert windows(4) == 13, "a release that returned less than it left"
         with mock.patch.object(packing.time, "monotonic") as now:
             now.return_value = before + 29
@@ -2532,10 +2450,6 @@ def test_after_a_release_that_returned_nothing_the_slack_must_grow_first():
             windows(1)
             assert packing.maybe_shrink(100) is False
             assert mps.empty_cache_calls == 14, "the wait ends after 30 s"
-    packing.note_trimmed()
-    assert packing._last_growth == (8, 100.0), (
-        "a trim that returned nothing keeps it too"
-    )
     assert not memory._release_state["armed"]
 
 
@@ -3449,13 +3363,6 @@ def test_half_the_budget_after_a_spill_is_half_the_grant(spill_host):
     assert [m["units"] for m in measurements] == [100, 30, 90]
     assert measurements[0]["spilled"] is True
     assert next_over_budget(payload) == [True, False, False]
-
-
-def test_a_spilled_batch_is_not_the_throughput_comparator(spill_host):
-    impl = caching_impl(spill_host, [8192 + 1000])
-    payload = run_items(impl, 1)
-    assert payload["measurements"][0]["spilled"] is True
-    assert packing._last_growth is None
 
 
 def test_halving_after_a_spill_never_exceeds_the_grant(spill_host):

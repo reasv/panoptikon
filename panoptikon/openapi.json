@@ -9176,7 +9176,7 @@
           "deflation": {
             "type": "integer",
             "format": "int32",
-            "description": "Halvings currently applied by OOM / throughput-collapse deflation.",
+            "description": "Halvings currently applied by OOM / spill deflation.",
             "minimum": 0
           },
           "effective_margin": {

@@ -2205,14 +2205,7 @@ fn paging_windows(
         let grant = *token.grant();
         assert_eq!((grant.unit_budget, grant.mb), (8, 180));
         assert_eq!(grant.squeezed, window == 0, "cut once, then held there");
-        // A warm batch, then collapses whose pool growth past the 0 free
-        // would corroborate them without the pressure.
-        let collapse = BatchMeasurement {
-            throughput_collapse: true,
-            ..measurement(8, 0, 180)
-        };
-        let mut batches = vec![measurement(8, 0, 180), warm_batch(8, 100.0)];
-        batches.extend((2..WINDOW_DEPTH_MULTIPLIER).map(|_| collapse.clone()));
+        let batches = vec![measurement(8, 0, 180), warm_batch(8, 100.0)];
         handle.lock().unwrap().record_measurements(batches);
         token.finish(WindowOutcome::Responded { oom: None });
     }
@@ -2353,7 +2346,7 @@ fn while_the_mac_pages_a_grant_fits_the_pool_held_and_grows_back_by_doubling() {
             Some(64),
             "the trial is put off at the size it had measured; no paging window earned one"
         );
-        assert_eq!(deflation, 0, "no collapse was counted");
+        assert_eq!(deflation, 0, "no negative was counted");
         assert!(
             samples_during <= samples,
             "no rate reached the throughput ring"
@@ -2590,27 +2583,15 @@ fn at_warning_after_paging_the_batch_regrows_to_half_the_size_paging_began_at() 
     handle
         .lock()
         .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            throughput_collapse: true,
-            ..measurement(8, 0, 180)
-        }]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(
-        shown(&ledger),
-        (Some(8), Some(64)),
-        "a collapse earns no doubling"
-    );
-    let token = admission
-        .request_grant(u64::MAX, None, 1, 0)
-        .expect("granted");
-    handle
-        .lock()
-        .unwrap()
         .record_measurements(vec![measurement(8, 0, 180)]);
     token.finish(WindowOutcome::Responded {
         oom: Some(ErrorFrameOom::Marker),
     });
-    assert_eq!(shown(&ledger), (Some(8), Some(64)), "nor does a failure");
+    assert_eq!(
+        shown(&ledger),
+        (Some(8), Some(64)),
+        "a failure earns no doubling"
+    );
     for entry in ledger.lock().workers.values_mut() {
         entry.deflation = 0;
     }
@@ -2702,10 +2683,9 @@ fn only_an_episode_our_batch_began_lowers_the_bound() {
 /// three grew the pool; a second replica asking less, granted after the
 /// paging began and settled first, beside two windows granted before it; a
 /// window right after a halving that ran inside its pool; a window whose
-/// batches ran below its budget, one collapsing; memory that cut the batch
+/// batches ran below its budget; memory that cut the batch
 /// below the bound (bound kept); a refill at the bound after a release that
-/// pages again (bound lowered); a batch at the budget whose throughput
-/// collapse the pressure suppressed, then one below it.
+/// pages again (bound lowered).
 #[test]
 fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
     use mps::MemoryPressure::{Paging, Warning};
@@ -2800,13 +2780,10 @@ fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
             .expect("granted");
         ledger.set_paging_rise_for_test(ledger.pressure_read_at_for_test());
         assert_eq!(token.grant().unit_budget, 128);
-        handle.lock().unwrap().record_measurements(vec![
-            measurement(64, 0, 740),
-            BatchMeasurement {
-                throughput_collapse: true,
-                ..measurement(64, 740, 1_000)
-            },
-        ]);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![measurement(64, 0, 740), measurement(64, 740, 740)]);
         token.finish(WindowOutcome::Responded { oom: None });
     };
     let below_the_bound: Setup = |ledger, handle, admission| {
@@ -2823,22 +2800,6 @@ fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
         // that pages again lowers the bound.
         assert_eq!(window_that_began_paging(ledger, handle, admission), 64);
     };
-    let collapsed: Setup = |ledger, handle, admission| {
-        ledger.set_memory_pressure_for_test(Warning);
-        let token = admission
-            .request_grant(u64::MAX, None, 1, 0)
-            .expect("granted");
-        ledger.set_paging_rise_for_test(ledger.pressure_read_at_for_test());
-        assert_eq!(token.grant().unit_budget, 64);
-        handle.lock().unwrap().record_measurements(vec![
-            BatchMeasurement {
-                throughput_collapse: true,
-                ..measurement(64, 0, 740)
-            },
-            measurement(32, 740, 740),
-        ]);
-        token.finish(WindowOutcome::Responded { oom: None });
-    };
     for (row, (setup, regrow_to, regrowth)) in [
         (room_cut, 32, [8, 16, 32, 32, 32]),
         (deflated, 32, [8, 16, 32, 32, 32]),
@@ -2848,7 +2809,6 @@ fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
         (below_budget, 128, [8, 16, 32, 64, 64]),
         (below_the_bound, 128, [8, 16, 32, 64, 64]),
         (refilled, 32, [8, 16, 32, 32, 32]),
-        (collapsed, 32, [8, 16, 32, 32, 32]),
     ]
     .into_iter()
     .enumerate()
