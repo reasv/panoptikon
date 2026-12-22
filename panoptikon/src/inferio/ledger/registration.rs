@@ -838,6 +838,7 @@ impl VramLedger {
                 relapses: 0,
                 settled_windows: 0,
                 ran_batches: 0,
+                shapes_run: HashSet::new(),
                 fit_watermark: 0,
                 fit_version_sent: 0,
                 last_trim_at: None,

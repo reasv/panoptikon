@@ -1661,6 +1661,61 @@ fn a_job_opens_small_after_a_queue_sized_first_window_and_earns_from_there() {
     }
 }
 
+/// Texts of `90..90 + spread` tokens on an M3 Max: a batch takes 7 ms and
+/// 0.4 ms a text, and 26 ms more the first time Metal sees its shape. Beside
+/// warm batches of the working size that made every larger size look slow.
+#[test]
+fn compiling_new_shapes_does_not_hold_a_mac_at_a_small_size() {
+    // Few shapes, some, and nearly every batch a new one; a queue that is
+    // full at once, and one the scanner fills one text at a time.
+    for (spread, small) in [(10, 1), (10, 12), (40, 1), (40, 12), (400, 1), (400, 12)] {
+        let ledger = mps_ledger();
+        ledger.lock().batch_time_only = true;
+        let handle = loaded_mps(Some(110_100));
+        let admission = register_item_worker(&ledger, "g/text", 448, &handle).unwrap();
+        push_ram(&handle, 110_100, 90_000, 0, 0);
+        admission.note_remaining_items(Some(u64::MAX));
+        let mut compiled = HashSet::new();
+        let mut random = 7u64;
+        let mut budgets = Vec::new();
+        for window in 0..100 {
+            let (work, batches) = if window < small {
+                (100, 1)
+            } else {
+                (u64::MAX, 8)
+            };
+            let token = admission.request_grant(work, None, 1, 0).unwrap();
+            let budget = token.grant().unit_budget;
+            budgets.push(budget);
+            let ran = (0..batches)
+                .map(|_| {
+                    random = random
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let tokens = 90 + (random >> 33) % spread;
+                    let texts = (budget / tokens).max(1);
+                    let compile = 26.0 * f64::from(compiled.insert((texts, tokens)));
+                    BatchMeasurement {
+                        items: Some(texts),
+                        duration_ms: Some(7.0 + 0.4 * texts as f64 + compile),
+                        next_over_budget: true,
+                        ..measurement(texts * tokens, 5_000, 5_000)
+                    }
+                })
+                .collect();
+            handle.lock().unwrap().record_measurements(ran);
+            token.finish(WindowOutcome::Responded { oom: None });
+        }
+        let reached = budgets.iter().position(|units| *units >= 3_000);
+        assert!(
+            reached.is_some_and(|window| window < small + 8),
+            "{spread}: {budgets:?}"
+        );
+        let size = ledger.health()[0].workers[0].knee_units;
+        assert!(size >= Some(3_000), "{spread}: {size:?}");
+    }
+}
+
 /// A comparison that stays undecided is bounded: here the larger size's rate
 /// is scattered past the band, so it has no rate at all. The trial runs it
 /// and the working size in turn for [`TRIAL_WINDOWS`] windows, then counts

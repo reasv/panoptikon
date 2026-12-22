@@ -673,6 +673,14 @@ impl VramLedger {
             window_pool = window_pool.max(pool_after);
             // Every batch that ran counts toward the warm-up, except negatives.
             ran_batches = ran_batches.saturating_add(1);
+            let metal = state.metal_allocator && gpu != cpu::DEVICE_KEY;
+            let shape = measurement.items.zip(units).filter(|_| metal);
+            let first_of_shape = shape.is_some_and(|shape| {
+                state
+                    .workers
+                    .get_mut(&worker)
+                    .is_some_and(|entry| entry.shapes_run.insert(shape))
+            });
             // Throughput samples (units/sec) exclude negatives, unpriced
             // batches, batches below the full-batch floor, and clamped
             // batches. All still feed the fit.
@@ -704,6 +712,7 @@ impl VramLedger {
                     occupants,
                     grew_pool,
                     warmup: warmup_window || ran_batches <= KNEE_WARMUP_BATCHES,
+                    first_of_shape,
                 });
             }
             // Every clean priced batch is a fit sample of the envelope

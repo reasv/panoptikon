@@ -742,6 +742,7 @@ impl VramLedger {
                 window: None,
                 occupants: 0,
                 grew_pool: None,
+                first_of_shape: false,
                 warmup: false,
             });
         }

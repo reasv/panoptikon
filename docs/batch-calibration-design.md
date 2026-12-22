@@ -309,8 +309,12 @@ compared with what:
   feed the cost fit and the ratchet.
 - **Like is compared with like.** Every observation carries the conditions
   it was taken in: whether another replica held a window on the device while
-  its own was out, and whether the batch grew the allocator pool (one that
-  left it as it was and one that reported no pool count alike). A batch that
+  its own was out, whether the batch grew the allocator pool (one that
+  left it as it was and one that reported no pool count alike), and on Metal
+  whether it was the replica's first of its shape (its items and units). The
+  first compiles a graph: 33 ms against 8 ms for four texts of MiniLM on an
+  M3 Max. A larger size's shapes are all new, so beside warm batches it
+  looked slow and text jobs stayed at a few texts a batch. A batch that
   grows the pool pays `cudaMalloc`
   for the size it is reaching; one beside a neighbour shares the device. The
   reading is the pool **after** the batch (`reserved_after_mb`) against the

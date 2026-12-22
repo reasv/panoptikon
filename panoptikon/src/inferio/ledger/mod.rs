@@ -484,6 +484,9 @@ struct ThroughputSample {
     occupants: u32,
     /// The batch grew the allocator pool; `None` without pool figures.
     grew_pool: Option<bool>,
+    /// On Metal, the replica's first batch of its shape, which compiles a
+    /// graph: the first batches of a larger size look slow beside warm ones.
+    first_of_shape: bool,
     /// Taken in the replica's first settled window, or within the first
     /// [`KNEE_WARMUP_BATCHES`] it ran.
     warmup: bool,
@@ -496,10 +499,15 @@ impl ThroughputSample {
     }
 
     /// What its rate depends on besides the batch size: whether another
-    /// replica ran beside it, and whether the batch grew the pool. Only
-    /// observations with the same conditions are compared.
-    fn conditions(&self) -> (bool, bool) {
-        (self.occupants > 0, self.grew_pool == Some(true))
+    /// replica ran beside it, whether the batch grew the pool, and whether
+    /// its shape was new. Only observations with the same conditions are
+    /// compared.
+    fn conditions(&self) -> (bool, bool, bool) {
+        (
+            self.occupants > 0,
+            self.grew_pool == Some(true),
+            self.first_of_shape,
+        )
     }
 }
 
@@ -835,6 +843,9 @@ struct WorkerEntry {
     settled_windows: u64,
     /// Batches run, counted against [`KNEE_WARMUP_BATCHES`].
     ran_batches: u64,
+    /// `(items, units)` of the batches run on Metal, which compiles a graph
+    /// at the first batch of a shape.
+    shapes_run: HashSet<(u64, u64)>,
     /// Highest measurement `seq` ingested.
     fit_watermark: u64,
     /// Fit version last forwarded to this worker on a request frame.

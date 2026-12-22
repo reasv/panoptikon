@@ -502,6 +502,7 @@ fn rate(units: u64, units_per_sec: f64, count: usize) -> Vec<ThroughputSample> {
             window: None,
             occupants: 0,
             grew_pool: Some(false),
+            first_of_shape: false,
             warmup: false,
         };
         count
@@ -545,6 +546,7 @@ fn recorded(series: &[Recorded]) -> VecDeque<ThroughputSample> {
             window: None,
             occupants: 0,
             grew_pool: Some(false),
+            first_of_shape: false,
             warmup: *window == 0,
         })
         .collect()
