@@ -406,6 +406,8 @@ in {
         WorkingDirectory = root;
         Restart = "on-failure";
         RestartSec = "5s";
+        # The kernel killing one inference worker must not stop the server.
+        OOMPolicy = "continue";
         TimeoutStartSec =
           if cfg.autoSetup
           then "2h"
