@@ -1191,14 +1191,14 @@ impl InferenceApiClient {
             // so a policy that matches on the host refuses every one.
             Ok(response)
                 if response.status() == reqwest::StatusCode::FORBIDDEN
-                    && self.probe_http11().await.is_ok_and(|response| {
-                        response.status() != reqwest::StatusCode::FORBIDDEN
+                    && !self.probe_http11().await.is_ok_and(|response| {
+                        response.status() == reqwest::StatusCode::FORBIDDEN
                     }) =>
             {
                 (
                     Transport::Http11,
                     Memo::Provisional,
-                    "the peer refused HTTP/2 with a 403 but not HTTP/1.1; provisional",
+                    "the peer refused HTTP/2 with a 403 and did not refuse HTTP/1.1; provisional",
                 )
             }
             Ok(_) => (
@@ -4328,18 +4328,20 @@ pub(crate) mod tests {
 
     /// Servers up to v0.1.10 refuse every HTTP/2 request under a policy that
     /// matches on the host. HTTP/1.1 is used until they are upgraded; a policy
-    /// that refuses both says nothing about the protocol.
+    /// that refuses both says nothing about the protocol. A failed HTTP/1.1
+    /// check is no refusal.
     #[tokio::test]
     async fn a_peer_that_forbids_only_http2_is_used_over_http11() {
         for (http11, transport) in [
-            (axum::http::StatusCode::OK, Transport::Http11),
-            (axum::http::StatusCode::FORBIDDEN, Transport::H2c),
+            (Some(axum::http::StatusCode::OK), Transport::Http11),
+            (Some(axum::http::StatusCode::FORBIDDEN), Transport::H2c),
+            (None, Transport::Http11),
         ] {
             let router =
                 Router::new().fallback(move |request: axum::extract::Request| async move {
                     match request.version() {
                         axum::http::Version::HTTP_2 => axum::http::StatusCode::FORBIDDEN,
-                        _ => http11,
+                        _ => http11.expect("a panic drops the connection"),
                     }
                 });
             let listener = loopback_listener().await;
