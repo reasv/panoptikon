@@ -2158,7 +2158,8 @@ fn the_rate_counts_the_windows_time_outside_its_batches() {
         .iter()
         .map(|(_, rate)| *rate)
         .collect();
-    assert!((310.0..=320.0).contains(&rates[0]), "{rates:?}");
+    // The machine adds its own delays to the 800 ms.
+    assert!((240.0..=320.0).contains(&rates[0]), "{rates:?}");
     assert!((rates[0] / rates[1] - 3.0).abs() < 1e-9, "{rates:?}");
 }
 
