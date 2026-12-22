@@ -617,14 +617,21 @@ impl fmt::Display for DeathAttribution {
 impl WorkerDeath {
     /// An external SIGKILL can be a kernel memory kill. Windows reports
     /// STATUS_NO_MEMORY or STATUS_COMMITMENT_LIMIT instead. A MemoryError
-    /// outside the worker's request handler exits with code 4.
+    /// outside the worker's request handler exits with code 4. Native code
+    /// that runs out of memory aborts (an uncaught `bad_alloc`) or
+    /// dereferences the null it was given: SIGABRT, SIGBUS or SIGSEGV.
     pub(super) fn possible_memory_kill(&self) -> bool {
         !self.attribution.killed_by_gateway()
-            && (self.signal == Some(9)
+            && (matches!(self.signal, Some(6 | 7 | 9 | 10 | 11))
                 || self
                     .status
                     .and_then(|status| status.code())
-                    .is_some_and(|code| matches!(code as u32, 4 | 0xC000_0017 | 0xC000_012D)))
+                    .is_some_and(|code| {
+                        matches!(
+                            code as u32,
+                            4 | 0xC000_0005 | 0xC000_0017 | 0xC000_012D | 0xC000_0409
+                        )
+                    }))
     }
 
     fn status_text(&self) -> String {
@@ -3273,6 +3280,33 @@ os.close(fd)
         assert!(!death.attribution.killed_by_gateway());
         // And it renders the way the logs and the error chain show it.
         assert!(format!("{death}").contains("process status"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_native_crash_counts_as_a_possible_memory_kill() {
+        use std::os::unix::process::ExitStatusExt;
+        let death = |raw: i32, attribution| {
+            let status = ExitStatus::from_raw(raw);
+            WorkerDeath {
+                worker: "test/echo".into(),
+                pid: None,
+                signal: status.signal(),
+                status: Some(status),
+                core_dumped: false,
+                attribution,
+                why: String::new(),
+                stderr_tail: String::new(),
+            }
+        };
+        let own = DeathAttribution::ReapedBeforeSignal;
+        for signal in [libc::SIGABRT, libc::SIGBUS, libc::SIGKILL, libc::SIGSEGV] {
+            assert!(death(signal, own).possible_memory_kill(), "{signal}");
+            assert!(!death(signal, DeathAttribution::StillRunning).possible_memory_kill());
+        }
+        assert!(!death(libc::SIGTERM, own).possible_memory_kill());
+        // An ordinary Python exit.
+        assert!(!death(1 << 8, own).possible_memory_kill());
     }
 
     /// The fatal path SIGKILLs the process group itself, so a desync on a

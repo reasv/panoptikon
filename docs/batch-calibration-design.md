@@ -857,7 +857,10 @@ therefore differs from a GPU in six ways.
   to make them preferred OOM victims. An external SIGKILL is consistent with
   memory pressure but can also be a manual kill. Windows reports
   `STATUS_NO_MEMORY` or `STATUS_COMMITMENT_LIMIT`, and a worker that hits
-  a `MemoryError` outside a request handler exits with status 4. A gateway
+  a `MemoryError` outside a request handler exits with status 4. Native
+  code that runs out of memory often just crashes, so an abort, a bus error
+  or an access violation counts too: otherwise every full batch would crash
+  and reload the model again. A gateway
   kill or a protocol desync gives no such evidence. A possible memory kill
   caps the unit limit on any device, even on a short queue: at half the
   batch the worker announced it was attempting (protocol doc, "Per-batch
@@ -874,7 +877,7 @@ therefore differs from a GPU in six ways.
   clean windows at the doubled limit release it. Further kills double the
   wait up to 384 windows.
   The shape ceiling and Mac pressure cap remain independent bounds.
-- **Crash loops.** An ordinary crash changes no memory estimate. Three
+- **Crash loops.** Any other exit changes no memory estimate. Three
   fatal windows on a model and device without a clean response trigger
   a five-minute refusal, even across reloads or different batch sizes. A
   possible memory kill at no more than half the last killed batch does not
@@ -1283,8 +1286,8 @@ The manager retries those requests on a fresh set, subject to cooldowns
 and a limit of three internal reloads. Dropped callers are skipped.
 Explicit unload and shutdown leave queued requests unattempted.
 
-The dispatcher distinguishes an ordinary crash (`WorkerCrashed`) from
-a possible OS memory kill (`WorkerDied`). An idle worker found dead by
+The dispatcher distinguishes an ordinary exit (`WorkerCrashed`) from
+a possible memory kill or native crash (`WorkerDied`). An idle worker found dead by
 the sweep has no window to settle. Cancellation and a torn-down stream
 without a pending worker request settle as `Aborted`.
 

@@ -764,13 +764,15 @@ reclaim most of it, and `MemAvailable` already discounts part of it, so on
 a host with large file-system caches (for example after scanning millions
 of files) Auto can hold back several GiB the kernel would have returned,
 and batches stay smaller than they could be.
-The kernel makes the final choice. After a suspected memory kill during
-inference, Auto initially caps the affected model on that device at half
+The kernel makes the final choice. If you run Panoptikon as your own systemd
+service, set `OOMPolicy=continue`: by default systemd stops the whole service
+when the kernel kills one worker. After a suspected memory kill or a native
+crash during inference, Auto initially caps the affected model on that device at half
 the failed batch size, with a minimum of one unit. After 12 full clean
 windows at the cap, Auto can try twice that size. Two clean windows there
 lift the cap. Repeated kills increase the wait.
-On a discrete GPU with a saved host RAM profile, the reduced limit survives
-a restart on the same build and PyTorch version. Cards of the same architecture
+On the CPU, on a Mac, and on a discrete GPU with a saved host RAM profile, the
+reduced limit survives a restart on the same build and PyTorch version. Cards of the same architecture
 share that profile. The clean-window count starts over after a restart.
 
 If `CUDA_VISIBLE_DEVICES` selects cards by number, Auto may learn the
