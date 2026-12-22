@@ -1,7 +1,12 @@
 import logging
 from typing import Dict, List, Sequence, Type
 
-from inferio.impl.utils import clear_cache, get_device, serialize_array
+from inferio.impl.utils import (
+    clear_cache,
+    get_device,
+    run_with_oom_retry,
+    serialize_array,
+)
 from inferio.model import InferenceModel
 from inferio.inferio_types import PredictionInput
 
@@ -113,13 +118,32 @@ class SentenceTransformersModel(InferenceModel):
                 **batch_args,
             )
         else:
-            embeddings = self.model.encode(
-                all_chunks,
-                normalize_embeddings=False,
-                batch_size=len(input_strings),
-                **self.inf_args,
-                **batch_args,
+            # `encode` sorts by length to limit padding. Sort here too, so
+            # slicing into batches leaves each batch as it would form it.
+            order = sorted(
+                range(len(all_chunks)), key=lambda i: -len(all_chunks[i])
             )
+
+            def encode(batch: List[int]) -> list:
+                return list(
+                    self.model.encode(
+                        [all_chunks[i] for i in batch],
+                        normalize_embeddings=False,
+                        batch_size=len(batch),
+                        **self.inf_args,
+                        **batch_args,
+                    )
+                )
+
+            encoded = run_with_oom_retry(
+                encode,
+                order,
+                initial_chunk_size=len(input_strings),
+                logger=logger,
+            )
+            embeddings = [None] * len(all_chunks)
+            for i, embedding in zip(order, encoded):
+                embeddings[i] = embedding
 
         # Initialize a list of lists to collect embeddings for each input text
         aggregated_embeddings = [[] for _ in input_strings]
@@ -149,6 +173,29 @@ class SentenceTransformersModel(InferenceModel):
             input_strings
         ), "Mismatch in input and output sizes"
         return final_embeddings
+
+    def processed_tokens(
+        self, inputs: Sequence[PredictionInput]
+    ) -> List[int | None]:
+        """Each text's padded length, up to the model's window, or None. Byte
+        prices undercount dense text (digits, OCR noise) by up to 4x."""
+        lengths: List[int | None] = [None] * len(inputs)
+        if not self._model_loaded:
+            return lengths
+        texts = {
+            idx: inp.data["text"]
+            for idx, inp in enumerate(inputs)
+            if isinstance(inp.data, dict)
+            and isinstance(inp.data.get("text"), str)
+        }
+        if not texts:
+            return lengths
+        encoded = self.model.tokenizer(
+            list(texts.values()), truncation=False, verbose=False
+        )["input_ids"]
+        for idx, ids in zip(texts, encoded):
+            lengths[idx] = min(len(ids), self.model.max_seq_length)
+        return lengths
 
     def unload(self) -> None:
         if self._model_loaded:

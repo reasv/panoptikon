@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import os
+import select
 import struct
 import subprocess
 import sys
@@ -1093,6 +1094,9 @@ def test_a_worker_that_keeps_its_heap_trims_it_once_no_request_follows(
     assert trimmed[3] - at[("reply", 8)] < idle - 0.1
 
 
+@pytest.mark.skipif(
+    not hasattr(select, "poll"), reason="no select.poll on Windows"
+)
 def test_the_heap_wait_watches_only_a_pipe_or_socket(tmp_path) -> None:
     """Where a poll cannot tell whether a request is waiting (an in-memory or
     buffered stream, a regular file), the worker trims at once instead."""
