@@ -1431,15 +1431,13 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   reading is missing or stale — the staleness refresh only runs from a
   grant request, which needs a resident worker, and a GPU that has never
   had one would otherwise be priced as empty however full it is.
-  A **known** base over the room the card has for it is refused before a
-  worker starts, naming the base and the room, with the load-failure cooldown
-  keeping a job from asking again once per item: this run's measurement, else
-  an unambiguous profile row, never the conservative constant. The room is
-  what is left over other processes, or the whole device where the system can
-  page those out (unified memory, a GPU that spills to system RAM), with the
-  margin **reserve excluded**: that is a batch-time margin and says nothing
-  about whether the weights fit. A model that fits only by paging others out
-  is loaded, and then runs one item per batch until there is room.
+  On a discrete GPU a load larger than the free room is attempted: other
+  programs may give memory back, and a load that fails arms the load-failure
+  cooldown. Where the device's memory is host RAM (CPU, Mac, APU) such a load
+  could take the machine down, so a **known** base over the machine's
+  capacity is refused before a worker starts, with the same cooldown: this
+  run's measurement, else an unambiguous profile row, never the conservative
+  constant.
   A replica the ledger itself failed (three one-item failures or deaths, see
   above) is not loaded on that card again for the load cooldown's ceiling,
   five minutes by default. The refusal always expires: other programs may have
@@ -2490,8 +2488,7 @@ The worker still checks available host RAM against the physical RAM floor.
   card's edge pays. The host probe decides this once per GPU
   (`GpuInventory::spilling_gpus`, `spill_verdict`), and the worker's own
   growth release follows the same verdict. The CPU device is not a CUDA GPU
-  and takes its own floor ("Host RAM on the CPU device"); the refusal room
-  still reserves nothing.
+  and takes its own floor ("Host RAM on the CPU device").
 
 Keeping the two distinguishable is also what makes the default *changeable*
 later without overriding somebody's deliberate `margin = 0.10`, per the

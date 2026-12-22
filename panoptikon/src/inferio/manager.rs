@@ -3452,14 +3452,13 @@ metadata.cost.seed_units = 1000000
         manager.shutdown().await;
     }
 
-    /// A store that answers `base` and records which *GPU* each question was
+    /// A store that knows nothing and records which *GPU* each question was
     /// keyed by — by its architecture, the profile keyspace. `expected_base_mb`
     /// is reached only once `reserve_load` has found the GPU in its map, so a
     /// recorded architecture proves the reservation resolved.
     #[derive(Default)]
     struct RecordingProfiles {
         reservation_gpus: StdMutex<Vec<String>>,
-        base: Option<u64>,
     }
 
     impl CalibrationProfiles for RecordingProfiles {
@@ -3468,13 +3467,12 @@ metadata.cost.seed_units = 1000000
                 .lock()
                 .unwrap()
                 .push(query.arch.to_owned());
-            self.base
+            None
         }
 
-        /// The same answer, unrecorded: the refusal asks with the key the
-        /// reservation already recorded.
+        /// Unrecorded: the refusal asks with the same key.
         fn refusable_base_mb(&self, _query: &ProfileQuery<'_>) -> Option<u64> {
-            self.base
+            None
         }
 
         fn lookup(&self, _query: &ProfileQuery<'_>) -> Option<ProfileSeed> {
@@ -3637,54 +3635,6 @@ metadata.cost.seed_units = 1000000
             assert!(health.vram.iter().all(|gpu| gpu.load_reservations_mb == 0));
             manager.shutdown().await;
         }
-    }
-
-    /// A model whose known base is larger than the card is refused politely:
-    /// no worker is spawned, the failure names the model, the base and the
-    /// room, and the load-failure cooldown arms — so a job asks once instead
-    /// of once per item.
-    #[tokio::test]
-    async fn a_model_too_big_for_the_card_is_refused_and_cooled_down() {
-        let profiles = Arc::new(RecordingProfiles {
-            base: Some(12_000),
-            ..RecordingProfiles::default()
-        });
-        let setup = test_manager_with(ManagerOpts {
-            gpus: test_gpus(),
-            calibration: Some(Arc::clone(&profiles) as Arc<dyn CalibrationProfiles>),
-            ..Default::default()
-        });
-        let manager = &setup.manager;
-
-        let err = load(manager, "device/test", "k", -1)
-            .await
-            .expect_err("8 192 MiB of card cannot hold a 12 000 MiB base");
-        let chain = format!("{err:#}");
-        assert!(
-            chain.contains("device/test") && chain.contains("12000") && chain.contains("8192"),
-            "the failure names the model, the base and the room: {chain}"
-        );
-
-        let health = manager.health();
-        let cooldown = health
-            .load_cooldowns
-            .iter()
-            .find(|entry| entry.inference_id == "device/test")
-            .expect("the refusal armed the cooldown");
-        assert_eq!(cooldown.failures, 1);
-        assert!(
-            cooldown.last_error.contains("room for"),
-            "/health says why: {}",
-            cooldown.last_error
-        );
-        assert!(
-            !health
-                .models
-                .iter()
-                .any(|model| model.inference_id == "device/test"),
-            "nothing was loaded"
-        );
-        manager.shutdown().await;
     }
 
     /// `/health` carries the resolved cost dimension per model, the GPU

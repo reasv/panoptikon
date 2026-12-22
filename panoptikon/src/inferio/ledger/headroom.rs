@@ -747,28 +747,19 @@ impl VramLedger {
         room.saturating_sub(taken).saturating_sub(peers).min(total)
     }
 
-    /// The room a load is refused against, with no margin reserve: what the
-    /// card has left over other processes, or its whole capacity where the
-    /// system can page those out (unified memory, a GPU that spills to RAM). A
-    /// device whose memory is host RAM keeps [`cpu::ram_reserve_mb`] of it.
-    /// An APU's room is the smaller of its total (carve-out plus GTT) and its
+    /// The machine's capacity for a load on a device whose memory is host RAM:
+    /// its total less [`cpu::ram_reserve_mb`], whatever other processes hold.
+    /// An APU's is the smaller of its total (carve-out plus GTT) and its
     /// carve-out plus that RAM less the reserve.
     pub(super) fn refusal_room_locked(&self, state: &LedgerState, gpu: &str) -> u64 {
         let device = state.gpus.get(gpu);
-        let external = if device.is_some_and(|gpu| gpu.unified_ram_mb.is_some())
-            || self.budgets.spills_to_ram(gpu)
-        {
-            0
-        } else {
-            self.external_locked(state, gpu).unwrap_or(0)
-        };
         let ram = Self::host_ram_mb_locked(state, gpu);
         let room = device
             .and_then(|gpu| gpu.vram_carveout_mb)
             .zip(ram)
             .map(|(carveout, ram)| carveout.saturating_add(ram));
         let reserve = ram.map_or(0, cpu::ram_reserve_mb);
-        let limit = self.limit_over_locked(state, gpu, room, external.saturating_add(reserve), 0);
+        let limit = self.limit_over_locked(state, gpu, room, reserve, 0);
         self.partition_mb(state, gpu)
             .map_or(limit, |cap| limit.min(cap))
     }

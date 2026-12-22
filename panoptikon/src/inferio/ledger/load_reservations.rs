@@ -43,10 +43,9 @@ impl VramLedger {
     /// store's, else [`CONSERVATIVE_BASE_MB`]; the charge is clamped to the
     /// headroom, except during paging or until its zero is replaced. `None`
     /// for an unknown GPU, a `none`-class model, or a model known to put
-    /// nothing on the device and needing no host claim. A known base above
-    /// [`Self::refusal_room_locked`] refuses the load ([`OversizedLoad`]). A
-    /// shortage of host RAM or of unified memory never does: the figures are
-    /// estimates, and other programs' memory can be paged out.
+    /// nothing on the device and needing no host claim. On a device whose
+    /// memory is host RAM, a known base above [`Self::refusal_room_locked`]
+    /// refuses the load ([`OversizedLoad`]). Any other shortage only warns.
     pub async fn reserve_load(
         self: &Arc<Self>,
         inference_id: &str,
@@ -181,8 +180,11 @@ impl VramLedger {
                 return no_footprint();
             }
             // Refusal uses only known figures: this run's base, else the
-            // profile's.
-            if let Some(needs_mb) = remembered.flatten().or(refusable_from_profile) {
+            // profile's. A discrete GPU attempts the load; it fails cleanly.
+            let known = remembered.flatten().or(refusable_from_profile);
+            if let Some(needs_mb) =
+                known.filter(|_| Self::host_ram_mb_locked(&state, gpu).is_some())
+            {
                 let room_mb = self.refusal_room_locked(&state, gpu);
                 if needs_mb > room_mb {
                     return Err(OversizedLoad {
