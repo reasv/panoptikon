@@ -254,6 +254,7 @@ fn config_etag(source: Option<&str>) -> String {
 pub(crate) enum ConfigIfMatch<'a> {
     Unconditional,
     Exists,
+    /// Without their quotes.
     Tags(Vec<&'a [u8]>),
 }
 
@@ -262,7 +263,12 @@ impl ConfigIfMatch<'_> {
         let matches = match self {
             Self::Unconditional => true,
             Self::Exists => source.is_some(),
-            Self::Tags(tags) => tags.contains(&config_etag(source).as_bytes()),
+            Self::Tags(tags) => {
+                // Apache appends `-gzip` to the tag of a response it compresses.
+                let etag = config_etag(source);
+                let digest = etag.trim_matches('"').as_bytes();
+                tags.iter().any(|tag| tag.starts_with(digest))
+            }
         };
         if matches {
             Ok(())
@@ -806,7 +812,7 @@ some_future_key = { a = 1, b = [1, 2, 3] }
         let (mut current, tag) = store.load_with_etag("default").unwrap();
         assert!(!current.scan_images);
         current.cron_jobs.clear();
-        let condition = ConfigIfMatch::Tags(vec![tag.as_bytes()]);
+        let condition = ConfigIfMatch::Tags(vec![tag.trim_matches('"').as_bytes()]);
         let error = store
             .save_if_matching("default", &current, &[0], &condition)
             .unwrap_err();
@@ -841,7 +847,7 @@ some_future_key = { a = 1, b = [1, 2, 3] }
         fs::remove_file(&path).unwrap();
         for condition in [
             ConfigIfMatch::Exists,
-            ConfigIfMatch::Tags(vec![created.as_bytes()]),
+            ConfigIfMatch::Tags(vec![created.trim_matches('"').as_bytes()]),
         ] {
             let error = store
                 .save_if_matching("default", &SystemConfig::default(), &[], &condition)
@@ -873,7 +879,7 @@ some_future_key = { a = 1, b = [1, 2, 3] }
         ] {
             let path = write_config(&store, raw);
             let (mut config, etag) = store.load_with_etag("default").unwrap();
-            let condition = ConfigIfMatch::Tags(vec![etag.as_bytes()]);
+            let condition = ConfigIfMatch::Tags(vec![etag.trim_matches('"').as_bytes()]);
             config.cron_jobs.remove(0);
             store.load_for_update("default", &condition).unwrap();
             // A second editor changes only the row omitted from the PUT.
@@ -906,7 +912,7 @@ some_future_key = { a = 1, b = [1, 2, 3] }
         video.scan_video = false;
         let barrier = std::sync::Barrier::new(2);
         let save = |config: &SystemConfig| {
-            let condition = ConfigIfMatch::Tags(vec![etag.as_bytes()]);
+            let condition = ConfigIfMatch::Tags(vec![etag.trim_matches('"').as_bytes()]);
             barrier.wait();
             store.save_if_matching("default", config, &[], &condition)
         };
@@ -955,7 +961,7 @@ some_future_key = { a = 1, b = [1, 2, 3] }
                 "default",
                 &updated,
                 &[0],
-                &ConfigIfMatch::Tags(vec![tag.as_bytes()]),
+                &ConfigIfMatch::Tags(vec![tag.trim_matches('"').as_bytes()]),
             )
             .unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), raw.replace(first, ""));

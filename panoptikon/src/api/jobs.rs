@@ -458,8 +458,9 @@ pub(crate) async fn get_extraction_history(
     Ok(Json(logs))
 }
 
-/// If-Match uses strong comparison. A comma can be part of an opaque tag,
-/// and multiple field lines form one list. Weak tags never qualify.
+/// The opaque part of each tag. A comma can be part of one, and multiple field
+/// lines form one list. Weak tags count: a proxy that compresses the response
+/// makes the tag weak, and the tag still names the exact file.
 fn config_if_match(headers: &HeaderMap) -> Result<ConfigIfMatch<'_>, ApiError> {
     let values = headers.get_all(header::IF_MATCH);
     let Some(first) = values.iter().next() else {
@@ -478,16 +479,13 @@ fn config_if_match(headers: &HeaderMap) -> Result<ConfigIfMatch<'_>, ApiError> {
                 rest = tail.trim_ascii_start();
                 continue;
             }
-            let weak = rest.strip_prefix(b"W/");
-            let tag = weak.unwrap_or(rest);
+            let tag = rest.strip_prefix(b"W/").unwrap_or(rest);
             let opaque = tag.strip_prefix(b"\"").ok_or_else(invalid)?;
             let end = opaque.iter().position(|&b| b == b'"').ok_or_else(invalid)?;
             if opaque[..end].iter().any(|&b| b < 0x21 || b == 0x7f) {
                 return Err(invalid());
             }
-            if weak.is_none() {
-                tags.push(&tag[..end + 2]);
-            }
+            tags.push(&opaque[..end]);
             rest = opaque[end + 1..].trim_ascii_start();
             if !rest.is_empty() && !rest.starts_with(b",") {
                 return Err(invalid());
@@ -504,7 +502,7 @@ fn config_if_match(headers: &HeaderMap) -> Result<ConfigIfMatch<'_>, ApiError> {
     tag = "jobs",
     summary = "Update the system configuration",
     params(DbQueryParams, ConfigUpdateQuery,
-        ("If-Match" = Option<String>, Header, description = "Strong ETag from GET /api/jobs/config. Accepts a list of tags or * for an existing file. Omit for an unconditional save.")
+        ("If-Match" = Option<String>, Header, description = "ETag from GET /api/jobs/config. Accepts a list of tags or * for an existing file. Omit for an unconditional save.")
     ),
     request_body(content = SystemConfig, description = "The new system configuration"),
     responses(
@@ -1398,8 +1396,36 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// nginx and Cloudflare make the tag of a compressed response weak; Apache
+    /// adds a suffix.
     #[test]
-    fn config_if_match_parses_strong_lists_and_ignores_weak_tags() {
+    fn a_settings_save_works_through_a_compressing_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SystemConfigStore::new(tmp.path().to_path_buf());
+        let save = |config: &SystemConfig, tag: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_MATCH, tag.parse().unwrap());
+            store.save_if_matching("default", config, &[], &config_if_match(&headers).unwrap())
+        };
+        for proxied in [
+            |tag: &str| tag.to_owned(),
+            |tag: &str| format!("W/{tag}"),
+            |tag: &str| format!("{}-gzip\"", tag.strip_suffix('"').unwrap()),
+        ] {
+            let (mut config, tag) = store.load_with_etag("default").unwrap();
+            config.scan_html = !config.scan_html;
+            save(&config, proxied(&tag)).unwrap();
+            config.scan_html = !config.scan_html;
+            let stale = save(&config, proxied(&tag)).unwrap_err();
+            assert_eq!(
+                stale.into_response().status(),
+                StatusCode::PRECONDITION_FAILED
+            );
+        }
+    }
+
+    #[test]
+    fn config_if_match_parses_lists_and_weak_tags() {
         let mut headers = HeaderMap::new();
         assert!(matches!(
             config_if_match(&headers).unwrap(),
@@ -1410,16 +1436,12 @@ mod tests {
             config_if_match(&headers).unwrap(),
             ConfigIfMatch::Exists
         ));
-        headers.insert(header::IF_MATCH, r#"W/"stale", "a,b""#.parse().unwrap());
+        headers.insert(header::IF_MATCH, r#"W/"weak", "a,b""#.parse().unwrap());
         headers.append(header::IF_MATCH, r#""current""#.parse().unwrap());
         let ConfigIfMatch::Tags(tags) = config_if_match(&headers).unwrap() else {
             panic!("expected tags")
         };
-        assert_eq!(tags, [br#""a,b""#.as_slice(), br#""current""#.as_slice()]);
-        headers.insert(header::IF_MATCH, r#"W/"current""#.parse().unwrap());
-        assert!(
-            matches!(config_if_match(&headers).unwrap(), ConfigIfMatch::Tags(tags) if tags.is_empty())
-        );
+        assert_eq!(tags, [b"weak".as_slice(), b"a,b", b"current"]);
         for invalid in [
             r#"*, "a""#,
             "unquoted",
