@@ -541,6 +541,8 @@ struct CacheState {
     cache_refs: HashMap<String, HashSet<String>>,
     /// Predict/load pin refcounts: a pinned model never expires.
     pins: HashMap<String, u32>,
+    /// Cache keys a pinned model keeps over their size, with that size.
+    over_size: HashMap<String, i64>,
 }
 
 impl CacheState {
@@ -565,13 +567,14 @@ impl CacheState {
 
     /// Evict oldest while over size; `lru_size <= 0` evicts the new entry too.
     /// Otherwise a model that is loading or answering stays, over size, until
-    /// a later call finds it free or it expires. Two callers of one slot would
+    /// a later call or the sweep finds it free. Two callers of one slot would
     /// else throw away each other's load again and again.
     fn resize(&mut self, cache_key: &str, lru_size: i64) -> Vec<String> {
         let mut unloads = Vec::new();
         let Some(lru) = self.lru_caches.get_mut(cache_key) else {
             return unloads;
         };
+        self.over_size.remove(cache_key);
         while lru.len() as i64 > lru_size {
             let evictable = if lru_size > 0 {
                 lru.len() - 1
@@ -584,6 +587,7 @@ impl CacheState {
                 .find(|id| lru_size <= 0 || !self.pins.contains_key(*id))
                 .cloned()
             else {
+                self.over_size.insert(cache_key.to_owned(), lru_size);
                 break;
             };
             lru.remove(&evicted);
@@ -664,6 +668,9 @@ impl CacheState {
             if let Some(id) = self.remove(&cache_key, &inference_id).unload {
                 unloads.push(id);
             }
+        }
+        for (cache_key, lru_size) in std::mem::take(&mut self.over_size) {
+            unloads.extend(self.resize(&cache_key, lru_size));
         }
         unloads
     }
@@ -2184,7 +2191,8 @@ mod tests {
     }
 
     /// A second model of a full slot does not evict one that is loading or
-    /// answering. The slot is back to size at the first call that finds it free.
+    /// answering. The slot is back to size at the first call or sweep that
+    /// finds it free.
     #[test]
     fn a_pinned_model_is_not_evicted_by_another_of_its_slot() {
         let now = Local::now();
@@ -2196,9 +2204,15 @@ mod tests {
         assert_eq!(cache.touch_load("g/c", "k", 1, -1, now), ["g/b"]);
         cache.unpin("g/a");
         assert_eq!(cache.touch_load("g/c", "k", 1, -1, now), ["g/a"]);
-        // A caller that keeps nothing still keeps nothing.
         cache.pin("g/c");
-        assert_eq!(cache.touch_load("g/c", "k", 0, -1, now), ["g/c"]);
+        assert!(cache.touch_load("g/d", "k", 1, -1, now).is_empty());
+        assert!(cache.expire(now).is_empty());
+        cache.unpin("g/c");
+        assert_eq!(cache.expire(now), ["g/c"]);
+        assert!(cache.expire(now).is_empty() && cache.refs_non_empty("g/d"));
+        // A caller that keeps nothing still keeps nothing.
+        cache.pin("g/d");
+        assert_eq!(cache.touch_load("g/d", "k", 0, -1, now), ["g/d"]);
     }
 
     /// A model unloads only when its last cache-key reference goes, whether
