@@ -128,7 +128,8 @@ def test_detections_are_mapped_back_into_the_submitted_images_pixels():
     free = [[[100.0, 200.0], [300.0, 200.0], [300.0, 400.0], [100.0, 400.0]]]
     moved_h, moved_f = scale_detections_to_original(horizontal, free, scale)
     # x=100 at 2560 wide is x=312.5 at 8000 wide.
-    assert moved_h[0] == pytest.approx([312.5, 937.5, 625.0, 1250.0])
+    assert moved_h[0] == [312, 938, 625, 1250]
+    assert all(type(value) is int for value in moved_h[0])  # slice indices
     assert moved_f[0][0] == pytest.approx([312.5, 625.0])
     assert scale_detections_to_original(horizontal, free, 1.0) == (
         horizontal,
@@ -185,17 +186,17 @@ def test_recognition_crops_come_from_the_raw_image():
     x_min, x_max, y_min, y_max = FakeReader.BOX
     in_canvas = (int(x_max) - int(x_min), int(y_max) - int(y_min))
     for crop, scale in zip(model.model.crops, (256 / 800, 256 / 350)):
-        assert crop == (int(x_max / scale) - int(x_min / scale),
-                        int(y_max / scale) - int(y_min / scale))
+        assert crop == (round(x_max / scale) - round(x_min / scale),
+                        round(y_max / scale) - round(y_min / scale))
         assert crop[0] > in_canvas[0]
     assert model.model.crops[0][0] == pytest.approx(in_canvas[0] / (256 / 800), abs=1)
 
     model = stubbed(canvas_size=256)
     model.predict(inputs([(800, 600), (128, 64)]))
     # 800x600 was fitted (scale 256/800) and mapped back; 128x64 never was.
-    assert model.model.boxes[0][0] == pytest.approx(
-        [value / (256 / 800) for value in FakeReader.BOX]
-    )
+    assert model.model.boxes[0][0] == [
+        round(value / (256 / 800)) for value in FakeReader.BOX
+    ]
     assert model.model.boxes[1][0] == FakeReader.BOX
 
 

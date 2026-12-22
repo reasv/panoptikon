@@ -561,7 +561,8 @@ def fit_to_canvas(
 
 def scale_detections_to_original(horizontal_list, free_list, scale: float):
     """Undo `fit_to_canvas`'s scale on one image's detections: horizontal boxes
-    `[x_min, x_max, y_min, y_max]`, free boxes four `[x, y]` points.
+    `[x_min, x_max, y_min, y_max]`, free boxes four `[x, y]` points. easyOCR
+    slices the image with the horizontal ones, so they are whole numbers.
     """
     if scale >= 1.0 or scale <= 0:
         return horizontal_list, free_list
@@ -569,7 +570,7 @@ def scale_detections_to_original(horizontal_list, free_list, scale: float):
 
     def horizontal(box):
         try:
-            return [value * inverse for value in box]
+            return [int(round(value * inverse)) for value in box]
         except Exception:  # pragma: no cover - defensive
             return box
 
