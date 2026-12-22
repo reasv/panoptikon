@@ -455,11 +455,9 @@ impl VramLedger {
             .workers
             .get(&worker)
             .map_or(0, |entry| entry.ran_batches);
-        // `(free at failure, granted envelope)` per contradicted OOM.
-        let mut contradicted_ooms: Vec<(u64, u64)> = Vec::new();
-        // Trusted OOMs, for the negative's log line: the first and the count.
-        let mut trusted_oom: Option<OomEvidence> = None;
-        let mut trusted_ooms = 0usize;
+        // Device OOMs, for the negative's log line: the first and the count.
+        let mut oom_class: Option<OomClass> = None;
+        let mut oom_samples = 0usize;
         // Every clamp reason this window reported, for the settle line.
         let mut clamps: Vec<Option<String>> = Vec::new();
         // Shape-ceiling evidence: the smallest `index_limit` `to_units`, and
@@ -600,8 +598,6 @@ impl VramLedger {
                         Some(index_limit_to.map_or(to_units, |seen: u64| seen.min(to_units)));
                 }
             }
-            // A message-only OOM the free reading contradicts is not a
-            // negative ([`oom_verdict`]).
             let host_failure = private_gpu
                 && measurement.oom
                 && measurement
@@ -617,21 +613,13 @@ impl VramLedger {
                     continue;
                 }
             }
-            let oom = !host_failure
-                && match oom_verdict(measurement, window.as_ref()) {
-                    OomVerdict::None => false,
-                    OomVerdict::Trusted(trust) => {
-                        trusted_ooms += 1;
-                        trusted_oom.get_or_insert_with(|| oom_evidence(measurement, trust));
-                        true
-                    }
-                    OomVerdict::Contradicted { free_mb, grant_mb } => {
-                        contradicted_ooms.push((free_mb, grant_mb));
-                        false
-                    }
-                };
+            let oom = measurement.oom && !host_failure;
+            if oom {
+                oom_samples += 1;
+                oom_class = oom_class.or_else(|| measurement.oom_class.clone());
+            }
             if oom || measurement.spilled {
-                // A negative (trusted OOM or spill) deflates and is discarded:
+                // A negative (OOM or spill) deflates and is discarded:
                 // its peak under-states the cost, and the anchor must not
                 // advance on a failing size.
                 negative = true;
@@ -826,21 +814,6 @@ impl VramLedger {
                     GttBasis::pair(stamped.value.gtt_free_mb, stamped.value.ram_available_mb),
                 );
             }
-        }
-        if let Some((free_mb, grant_mb)) = contradicted_ooms.first().copied() {
-            tracing::warn!(
-                model = %key.0,
-                gpu = %gpu,
-                contradicted = contradicted_ooms.len(),
-                free_mb_at_failure = free_mb,
-                grant_mb,
-                "not deflating on this window's out-of-memory report: the \
-                 worker classified it from the failure's *wording* alone, and \
-                 its own live reading at that instant had at least the whole \
-                 envelope this window was priced at still free. A batch this \
-                 size was not what the GPU ran out of, so halving the budget \
-                 would cost throughput and fix nothing"
-            );
         }
         if let Some(entry) = state.workers.get_mut(&worker) {
             entry.fit_watermark = new_watermark;
@@ -1089,8 +1062,8 @@ impl VramLedger {
             throughput_samples,
             oom: saw_oom,
             spill: saw_spill,
-            oom_evidence: trusted_oom,
-            oom_samples: trusted_ooms,
+            oom_class,
+            oom_samples,
             clamps,
             shape_ceiling,
             alloc_retries,

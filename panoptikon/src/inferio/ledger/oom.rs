@@ -21,11 +21,11 @@ pub enum ErrorFrameOom {
 
 impl ErrorFrameOom {
     /// The tier's name in the log.
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::ExhaustedMps => "mps_allocator",
-            Self::Marker => OOM_SOURCE_MARKER,
-            Self::Prose => OOM_SOURCE_ERROR_FRAME,
+            Self::Marker => "marker",
+            Self::Prose => "error_frame",
             Self::HostRam => "host_ram",
         }
     }
@@ -57,17 +57,6 @@ impl DeathNegative {
              replica of this model is admitted for"
         );
     }
-}
-
-/// A believed out-of-memory classification, for the negative's log line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OomEvidence {
-    /// The worker's `oom_class.source`, or `unclassified` for a bare `oom`.
-    source: String,
-    /// The worker's `oom_class.exception`, or `unknown` when it sent no class.
-    exception: String,
-    free_mb_at_failure: Option<u64>,
-    trust: OomTrust,
 }
 
 pub(super) enum FloorEvent {
@@ -362,8 +351,8 @@ impl VramLedger {
 
     /// A replica whose process died holding a granted window (`charge`).
     ///
-    /// Halve the batch the packer actually started. For an older worker or a
-    /// kill during decoding only the grant is known. A host allocation can
+    /// Halve the batch the packer actually started. For a kill during
+    /// decoding only the grant is known. A host allocation can
     /// fail even before its first RAM estimate was booked. Full clean windows
     /// earn a retry under the normal live memory limits.
     ///
@@ -462,161 +451,6 @@ const OOM_MESSAGE_PATTERNS: [&str; 9] = [
 /// token as a whole word in the same line (`packing.OOM_DEVICE_TOKENS`).
 const OOM_DEVICE_PHRASE: &str = "out of memory";
 const OOM_DEVICE_TOKENS: [&str; 6] = ["cuda", "hip", "rocm", "nvml", "xpu", "sycl"];
-
-/// The `oom_class.source` values the protocol defines
-/// (docs/inferio-worker-protocol.md).
-pub const OOM_SOURCE_TYPED: &str = "typed_exception";
-pub const OOM_SOURCE_MARKER: &str = "marker";
-pub const OOM_SOURCE_MESSAGE_PATTERN: &str = "message_pattern";
-/// The host's own tier: an error frame matched [`message_oom_tier`]. No worker
-/// sends it.
-pub const OOM_SOURCE_ERROR_FRAME: &str = "error_frame";
-/// A measurement that claimed `oom` with no class: an older worker.
-pub const OOM_SOURCE_UNCLASSIFIED: &str = "unclassified";
-/// What the log prints for an exception type no classification named.
-const OOM_EXCEPTION_UNKNOWN: &str = "unknown";
-
-/// Why the ledger believed an out-of-memory report; logged on every negative.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OomTrust {
-    /// `typed_exception`, `marker`, an unknown tier, a bare `oom` flag, or the
-    /// host's own error-frame read.
-    Outright,
-    /// `message_pattern`, with free memory at failure below the window's grant.
-    Corroborated,
-    /// `message_pattern` with no free reading or an unpriced grant.
-    Unopposed,
-}
-
-impl OomTrust {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Outright => "trusted",
-            Self::Corroborated => "corroborated",
-            Self::Unopposed => "unopposed",
-        }
-    }
-}
-
-/// What the ledger makes of one measurement's out-of-memory claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OomVerdict {
-    /// No out-of-memory condition claimed.
-    None,
-    /// Believed: the window deflates.
-    Trusted(OomTrust),
-    /// A `message_pattern` claim with at least the grant free at failure. Not
-    /// a negative.
-    Contradicted { free_mb: u64, grant_mb: u64 },
-}
-
-/// Whether a measurement's `oom` flag is evidence to deflate on.
-/// `typed_exception` and `marker` are trusted outright; `message_pattern` is
-/// trusted unless `free_mb_at_failure` is at least the window's grant `mb` (a
-/// veto, not a requirement; `mb == 0` cannot veto). No class, or an unknown
-/// source, is trusted. See docs/batch-calibration-design.md, "What counts as
-/// an out-of-memory condition at all".
-pub(super) fn oom_verdict(
-    measurement: &BatchMeasurement,
-    window: Option<&GrantCharge>,
-) -> OomVerdict {
-    if !measurement.oom {
-        return OomVerdict::None;
-    }
-    let Some(class) = measurement.oom_class.as_ref() else {
-        // An older worker's bare `oom` flag.
-        return OomVerdict::Trusted(OomTrust::Outright);
-    };
-    if class.host_ram {
-        return OomVerdict::Trusted(OomTrust::Outright);
-    }
-    match class.source.as_str() {
-        OOM_SOURCE_TYPED | OOM_SOURCE_MARKER => OomVerdict::Trusted(OomTrust::Outright),
-        OOM_SOURCE_MESSAGE_PATTERN => {
-            let (Some(free_mb), Some(grant_mb)) = (
-                class.free_mb_at_failure,
-                window.map(|charge| charge.mb).filter(|mb| *mb > 0),
-            ) else {
-                return OomVerdict::Trusted(OomTrust::Unopposed);
-            };
-            if free_mb >= grant_mb {
-                OomVerdict::Contradicted { free_mb, grant_mb }
-            } else {
-                OomVerdict::Trusted(OomTrust::Corroborated)
-            }
-        }
-        // An unknown tier is believed.
-        _ => OomVerdict::Trusted(OomTrust::Outright),
-    }
-}
-
-/// `value`, or `fallback` when it is empty: an empty `tracing` field would
-/// print as a bare `source=`.
-fn named(value: &str, fallback: &'static str) -> String {
-    if value.is_empty() {
-        fallback.to_owned()
-    } else {
-        value.to_owned()
-    }
-}
-
-/// What the log says of a measurement whose out-of-memory the ledger believed.
-pub(super) fn oom_evidence(measurement: &BatchMeasurement, trust: OomTrust) -> OomEvidence {
-    match measurement.oom_class.as_ref() {
-        Some(class) => OomEvidence {
-            source: named(&class.source, OOM_SOURCE_UNCLASSIFIED),
-            exception: named(&class.exception, OOM_EXCEPTION_UNKNOWN),
-            free_mb_at_failure: class.free_mb_at_failure,
-            trust,
-        },
-        // An older worker's bare `oom` flag.
-        None => OomEvidence {
-            source: OOM_SOURCE_UNCLASSIFIED.to_owned(),
-            exception: OOM_EXCEPTION_UNKNOWN.to_owned(),
-            free_mb_at_failure: None,
-            trust,
-        },
-    }
-}
-
-/// The log line for a window recorded as an out-of-memory negative; `None`
-/// when it is not one. A measurement's classification is named in preference
-/// to the error frame's.
-pub(super) fn oom_negative(
-    inference_id: &str,
-    gpu: &str,
-    evidence: Option<&OomEvidence>,
-    frame: Option<ErrorFrameOom>,
-    grant_mb: u64,
-    oom_samples: usize,
-) -> Option<OomNegative> {
-    let (source, exception, free_mb_at_failure, trust) = match (evidence, frame) {
-        (Some(evidence), _) => (
-            evidence.source.clone(),
-            evidence.exception.clone(),
-            evidence.free_mb_at_failure,
-            evidence.trust,
-        ),
-        (None, Some(tier)) => (
-            tier.as_str().to_owned(),
-            OOM_EXCEPTION_UNKNOWN.to_owned(),
-            None,
-            OomTrust::Outright,
-        ),
-        (None, None) => return None,
-    };
-    Some(OomNegative {
-        inference_id: inference_id.to_owned(),
-        gpu: gpu.to_owned(),
-        source,
-        exception,
-        trust: trust.as_str(),
-        free_mb_at_failure: free_mb_at_failure
-            .map_or(-1, |mb| i64::try_from(mb).unwrap_or(i64::MAX)),
-        grant_mb,
-        oom_samples,
-    })
-}
 
 /// Whether `token` occurs in `line` as a whole word (`\b…\b`), so "chip"
 /// does not match "hip".

@@ -963,15 +963,28 @@ impl VramLedger {
         let oom = window
             .as_ref()
             .filter(|window| window.negative_reason == Some("oom"))
-            .and_then(|window| {
-                oom_negative(
-                    &window.inference_id,
-                    &window.gpu,
-                    ingested.oom_evidence.as_ref(),
-                    frame_oom,
-                    charge.map_or(0, |charge| charge.mb),
-                    ingested.oom_samples,
-                )
+            .map(|window| {
+                let class = ingested.oom_class;
+                OomNegative {
+                    inference_id: window.inference_id.clone(),
+                    gpu: window.gpu.clone(),
+                    source: class.as_ref().map_or_else(
+                        || {
+                            frame_oom
+                                .map_or("unclassified", |tier| tier.as_str())
+                                .into()
+                        },
+                        |class| class.source.clone(),
+                    ),
+                    exception: class
+                        .as_ref()
+                        .map_or_else(|| "unknown".into(), |class| class.exception.clone()),
+                    free_mb_at_failure: class
+                        .and_then(|class| class.free_mb_at_failure)
+                        .map_or(-1, |mb| mb as i64),
+                    grant_mb: charge.map_or(0, |charge| charge.mb),
+                    oom_samples: ingested.oom_samples,
+                }
             });
         Settled {
             update,

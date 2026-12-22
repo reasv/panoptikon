@@ -59,7 +59,9 @@ use super::calibration::{
 };
 use super::cost::{CostAggregation, CostDimension, CostUnit, SEED_BUDGET_MB};
 use super::gpu::{GpuInventory, GpuMemory, GttBasis, MemoryQuery as GpuMemoryQuery};
-use super::worker::{BatchMeasurement, LoadReport, MemorySample, TelemetryHandle, TrimReply};
+use super::worker::{
+    BatchMeasurement, LoadReport, MemorySample, OomClass, TelemetryHandle, TrimReply,
+};
 use super::{cpu, gpu, mps, worker};
 
 mod calibration_store;
@@ -84,9 +86,9 @@ pub(crate) use health::publish_adopted_totals;
 pub use load_reservations::{LoadReservation, OversizedLoad};
 use measurements::ShapeCeilingEvent;
 pub(super) use measurements::push_fit_sample;
+use oom::DeathNegative;
 #[cfg(test)]
 pub use oom::message_reports_oom;
-use oom::{DeathNegative, OomEvidence, OomVerdict, oom_evidence, oom_negative, oom_verdict};
 pub use oom::{ErrorFrameOom, UnrunnableReplica, message_oom_tier};
 use ramp::{admitted_units, deflation_cap, median};
 pub use registration::Admission;
@@ -1098,13 +1100,11 @@ struct OomNegative {
     source: String,
     /// The exception type the worker named, or `unknown`.
     exception: String,
-    /// [`oom::OomTrust`], as the log spells it.
-    trust: &'static str,
     /// The worker's free reading at the failure, or -1 if it carried none.
     free_mb_at_failure: i64,
     /// The window's grant; 0 is memory-blind.
     grant_mb: u64,
-    /// Measurements carrying a trusted OOM; 0 when the error frame decided.
+    /// Measurements that reported an OOM; 0 when the error frame decided.
     oom_samples: usize,
 }
 
@@ -1115,14 +1115,10 @@ impl OomNegative {
             gpu = %self.gpu,
             source = %self.source,
             exception = %self.exception,
-            trust = self.trust,
             free_mb_at_failure = self.free_mb_at_failure,
             grant_mb = self.grant_mb,
             oom_samples = self.oom_samples,
-            "classified this window as an out-of-memory negative: naming the \
-             tier that decided it, because a classification the ledger trusts \
-             outright is acted on silently otherwise and the deflation it \
-             causes cannot be attributed from the log"
+            "classified this window as an out-of-memory negative"
         );
     }
 }
@@ -1213,8 +1209,8 @@ struct Ingested {
     /// Which kind of negative, for the log; all fold into `negative`.
     oom: bool,
     spill: bool,
-    /// The first trusted OOM classification, and how many measurements had one.
-    oom_evidence: Option<OomEvidence>,
+    /// The first OOM's classification, and how many measurements reported one.
+    oom_class: Option<OomClass>,
     oom_samples: usize,
     /// Each clamped measurement's reason; `None` is the memory clamp.
     clamps: Vec<Option<String>>,

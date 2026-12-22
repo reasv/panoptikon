@@ -2661,10 +2661,7 @@ def test_while_the_mac_pages_a_cpu_worker_on_it_has_nothing_free() -> None:
 
 
 def test_the_mps_oom_figure_is_what_the_allocator_had_left() -> None:
-    """The ceiling refused the batch, so the ceiling is the comparand.
-    The recorded failure was a 5.38 GiB ceiling on a device whose total is
-    110 100 MiB, and it reported 103 918 MiB free — which contradicts any
-    grant the host could have made."""
+    """The ceiling refused the batch, so the figure is the ceiling's."""
     allocator = FakeMpsAllocator(recommended_mb=110_100)
     allocator.allocate(4_454, driver_mb=4_911)  # "MPS allocated" plus "other"
     with mps_host(available_mb=103_918, mps=allocator):
@@ -2673,7 +2670,7 @@ def test_the_mps_oom_figure_is_what_the_allocator_had_left() -> None:
             assert memory.mps_headroom_mb() == 594, "5 505 MiB of ceiling, 4 911 used"
             assert memory.free_at_failure_mb() == 594
         # The watermark the spawner pins, and the ratio torch reads as "no
-        # ceiling at all", which leaves the host nothing to weigh.
+        # ceiling at all".
         assert memory.free_at_failure_mb() == 110_100 - 4_911
         with mock.patch.dict(os.environ, {memory.MPS_WATERMARK_ENV_VAR: "0.0"}):
             assert memory.mps_headroom_mb() is None
@@ -3765,10 +3762,7 @@ def test_a_cpu_priced_mac_reports_ram_and_not_metal() -> None:
         assert memory.pool_stats_mb() == (1700, 1700)
 
 
-def test_a_cpu_priced_mac_weighs_an_oom_against_ram_not_metal() -> None:
-    # A host-RAM out-of-memory on a CPU-priced Mac: answering it with Metal's
-    # headroom hands the ledger a free figure above any grant, which vetoes
-    # the report and leaves the batch retrying at the same size forever.
+def test_a_cpu_priced_mac_reports_ram_not_metal_with_an_oom() -> None:
     ram = FakeRam(total_mb=128 * 1024, available_mb=2 * 1024)
     with cpu_host(ram, torch_module=fake_mps_torch_module(FakeMpsAllocator())):
         assert memory.mps_headroom_mb() == 96 * 1024, "Metal is idle, and irrelevant"

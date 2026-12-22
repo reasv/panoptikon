@@ -554,7 +554,7 @@ CONFIGURED_AS = "Configured as "
 # What the spawn line carries when the worker is prewarmed, not claimed.
 UNCONFIGURED_WORKER = "<unconfigured>"
 DEPARTED_REPLICA = "credited a departed replica's footprint"
-# One INFO per window settled as an OOM negative, carrying `source`, `trust`,
+# One INFO per window settled as an OOM negative, carrying `source`,
 # `exception`, `free_mb_at_failure`, `grant_mb`, `oom_samples`; prefix match.
 OOM_TIER_LINE = "classified this window as an out-of-memory negative"
 # DEBUG, carrying `deflation` after a repayment for elapsed time; prefix match.
@@ -1929,7 +1929,7 @@ def check_failures(ctx: Context) -> Verdict:
     never granted memory settles no window, so a log at DEBUG with no grant
     line holds it to no OOM floor (a `_cpu` fixture on a GPU host). Where the
     log names the tier that classified each negative, it is tallied as
-    `source/trust`; a recording predating that line carries none, and the
+    `source`; a recording predating that line carries none, and the
     clause is then omitted rather than reported empty."""
     if not ctx.log:
         return Verdict("failures", "SKIP", "no panoptikon.log")
@@ -1951,8 +1951,7 @@ def check_failures(ctx: Context) -> Verdict:
     oom_fallbacks = sum(1 for event in fallbacks if event["fields"].get("oom") is True)
     tiers: Dict[str, int] = {}
     for event in ctx.log_matching(OOM_TIER_LINE):
-        key = "{}/{}".format(event["fields"].get("source", "?"),
-                             event["fields"].get("trust", "?"))
+        key = str(event["fields"].get("source", "?"))
         tiers[key] = tiers.get(key, 0) + 1
     tier_clause = ""
     if tiers:

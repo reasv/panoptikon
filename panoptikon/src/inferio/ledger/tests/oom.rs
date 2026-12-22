@@ -842,11 +842,10 @@ fn a_spill_deflates_on_its_own_flag() {
     }
 }
 
-/// A typed exception deflates without corroboration, whatever the free
-/// reading says: a caching allocator can fail with gigabytes free and
-/// fragmented.
+/// An out-of-memory report is believed whatever the free reading says: a
+/// caching allocator can fail with gigabytes free and fragmented.
 #[test]
-fn a_typed_out_of_memory_class_deflates_without_corroboration() {
+fn an_out_of_memory_report_deflates_however_much_was_free() {
     let ledger = ledger(100_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
     let admission = ledger
@@ -862,8 +861,8 @@ fn a_typed_out_of_memory_class_deflates_without_corroboration() {
             oom: true,
             oom_class: Some(OomClass {
                 host_ram: false,
-                source: OOM_SOURCE_TYPED.to_owned(),
-                exception: "torch.OutOfMemoryError".to_owned(),
+                source: "message_pattern".to_owned(),
+                exception: "RuntimeError".to_owned(),
                 free_mb_at_failure: Some(granted_mb * 10),
                 device: "cuda:0".to_owned(),
             }),
@@ -871,218 +870,6 @@ fn a_typed_out_of_memory_class_deflates_without_corroboration() {
         }]);
     token.finish(WindowOutcome::Responded { oom: None });
     assert_eq!(ledger.health()[0].workers[0].deflation, 1);
-}
-
-/// An OOM classified from the failure's *wording* does not deflate when the
-/// GPU's own reading at that instant still held the window's whole envelope.
-#[test]
-fn a_message_pattern_class_deflates_only_when_the_gpu_was_tight() {
-    let ledger = ledger(100_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 90_000, 1000);
-
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    let granted_mb = token.grant().mb;
-    assert!(granted_mb > 0, "the window has an envelope to be judged on");
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            oom: true,
-            oom_class: Some(OomClass {
-                host_ram: false,
-                source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
-                exception: "RuntimeError".to_owned(),
-                free_mb_at_failure: Some(granted_mb.saturating_mul(20)),
-                device: "cuda:0".to_owned(),
-            }),
-            ..measurement(4, 0, 900)
-        }]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(
-        ledger.health()[0].workers[0].deflation,
-        0,
-        "the GPU had twenty times this window's envelope free; a batch \
-         this size is not what it ran out of"
-    );
-
-    // The identical classification, with the GPU actually short of what
-    // the window was promised.
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    let granted_mb = token.grant().mb;
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            oom: true,
-            oom_class: Some(OomClass {
-                host_ram: false,
-                source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
-                exception: "RuntimeError".to_owned(),
-                free_mb_at_failure: Some(granted_mb / 2),
-                device: "cuda:0".to_owned(),
-            }),
-            ..measurement(4, 0, 900)
-        }]);
-    token.finish(WindowOutcome::Responded { oom: None });
-    assert_eq!(ledger.health()[0].workers[0].deflation, 1);
-}
-
-/// A worker that states no class at all predates `oom_class`, and its bare
-/// `oom` is trusted as before.
-#[test]
-fn a_measurement_with_no_class_is_trusted_as_it_always_was() {
-    let honest = BatchMeasurement {
-        oom: true,
-        ..BatchMeasurement::default()
-    };
-    let charge = GrantCharge {
-        mb: 4_000,
-        room: 4000,
-        requests: 1,
-        unit_budget: 8,
-        size_asked: 8,
-        units_asked: 8,
-        granted_at: Instant::now(),
-        squeezed: false,
-        memory_cut: false,
-        room_bound: false,
-        peak_occupants: 0,
-        queue_bound: false,
-        user_bound: false,
-        byte_bound: false,
-        ram_mb: 0,
-        ram_bound: false,
-        pressure: mps::MemoryPressure::Normal,
-        item_cap: None,
-    };
-    assert_eq!(
-        oom_verdict(&honest, Some(&charge)),
-        OomVerdict::Trusted(OomTrust::Outright),
-        "no class stated"
-    );
-    for source in [OOM_SOURCE_TYPED, OOM_SOURCE_MARKER] {
-        assert_eq!(
-            oom_verdict(
-                &BatchMeasurement {
-                    oom_class: Some(OomClass {
-                        host_ram: false,
-                        source: source.to_owned(),
-                        exception: "torch.OutOfMemoryError".to_owned(),
-                        free_mb_at_failure: Some(90_000),
-                        device: "cuda:0".to_owned(),
-                    }),
-                    ..honest.clone()
-                },
-                Some(&charge)
-            ),
-            OomVerdict::Trusted(OomTrust::Outright),
-            "{source} is structural; the free reading has no veto over it"
-        );
-    }
-    assert_eq!(
-        oom_verdict(
-            &BatchMeasurement {
-                oom_class: Some(OomClass {
-                    host_ram: false,
-                    source: "some_future_tier".to_owned(),
-                    exception: "X".to_owned(),
-                    free_mb_at_failure: Some(90_000),
-                    device: "cuda:0".to_owned(),
-                }),
-                ..honest.clone()
-            },
-            Some(&charge)
-        ),
-        OomVerdict::Trusted(OomTrust::Outright),
-        "an unrecognised tier is believed, not second-guessed"
-    );
-    let pattern = BatchMeasurement {
-        oom_class: Some(OomClass {
-            host_ram: false,
-            source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
-            exception: "RuntimeError".to_owned(),
-            free_mb_at_failure: None,
-            device: "cuda:0".to_owned(),
-        }),
-        ..honest.clone()
-    };
-    assert_eq!(
-        oom_verdict(&pattern, Some(&charge)),
-        OomVerdict::Trusted(OomTrust::Unopposed),
-        "no reading to contradict it: a veto that cannot fire lets the \
-         classification stand — and the log says it stood unopposed"
-    );
-    assert_eq!(
-        oom_verdict(&pattern, Some(&GrantCharge { mb: 0, ..charge })),
-        OomVerdict::Trusted(OomTrust::Unopposed),
-        "a memory-blind grant states no envelope either"
-    );
-    assert_eq!(
-        oom_verdict(
-            &BatchMeasurement {
-                oom: false,
-                ..honest
-            },
-            Some(&charge)
-        ),
-        OomVerdict::None
-    );
-}
-
-/// An MPS allocator failure at its own 5.38 GiB ceiling: reported as the
-/// Mac's free RAM (103 918 MiB) the reading contradicts the grant; reported
-/// as the allocator's headroom (5 505 - 4 911 = 594 MiB) it corroborates
-/// the failure.
-#[test]
-fn an_mps_ceiling_failure_is_not_vetoed_by_the_ram_beside_it() {
-    let charge = GrantCharge {
-        mb: 14_430,
-        room: 14430,
-        requests: 1,
-        unit_budget: 512,
-        size_asked: 512,
-        units_asked: 512,
-        granted_at: Instant::now(),
-        squeezed: false,
-        memory_cut: false,
-        room_bound: false,
-        peak_occupants: 0,
-        queue_bound: false,
-        user_bound: false,
-        byte_bound: false,
-        ram_mb: 0,
-        ram_bound: false,
-        pressure: mps::MemoryPressure::Normal,
-        item_cap: None,
-    };
-    let refused = |free_mb_at_failure: u64| BatchMeasurement {
-        oom: true,
-        oom_class: Some(OomClass {
-            host_ram: false,
-            source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
-            exception: "RuntimeError".to_owned(),
-            free_mb_at_failure: Some(free_mb_at_failure),
-            device: "mps".to_owned(),
-        }),
-        ..BatchMeasurement::default()
-    };
-    assert_eq!(
-        oom_verdict(&refused(103_918), Some(&charge)),
-        OomVerdict::Contradicted {
-            free_mb: 103_918,
-            grant_mb: 14_430
-        },
-        "the RAM beside the allocator is not what refused the batch"
-    );
-    assert_eq!(
-        oom_verdict(&refused(594), Some(&charge)),
-        OomVerdict::Trusted(OomTrust::Corroborated),
-        "what the allocator had left agrees the batch was too big"
-    );
 }
 
 /// An out-of-memory negative names the tier that classified it.
@@ -1104,7 +891,7 @@ fn an_out_of_memory_negative_names_the_tier_that_classified_it() {
             oom: true,
             oom_class: Some(OomClass {
                 host_ram: false,
-                source: OOM_SOURCE_TYPED.to_owned(),
+                source: "typed_exception".to_owned(),
                 exception: "torch.OutOfMemoryError".to_owned(),
                 free_mb_at_failure: Some(512),
                 device: "cuda:0".to_owned(),
@@ -1117,92 +904,12 @@ fn an_out_of_memory_negative_names_the_tier_that_classified_it() {
     let oom = settled.oom.expect("and the tier line rides with it");
     assert_eq!(oom.inference_id, "g/a");
     assert_eq!(oom.gpu, window.gpu);
-    assert_eq!(oom.source, OOM_SOURCE_TYPED);
+    assert_eq!(oom.source, "typed_exception");
     assert_eq!(oom.exception, "torch.OutOfMemoryError");
-    assert_eq!(
-        oom.trust, "trusted",
-        "the interpreter named the condition; there is nothing to \
-         corroborate"
-    );
     assert_eq!(oom.free_mb_at_failure, 512);
-    assert_eq!(
-        oom.grant_mb, granted_mb,
-        "the envelope the veto weighs a reading against, and what \
-         deflation acts on"
-    );
+    assert_eq!(oom.grant_mb, granted_mb);
     assert_eq!(oom.oom_samples, 1);
     assert_eq!(ledger.health()[0].workers[0].deflation, 1);
-}
-
-/// The tier that *can* be corroborated says whether it was.
-#[test]
-fn a_message_pattern_negative_says_whether_the_gpu_corroborated_it() {
-    let ledger = ledger(100_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 90_000, 1000);
-    let pattern = |free_mb_at_failure: Option<u64>| BatchMeasurement {
-        oom: true,
-        oom_class: Some(OomClass {
-            host_ram: false,
-            source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
-            exception: "RuntimeError".to_owned(),
-            free_mb_at_failure,
-            device: "cuda:0".to_owned(),
-        }),
-        ..measurement(4, 0, 900)
-    };
-
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    let granted_mb = token.grant().mb;
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![pattern(Some(granted_mb / 2))]);
-    let settled = token.finish_for_test(WindowOutcome::Responded { oom: None });
-    let oom = settled.oom.expect("a negative, and an explained one");
-    assert_eq!(oom.source, OOM_SOURCE_MESSAGE_PATTERN);
-    assert_eq!(
-        oom.trust, "corroborated",
-        "the worker's own reading at the failure was below the envelope"
-    );
-    assert_eq!(oom.free_mb_at_failure, (granted_mb / 2) as i64);
-
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![pattern(None)]);
-    let settled = token.finish_for_test(WindowOutcome::Responded { oom: None });
-    let oom = settled.oom.expect("believed, so still a negative");
-    assert_eq!(
-        oom.trust, "unopposed",
-        "a veto that cannot fire is not the same as evidence for"
-    );
-    assert_eq!(
-        oom.free_mb_at_failure, -1,
-        "the sentinel for a classification that carried no reading"
-    );
-
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    let granted_mb = token.grant().mb;
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![pattern(Some(granted_mb.saturating_mul(20)))]);
-    let settled = token.finish_for_test(WindowOutcome::Responded { oom: None });
-    assert_eq!(
-        settled.window.expect("settled").negative_reason,
-        None,
-        "the reading contradicts the wording, so this is no negative"
-    );
-    assert!(
-        settled.oom.is_none(),
-        "and a window that is not a negative has no tier to name; the \
-         veto's own WARN is what speaks there"
-    );
 }
 
 /// An error-frame OOM (no measurement to classify) is the host's own reading,
@@ -1226,12 +933,11 @@ fn an_error_frame_negative_credits_the_tier_that_read_the_frame() {
         Some("oom")
     );
     let oom = settled.oom.expect("the frame is what classified it");
-    assert_eq!(oom.source, OOM_SOURCE_ERROR_FRAME);
+    assert_eq!(oom.source, "error_frame");
     assert_eq!(
         oom.exception, "unknown",
         "an error frame carries no exception type"
     );
-    assert_eq!(oom.trust, "trusted");
     assert_eq!(oom.free_mb_at_failure, -1);
     assert_eq!(oom.grant_mb, granted_mb);
     assert_eq!(
@@ -1245,15 +951,15 @@ fn an_error_frame_negative_credits_the_tier_that_read_the_frame() {
     });
     assert_eq!(
         settled.oom.expect("still a negative").source,
-        OOM_SOURCE_MARKER,
+        "marker",
         "our own sentinel is not the host recognising prose"
     );
 }
 
-/// A bare `oom` flag from a worker that predates `oom_class` deflates as
-/// before, and the log says the tier is missing rather than guessing one.
+/// A bare `oom` flag, when the worker could not classify the failure,
+/// deflates, and the log says the tier is missing.
 #[test]
-fn a_negative_from_a_worker_that_states_no_tier_says_so() {
+fn an_unclassified_out_of_memory_negative_says_so() {
     let ledger = ledger(100_000, no_margin());
     let handle = loaded(Some(1000), Some(0));
     let admission = ledger
@@ -1270,50 +976,10 @@ fn a_negative_from_a_worker_that_states_no_tier_says_so() {
             ..measurement(4, 0, 900)
         }]);
     let settled = token.finish_for_test(WindowOutcome::Responded { oom: None });
-    let oom = settled.oom.expect("trusted, as the old contract says");
-    assert_eq!(oom.source, OOM_SOURCE_UNCLASSIFIED);
+    let oom = settled.oom.expect("still a negative");
+    assert_eq!(oom.source, "unclassified");
     assert_eq!(oom.exception, "unknown");
-    assert_eq!(oom.trust, "trusted");
     assert_eq!(oom.oom_samples, 1);
-}
-
-/// A worker that sends the `oom_class` map with its two required strings left
-/// empty.
-#[test]
-fn a_tier_stated_as_an_empty_string_still_names_something() {
-    let ledger = ledger(100_000, no_margin());
-    let handle = loaded(Some(1000), Some(0));
-    let admission = ledger
-        .register_worker("g/a", item_cost(4), &handle, None)
-        .unwrap();
-    push_memory(&handle, 90_000, 1000);
-    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
-    handle
-        .lock()
-        .unwrap()
-        .record_measurements(vec![BatchMeasurement {
-            oom: true,
-            oom_class: Some(OomClass {
-                host_ram: false,
-                source: String::new(),
-                exception: String::new(),
-                free_mb_at_failure: None,
-                device: String::new(),
-            }),
-            ..measurement(4, 0, 900)
-        }]);
-    let settled = token.finish_for_test(WindowOutcome::Responded { oom: None });
-    let oom = settled.oom.expect("an unrecognised tier is still believed");
-    assert_eq!(
-        oom.source, OOM_SOURCE_UNCLASSIFIED,
-        "never the empty string"
-    );
-    assert_eq!(oom.exception, "unknown");
-    assert_eq!(
-        oom.trust, "trusted",
-        "an unrecognised tier is trusted, and the empty one is one of those"
-    );
-    assert_eq!(ledger.health()[0].workers[0].deflation, 1);
 }
 
 #[test]

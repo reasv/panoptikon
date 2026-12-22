@@ -1076,7 +1076,7 @@ def mps_headroom_mb() -> int | None:
 
 
 def free_at_failure_mb() -> int | None:
-    """The free reading an out-of-memory report is weighed against
+    """The free memory an out-of-memory report states
     (`oom_class.free_mb_at_failure`), or None. On MPS this is the allocator's
     headroom, not free RAM: the watermark ceiling is what refuses allocations.
     """

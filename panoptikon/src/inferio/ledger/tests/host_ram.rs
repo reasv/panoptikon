@@ -2953,7 +2953,7 @@ fn a_single_item_window_out_of_memory_deflates() {
             oom: true,
             oom_class: Some(OomClass {
                 host_ram: false,
-                source: OOM_SOURCE_TYPED.to_owned(),
+                source: "typed_exception".to_owned(),
                 exception: "torch.OutOfMemoryError".to_owned(),
                 free_mb_at_failure: Some(0),
                 device: "cuda:0".to_owned(),
@@ -2982,7 +2982,7 @@ fn host_failure(items: u64) -> BatchMeasurement {
         oom: true,
         oom_class: Some(OomClass {
             host_ram: true,
-            source: OOM_SOURCE_MESSAGE_PATTERN.to_owned(),
+            source: "message_pattern".to_owned(),
             free_mb_at_failure: Some(90_000),
             ..Default::default()
         }),

@@ -448,8 +448,6 @@ New tier alongside the CUDA/HIP ones, gated on
   **allocator's** headroom on MPS — `recommended_max_memory()` scaled by
   `PYTORCH_MPS_HIGH_WATERMARK_RATIO`, less `driver_allocated_memory()` — and
   not free RAM, because the watermark ceiling is what refuses the allocation.
-  As free RAM the host's veto contradicted every MPS out-of-memory report on a
-  machine with memory to spare.
 - **Base** (`base_method: "mps"`): `driver_allocated_memory()` at load
   end. Per-process *by construction* (each process owns its Metal heap),
   so this is tier-1 quality — no free-delta fallback needed on the happy

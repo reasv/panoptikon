@@ -314,7 +314,7 @@ pub struct OomClass {
     pub exception: String,
     /// A confirmed host allocation failure, even on a discrete GPU.
     pub host_ram: bool,
-    /// Corroborates a message-pattern match.
+    /// What the allocator had left, for the log.
     pub free_mb_at_failure: Option<u64>,
     pub device: String,
 }

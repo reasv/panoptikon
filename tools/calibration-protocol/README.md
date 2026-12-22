@@ -1470,12 +1470,7 @@ Five more items, none of which is a `legs.py` scenario:
   free readings: `recommended_max` is ~0.84 × RAM and an idle 128 GiB Mac has
   about that much available, so they separated by 153 MiB, **0.14 %**.
   `unit_budget` halves on every grant (8 → 1 over six),
-  from the `marker` tier (`INFERENCE_OOM_WINDOW`), which is trusted outright.
-  `oom_verdict` itself is **`Contradicted`**, and correctly so: the fixture
-  allocates nothing, so at the instant it raises there is more free than the
-  window was granted and the veto fires. `Trusted(Corroborated)` needs a
-  fixture that really consumes the memory it asks for (`free_mb_at_failure <
-  grant.mb`); this one cannot reach it.
+  from the `marker` tier (`INFERENCE_OOM_WINDOW`).
 
 * **Wired-limit re-adoption — needs sudo, so the user runs the sysctl.** With
   the gateway running, raise the limit

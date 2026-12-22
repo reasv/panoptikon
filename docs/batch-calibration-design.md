@@ -2187,10 +2187,9 @@ Worker, per batch within its window:
     the ledger's per-replica entry and the manager builds a fresh one. The
     (model, GPU) ratchet anchor, which is not per replica, survives.
 - **Host allocation failures on a discrete GPU.** The worker identifies
-  these with `oom_class.host_ram` or `INFERENCE_OOM_HOST_RAM:`. Free VRAM
-  cannot disprove a host failure. Skip the failed sample and cap the model
-  on this device at half the smallest failed item count, rounded down with
-  a floor of one. Without a count start at one. Twelve clean windows that
+  these with `oom_class.host_ram` or `INFERENCE_OOM_HOST_RAM:`. Skip the
+  failed sample and cap the model on this device at half the smallest failed
+  item count, rounded down with a floor of one. Without a count start at one. Twelve clean windows that
   fill this cap allow another trial under the normal budgets. The cap lives
   in memory only. Three failures at one item stop the model for five minutes.
   Independent GPU negatives in the same window still count. On CPU and
@@ -2202,18 +2201,9 @@ Worker, per batch within its window:
   failure as "the caption cache is out of memory slots". Two paths reach the
   deflation gate and each has its own rule:
   - **With a measurement**, the worker states *how* it classified the failure
-    (`oom_class.source`, protocol doc "Memory sensing"). `typed_exception` and
-    `marker` are structural — the interpreter named the condition, or our own
-    marker did after naming it — and deflate on their own. `message_pattern`
-    is a reading of prose, and it is **vetoed** by `free_mb_at_failure`: if
-    the worker's live reading at the instant of the failure showed at least
-    the whole MB envelope the grant priced that window at, then no batch size
-    the host could have chosen was the problem and halving the budget would
-    cost throughput and fix nothing. The veto only ever refuses a deflation —
-    an absent reading, or a memory-blind grant, leaves the classification
-    standing, because a *missed* out-of-memory leaves the ledger
-    over-admitting against a model that has just proved it cannot take the
-    size.
+    (`oom_class`, protocol doc "Memory sensing"), and an out-of-memory
+    report is believed. The log line names its source, its exception and the
+    memory that was free at the failure.
   - **Without one** (the error frame: a `predict` that failed with nothing
     measured), the host mirrors the worker's classifier exactly: the
     `INFERENCE_OOM_*` markers, the closed list of allocator and driver

@@ -13,10 +13,6 @@ use super::measurements::{
     CLAMP_REASON_INDEX_LIMIT, ram_cost, ring_admits_window, robust_fit, update_shape_ceiling,
     watermark_gap,
 };
-use super::oom::{
-    OOM_SOURCE_ERROR_FRAME, OOM_SOURCE_MARKER, OOM_SOURCE_MESSAGE_PATTERN, OOM_SOURCE_TYPED,
-    OOM_SOURCE_UNCLASSIFIED, OomTrust,
-};
 use super::ramp::{faster, placed, quiet_rate, relative_mad};
 use super::test_hooks::CalibrationState;
 
