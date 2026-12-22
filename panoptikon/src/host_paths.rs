@@ -110,18 +110,14 @@ fn is_runnable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
-    {
+    let runnable = {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
-    }
+    };
     #[cfg(not(unix))]
-    {
-        true
-    }
+    let runnable = true;
+    meta.is_file() && runnable
 }
 
 /// True if `path` spawns and exits successfully with `args` (rejects stub-ld ELFs).

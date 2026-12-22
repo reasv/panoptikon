@@ -3013,6 +3013,7 @@ pub(crate) mod tests {
     }
 
     /// Health checks no request in a test waits long enough to start.
+    #[cfg(target_os = "linux")]
     const NO_HEALTH_CHECKS: HealthCheckTiming = HealthCheckTiming {
         after: Duration::from_secs(24 * 3600),
         timeout: Duration::from_secs(10),
