@@ -405,6 +405,7 @@ impl VramLedger {
                     1
                 },
                 cost: None,
+                ran_units: entry.ram_ran_units,
             });
         };
         // Before its first batch a replica will add start-up memory as well.
@@ -450,6 +451,7 @@ impl VramLedger {
             units,
             target,
             cost: Some(cost),
+            ran_units: entry.ram_ran_units,
         })
     }
 

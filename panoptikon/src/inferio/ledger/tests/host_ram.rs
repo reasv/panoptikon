@@ -3560,7 +3560,8 @@ async fn a_restart_books_the_allowance_plus_the_stored_base() {
 }
 
 /// Text batches can use no host RAM the worker can measure, so a price never
-/// comes. The model still sets a working size and grows past its seed.
+/// comes; or one early batch sets one and later batches reuse its memory. The
+/// model still sets a working size and grows past its seed.
 #[test]
 fn a_model_without_a_host_ram_cost_still_grows() {
     const TOKENS_PER_ITEM: u64 = 50;
@@ -3570,8 +3571,9 @@ fn a_model_without_a_host_ram_cost_still_grows() {
         ..item_cost(400)
     };
     for (cost, units_per_item) in [(item_cost(8), 1), (tokens, TOKENS_PER_ITEM)] {
-        // The growth of every batch, and what stays after each tenth window.
-        for (growth_mb, leak_mb) in [(0, 0), (3, 0), (0, 1)] {
+        // The growth of every batch, what stays after each tenth window, and
+        // what the second window takes and keeps.
+        for (growth_mb, leak_mb, kept_mb) in [(0, 0, 0), (3, 0, 0), (0, 1, 0), (0, 0, 20)] {
             let ledger = host(&[GPU], None);
             ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
             let (handle, admission) = cold_gpu_replica(&ledger, "g/text", GPU, cost);
@@ -3595,7 +3597,8 @@ fn a_model_without_a_host_ram_cost_still_grows() {
                     "{units} after {largest}"
                 );
                 largest = largest.max(units);
-                let level = RSS_AT_LOAD_MB + leak_mb * (window / 10);
+                let kept_mb = if window > 0 { kept_mb } else { 0 };
+                let level = RSS_AT_LOAD_MB + leak_mb * (window / 10) + kept_mb;
                 let batch = |batch: BatchMeasurement| BatchMeasurement {
                     items: Some(items),
                     peak_rss_mb: Some(level + growth_mb),
@@ -3615,7 +3618,8 @@ fn a_model_without_a_host_ram_cost_still_grows() {
             let working = row(&ledger, "g/text").knee_units;
             assert!(
                 largest >= 8 * seed && working.is_some_and(|working| working >= 4 * seed),
-                "growth {growth_mb} leak {leak_mb} seed {seed}: ran {largest}, working {working:?}"
+                "growth {growth_mb} leak {leak_mb} kept {kept_mb} seed {seed}: ran {largest}, \
+                 working {working:?}"
             );
         }
     }

@@ -662,14 +662,21 @@ struct RamCeiling {
     target: u64,
     /// `None` until measured.
     cost: Option<RamCost>,
+    /// Largest batch this worker ran.
+    ran_units: u64,
 }
 
 impl RamCeiling {
     /// One observed size can price an item-capped batch up to twice that
-    /// size. Keep the full room for an indivisible input.
+    /// size, or twice what ran since: later batches can reuse that memory
+    /// and never give a second size. Keep the full room for an indivisible
+    /// input.
     fn packing_limit(&self) -> u64 {
         match &self.cost {
-            Some(cost) if !cost.fitted => self.target.min(cost.fitted_reach()),
+            Some(cost) if !cost.fitted => {
+                let known = cost.measured_units.max(self.ran_units);
+                self.target.min(known.saturating_mul(RATCHET_FACTOR))
+            }
             _ => self.target,
         }
     }
@@ -695,16 +702,12 @@ struct RamCost {
     /// Growth over the baseline of the largest batch itself.
     largest_mb: u64,
     /// From two sizes or more. From one size it prices item-capped windows,
-    /// and after those at most [`Self::fitted_reach`].
+    /// up to [`RamCeiling::packing_limit`].
     fitted: bool,
     measured_units: u64,
 }
 
 impl RamCost {
-    fn fitted_reach(&self) -> u64 {
-        self.measured_units.saturating_mul(RATCHET_FACTOR)
-    }
-
     fn fixed_cost_mb(&self) -> f64 {
         self.startup_mb as f64 + self.fixed_mb
     }

@@ -971,7 +971,10 @@ booked centrally on the CPU device. It is never a throughput signal.
   part priced per unit either way). Both bound the cost only when every
   input costs the same: a costly first input kept in the level makes cheaper
   later ones read near zero. So a one-size cost prices only item-capped
-  windows (below) and at most twice the size it was measured at; from two
+  windows (below) and at most twice the size it was measured at, or twice
+  the largest batch run since: later batches can reuse the memory of the
+  first and never give a second size (MiniLM stayed at 248 tokens for a
+  whole job); from two
   sizes the slope does not depend on what the first batch kept. With the
   baseline following the resident set down, every kept sample shows a
   positive cost; a per-unit cost of 0 would still count as unknown (the
