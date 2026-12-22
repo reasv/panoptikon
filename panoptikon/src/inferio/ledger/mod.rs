@@ -48,7 +48,7 @@
 //! `load_reservations`, `measurements` (ingest), `ramp` (batch size), `oom`,
 //! `trims`, `calibration_store`, `health`.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -245,8 +245,11 @@ pub const FULL_BATCH_RATIO: f64 = 0.8;
 /// Throughput observations kept per (model, GPU). Runtime-only.
 const KNEE_RING: usize = 128;
 
-/// Compile times kept per (model, GPU) on Metal. Runtime-only.
-const COMPILE_RING: usize = 32;
+/// On Metal a working size whose batches take fewer milliseconds than this
+/// doubles without a trial, and no trial goes below it. Starting a batch and
+/// compiling a graph for a new input shape (about 25 ms) make up most of such
+/// a batch, and which shapes are new decides its rate, not its size.
+const SHORT_BATCH_MS: f64 = 100.0;
 
 /// Local clean fit samples that confirm a fit; below this the model's margin
 /// is widened by [`UNCONFIRMED_MARGIN_BONUS`].
@@ -488,10 +491,6 @@ struct ThroughputSample {
     occupants: u32,
     /// The batch grew the allocator pool; `None` without pool figures.
     grew_pool: Option<bool>,
-    /// The rate and the milliseconds as measured of a batch that compiled a
-    /// graph, the replica's first of its shape on Metal. `units_per_sec` has
-    /// the median of [`ModelCalibration::compile_ms`] taken off.
-    compiled: Option<(f64, f64)>,
     /// Taken in the replica's first settled window, or within the first
     /// [`KNEE_WARMUP_BATCHES`] it ran.
     warmup: bool,
@@ -843,10 +842,6 @@ struct WorkerEntry {
     settled_windows: u64,
     /// Batches run, counted against [`KNEE_WARMUP_BATCHES`].
     ran_batches: u64,
-    /// `(items, units)` of the batches run on Metal, which compiles a graph
-    /// at the first batch of a shape, and that batch's milliseconds until
-    /// a second one is compared with it.
-    shapes_run: HashMap<(u64, u64), Option<f64>>,
     /// Highest measurement `seq` ingested.
     fit_watermark: u64,
     /// Fit version last forwarded to this worker on a request frame.
@@ -1341,8 +1336,6 @@ struct ModelCalibration {
     local_samples: u32,
     /// Throughput observations; [`KNEE_RING`]-bounded, runtime-only.
     throughput: VecDeque<ThroughputSample>,
-    /// Milliseconds Metal took to compile a graph; [`COMPILE_RING`]-bounded.
-    compile_ms: VecDeque<f64>,
     /// The working batch size: the smallest whose rate is within
     /// [`KNEE_RATIO`] of the best measured ([`VramLedger::note_gain_locked`]),
     /// or one a profile seeded (a working size can only shrink a grant).

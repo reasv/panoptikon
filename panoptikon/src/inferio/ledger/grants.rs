@@ -286,6 +286,10 @@ impl VramLedger {
                 let affordable = price.units(share.mb);
                 let squeezed = affordable < wanted;
                 units = units.min(affordable).max(1);
+                // The price is one batch's, its fixed part unknown.
+                if squeezed && Self::fit_locked(&state, entry).is_some_and(|fit| fit.samples == 1) {
+                    units = Self::cut_size_locked(&state, entry, units);
+                }
                 squeezed
             } else {
                 // Pre-fit the batch size is the unit budget; with no share at

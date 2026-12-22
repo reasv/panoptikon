@@ -1517,7 +1517,7 @@ fn a_stored_price_is_kept_unless_several_items_outgrew_the_room() {
         let ledger = ledger_with(20_000, no_margin(), &profiles);
         let handle = loaded(Some(1000), Some(0));
         let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
-        let mut window = |items| {
+        let window = |items| {
             room(&ledger, &handle, 10_000);
             let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
             let units = token.grant().unit_budget;
@@ -1655,4 +1655,34 @@ fn a_restarted_replica_avoids_a_recent_room_sized_oom() {
         open().lookup(&item_query("g/a")).unwrap().device_margins[GPU].floor(),
         None
     );
+}
+
+/// The same store, and a true cost of 8,000 MiB and 8 a unit: one batch's
+/// cost per unit is too low a price for the smaller batch after it. Further
+/// sizes are measured until the fixed part is known.
+#[test]
+fn a_price_from_one_batch_finds_the_fixed_cost() {
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(seeded_anchor(400, true)),
+        ..FakeProfiles::default()
+    });
+    let ledger = ledger_with(20_000, no_margin(), &profiles);
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    let costs: Vec<_> = (0..8)
+        .map(|_| {
+            room(&ledger, &handle, 10_000);
+            let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+            let units = token.grant().unit_budget;
+            let cost = 8_000 + 8 * units;
+            handle
+                .lock()
+                .unwrap()
+                .record_measurements(vec![measurement(units, 0, cost)]);
+            token.finish(CLEAN);
+            cost
+        })
+        .collect();
+    assert!(costs[..3].iter().all(|cost| *cost > 10_000), "{costs:?}");
+    assert!(costs[3..].iter().all(|cost| *cost <= 10_000), "{costs:?}");
 }

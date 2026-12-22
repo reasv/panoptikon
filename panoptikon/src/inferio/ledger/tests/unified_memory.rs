@@ -2132,6 +2132,16 @@ fn the_pool_is_in_the_room_and_in_the_charge_so_only_free_ram_is_admitted() {
     token.finish(WindowOutcome::Responded { oom: None });
 }
 
+/// [`MINILM_M3_MAX`] at a 400th of its speed: the same gains, from batches
+/// long enough to be compared ([`SHORT_BATCH_MS`]).
+const SLOWED_MINILM: [(u64, f64); 5] = [
+    (1, 3.81),
+    (8, 33.1),
+    (16, 47.7),
+    (64, 121.96),
+    (256, 260.4625),
+];
+
 /// A Mac replica ramped 4 → 64 on an idle machine, its next budget 128.
 fn ramped_mac_replica() -> (Arc<VramLedger>, TelemetryHandle, Admission) {
     ramped_mac_replica_on(mps_ledger())
@@ -2142,11 +2152,11 @@ fn ramped_mac_replica_on(ledger: Arc<VramLedger>) -> (Arc<VramLedger>, Telemetry
     let handle = loaded_mps(Some(MAC_TOTAL_MB));
     let admission = register_item_worker(&ledger, "g/a", 4, &handle).expect("registers");
     push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
-    // A MiniLM window takes only a few simulated milliseconds. A descheduled
-    // test thread must not turn its measured gain into a look-ahead trial.
+    // A descheduled test thread must not turn its measured gain into a
+    // look-ahead trial.
     ledger.lock().batch_time_only = true;
     let ramped: Vec<u64> = (0..6)
-        .map(|_| ramp_window(&handle, &admission, &MINILM_M3_MAX))
+        .map(|_| ramp_window(&handle, &admission, &SLOWED_MINILM))
         .collect();
     assert_eq!(ramped, [4, 4, 8, 16, 32, 64]);
     assert_eq!(ramp_figures(&ledger).0, Some(64));
@@ -2295,7 +2305,7 @@ fn an_out_of_memory_window_while_the_mac_pages_leaves_the_pool_margin() {
 fn ramp_windows(handle: &TelemetryHandle, admission: &Admission, windows: usize) -> Vec<u64> {
     push_ram(handle, MAC_TOTAL_MB, 90_000, 180, 0);
     (0..windows)
-        .map(|_| ramp_window(handle, admission, &MINILM_M3_MAX))
+        .map(|_| ramp_window(handle, admission, &SLOWED_MINILM))
         .collect()
 }
 
@@ -2338,7 +2348,7 @@ fn while_the_mac_pages_a_grant_fits_the_pool_held_and_grows_back_by_doubling() {
             gtt: None,
         }]));
         push_ram(&handle, MAC_TOTAL_MB, 90_000, mac_reserve() + 1_400, 0);
-        assert_eq!(ramp_window(&handle, &admission, &MINILM_M3_MAX), 64);
+        assert_eq!(ramp_window(&handle, &admission, &SLOWED_MINILM), 64);
         paging_windows(&ledger, &handle, &admission, pressure, 3);
         let (size_during, deflation, samples_during, _) = ramp_figures(&ledger);
         assert_eq!(
@@ -2643,7 +2653,7 @@ fn only_an_episode_our_batch_began_lowers_the_bound() {
     // holds the 64 units.
     ledger.set_memory_pressure_for_test(Paging);
     push_ram(&handle, MAC_TOTAL_MB, 90_000, mac_reserve() + 740, 0);
-    assert_eq!(ramp_window(&handle, &admission, &MINILM_M3_MAX), 64);
+    assert_eq!(ramp_window(&handle, &admission, &SLOWED_MINILM), 64);
     ledger.set_memory_pressure_for_test(Warning);
     assert_eq!(ramp_windows(&handle, &admission, 2), [64, 64]);
     assert_eq!(
@@ -2702,7 +2712,7 @@ fn paging_our_batch_began_lowers_the_bound_to_half_its_budget() {
         }
         assert_eq!(ramp_figures(ledger).3, 128, "twice the working size");
         ledger.set_memory_pressure_for_test(Warning);
-        assert_eq!(ramp_window(handle, admission, &MINILM_M3_MAX), 64);
+        assert_eq!(ramp_window(handle, admission, &SLOWED_MINILM), 64);
         assert_eq!(window_that_began_paging(ledger, handle, admission), 64);
     };
     let deflated: Setup = |ledger, handle, admission| {
@@ -2852,11 +2862,11 @@ fn ramped_mac_cpu_replica() -> (Arc<VramLedger>, TelemetryHandle, Admission) {
         .register_worker("g/a", item_cost(4), &handle, Some(cpu::DEVICE_KEY))
         .expect("registers");
     push_memory_with_total(&handle, 90_000, 0, Some(MAC_RAM_MB), "ram");
-    // A MiniLM window takes only a few simulated milliseconds. A descheduled
-    // test thread must not turn its measured gain into a look-ahead trial.
+    // A descheduled test thread must not turn its measured gain into a
+    // look-ahead trial.
     ledger.lock().batch_time_only = true;
     let ramped: Vec<u64> = (0..6)
-        .map(|_| ramp_window(&handle, &admission, &MINILM_M3_MAX))
+        .map(|_| ramp_window(&handle, &admission, &SLOWED_MINILM))
         .collect();
     assert_eq!(ramped, [4, 4, 8, 16, 32, 64]);
     let cpu = device_of(&ledger.health(), cpu::DEVICE_KEY).workers[0].knee_units;
@@ -3357,7 +3367,7 @@ fn at_warning_without_paging_the_batch_size_is_held() {
         64 * WINDOW_DEPTH_MULTIPLIER
     );
     let held: Vec<u64> = (0..3)
-        .map(|_| ramp_window(&handle, &admission, &MINILM_M3_MAX))
+        .map(|_| ramp_window(&handle, &admission, &SLOWED_MINILM))
         .collect();
     assert_eq!(held, [64, 64, 64], "the trial under way is put off");
     let (size_during, _, samples_during, _) = ramp_figures(&ledger);
@@ -3377,7 +3387,7 @@ fn at_warning_without_paging_the_batch_size_is_held() {
 
     // Memory for 8 units for one window, then room again.
     push_ram(&handle, MAC_TOTAL_MB, mac_reserve(), 180, 0);
-    assert_eq!(ramp_window(&handle, &admission, &MINILM_M3_MAX), 8);
+    assert_eq!(ramp_window(&handle, &admission, &SLOWED_MINILM), 8);
     assert_eq!(
         pressure_cap(&ledger),
         None,
@@ -3391,12 +3401,12 @@ fn at_warning_without_paging_the_batch_size_is_held() {
     held.set_memory_pressure_for_test(mps::MemoryPressure::Warning);
     push_ram(&held_handle, MAC_TOTAL_MB, 300, 740, 0);
     assert_eq!(
-        ramp_window(&held_handle, &held_admission, &MINILM_M3_MAX),
+        ramp_window(&held_handle, &held_admission, &SLOWED_MINILM),
         64
     );
     held.set_memory_pressure_for_test(mps::MemoryPressure::Paging);
     assert_eq!(
-        ramp_window(&held_handle, &held_admission, &MINILM_M3_MAX),
+        ramp_window(&held_handle, &held_admission, &SLOWED_MINILM),
         1,
         "while paging it does"
     );
@@ -3423,7 +3433,7 @@ fn a_window_under_pressure_at_either_end_earns_no_step() {
             .expect("granted");
         ledger.set_memory_pressure_for_test(at_settle);
         let granted = token.grant().unit_budget;
-        let rate = ladder_rate(&MINILM_M3_MAX, granted);
+        let rate = ladder_rate(&SLOWED_MINILM, granted);
         let mut batches = vec![BatchMeasurement {
             duration_ms: Some(granted as f64 * 1000.0 / rate),
             ..measurement(granted, 0, 10 * granted + 100)

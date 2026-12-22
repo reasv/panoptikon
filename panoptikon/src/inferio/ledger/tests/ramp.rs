@@ -1662,81 +1662,123 @@ fn a_job_opens_small_after_a_queue_sized_first_window_and_earns_from_there() {
 }
 
 /// Texts of `90..90 + spread` tokens on an M3 Max: a batch takes 7 ms and
-/// 0.4 ms a text (or `slower` times that), and 26 ms more the first time
-/// Metal sees its shape. Beside warm batches of the working size that would
-/// make every larger size look slow.
+/// 0.4 ms a text (or `slower` times that), and 26 ms more, give or take
+/// `scatter`, the first time Metal sees its shape. Beside warm batches of the
+/// working size that would make every larger size look slow.
 #[test]
 fn compiling_new_shapes_does_not_hold_a_mac_at_a_small_size() {
     // Few shapes, some, and nearly every batch a new one; a queue that is
     // full at once, and one the scanner fills one text at a time.
     // Batches count the longest text's tokens for each, or the tokens of all:
     // then single texts repeat a shape, and larger batches hardly ever do.
-    for (spread, small, sum, slower) in [
-        (10, 1, false, 1.0),
-        (10, 12, false, 1.0),
-        (40, 1, false, 1.0),
-        (40, 12, false, 1.0),
-        (400, 1, false, 1.0),
-        (400, 12, false, 1.0),
-        (10, 1, true, 1.0),
-        (10, 12, true, 1.0),
-        (40, 12, true, 1.0),
-        (40, 1, false, 100.0),
-        (40, 12, true, 100.0),
-    ] {
-        let case = format!("{spread} {small} {sum} {slower}");
-        let ledger = mps_ledger();
-        ledger.lock().batch_time_only = true;
-        let handle = loaded_mps(Some(110_100));
-        let admission = register_item_worker(&ledger, "g/text", 448, &handle).unwrap();
-        push_ram(&handle, 110_100, 90_000, 0, 0);
-        admission.note_remaining_items(Some(u64::MAX));
-        let mut compiled = HashSet::new();
-        let mut random = 7u64;
-        let mut budgets = Vec::new();
-        for window in 0..100 {
-            let (work, batches) = if window < small {
-                (100, 1)
-            } else {
-                (u64::MAX, 8)
-            };
-            let token = admission.request_grant(work, None, 1, 0).unwrap();
-            let budget = token.grant().unit_budget;
-            budgets.push(budget);
-            let mut tokens = || {
-                random = random
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                90 + (random >> 33) % spread
-            };
-            let ran = (0..batches)
-                .map(|_| {
-                    let first = tokens();
-                    let texts = (budget / first).max(1);
-                    let units = match sum {
-                        true => first + (1..texts).map(|_| tokens()).sum::<u64>(),
-                        false => texts * first,
-                    };
-                    let compile = 26.0 * f64::from(compiled.insert((texts, units)));
-                    BatchMeasurement {
-                        items: Some(texts),
-                        duration_ms: Some(slower * (7.0 + 0.4 * texts as f64) + compile),
-                        next_over_budget: true,
-                        ..measurement(units, 5_000, 5_000)
-                    }
-                })
-                .collect();
-            handle.lock().unwrap().record_measurements(ran);
-            token.finish(WindowOutcome::Responded { oom: None });
+    // `known` is the share of new shapes Metal had a graph for after all.
+    let mut cases = Vec::new();
+    for spread in [10, 40, 400] {
+        for small in [1, 12] {
+            for sum in [false, true] {
+                for (slower, scatter, known) in [
+                    (1.0, 0.0, 0.0),
+                    (1.0, 0.2, 0.0),
+                    (1.0, 0.2, 0.3),
+                    (1.0, 0.2, 0.6),
+                    (100.0, 0.2, 0.0),
+                ] {
+                    cases.push((spread, small, sum, slower, scatter, known));
+                }
+            }
         }
-        let reached = budgets.iter().position(|units| *units >= 3_000);
-        assert!(
-            reached.is_some_and(|window| window < small + 8),
-            "{case}: {budgets:?}"
-        );
-        let size = ledger.health()[0].workers[0].knee_units;
-        assert!(size >= Some(3_000), "{case}: {size:?}");
     }
+    let mut held = Vec::new();
+    for (spread, small, sum, slower, scatter, known) in cases {
+        let time = |texts: u64| slower * (7.0 + 0.4 * texts as f64);
+        let compile = |random: f64, again: f64| match again < known {
+            true => 0.0,
+            false => 26.0 * (1.0 + scatter * (2.0 * random - 1.0)),
+        };
+        let (budgets, size) = mac_text_windows(spread, small, sum, time, compile);
+        let reached = budgets.iter().position(|units| *units >= 3_000);
+        let soon = small + if slower > 1.0 { 99 } else { 8 };
+        if reached.is_none_or(|window| window >= soon) || size < Some(3_000) {
+            held.push(format!(
+                "{spread} {small} {sum} {slower} {scatter} {known}: {size:?} {budgets:?}"
+            ));
+        }
+    }
+    assert!(held.is_empty(), "{held:#?}");
+}
+
+/// Inputs of one shape that take the same time each at any batch size. The
+/// batch grows only until it takes 100 ms, and no trial makes it shorter.
+#[test]
+fn a_mac_batch_without_a_gain_grows_only_until_it_is_long_enough() {
+    for each in [50.0, 10.0, 4.0] {
+        let time = |inputs: u64| each * inputs as f64;
+        let (budgets, size) = mac_text_windows(1, 1, false, time, |_, _| 0.0);
+        let ms = time(size.unwrap_or(0) / 90);
+        assert!((100.0..200.0).contains(&ms), "{ms} {budgets:?}");
+    }
+}
+
+/// The unit budgets of 100 windows of texts of `90..90 + spread` tokens, of
+/// one text each before window `small`, and the working size they end at.
+/// `time` is what a batch of so many texts takes; `compile`, from two random
+/// numbers, what the first of a shape takes more.
+fn mac_text_windows(
+    spread: u64,
+    small: usize,
+    sum: bool,
+    time: impl Fn(u64) -> f64,
+    compile: impl Fn(f64, f64) -> f64,
+) -> (Vec<u64>, Option<u64>) {
+    let ledger = mps_ledger();
+    ledger.lock().batch_time_only = true;
+    let handle = loaded_mps(Some(110_100));
+    let admission = register_item_worker(&ledger, "g/text", 448, &handle).unwrap();
+    push_ram(&handle, 110_100, 90_000, 0, 0);
+    admission.note_remaining_items(Some(u64::MAX));
+    let mut compiled = HashSet::new();
+    let mut state = 7u64;
+    let mut random = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    let mut budgets = Vec::new();
+    for window in 0..100 {
+        let (work, batches) = if window < small {
+            (100, 1)
+        } else {
+            (u64::MAX, 8)
+        };
+        let token = admission.request_grant(work, None, 1, 0).unwrap();
+        let budget = token.grant().unit_budget;
+        budgets.push(budget);
+        let ran = (0..batches)
+            .map(|_| {
+                let first = 90 + random() % spread;
+                let texts = (budget / first).max(1);
+                let units = match sum {
+                    true => first + (1..texts).map(|_| 90 + random() % spread).sum::<u64>(),
+                    false => texts * first,
+                };
+                let mut unit = || random() as f64 / (1u64 << 31) as f64;
+                let more = match compiled.insert((texts, units)) {
+                    true => compile(unit(), unit()),
+                    false => 0.0,
+                };
+                BatchMeasurement {
+                    items: Some(texts),
+                    duration_ms: Some(time(texts) + more),
+                    next_over_budget: true,
+                    ..measurement(units, 5_000, 5_000)
+                }
+            })
+            .collect();
+        handle.lock().unwrap().record_measurements(ran);
+        token.finish(WindowOutcome::Responded { oom: None });
+    }
+    (budgets, ledger.health()[0].workers[0].knee_units)
 }
 
 /// A comparison that stays undecided is bounded: here the larger size's rate

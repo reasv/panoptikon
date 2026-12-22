@@ -321,14 +321,13 @@ compared with what:
   that always runs beside another, whose pool grows with every batch, or
   whose windows are one batch deep after a release is still measured, against
   itself.
-- **Compiling is not counted.** Metal compiles a graph at a replica's first
-  batch of a shape (its items and units): 33 ms against 8 ms for four texts
-  of MiniLM on an M3 Max. A larger size's shapes are all new, so beside warm
-  batches it looked slow and text jobs stayed at a few texts a batch. When a
-  shape runs again, its first time less its second is what compiling took;
-  the median of the last 32 is taken off the time of every batch that was
-  its shape's first (which keeps at least a tenth of its time). Batches of
-  the warm-up and ones that grew the pool measure no compile time.
+- **Short batches on Metal are not compared.** A working size whose batches
+  take under 100 ms (`SHORT_BATCH_MS`) doubles after each full window, as
+  far as memory allows, and no trial goes below such a size. Metal compiles
+  a graph at a replica's first batch of a shape: 33 ms against 8 ms for four
+  texts of MiniLM on an M3 Max. Larger sizes are all new shapes, so they
+  looked slow beside warm batches and text jobs stayed at a few texts a
+  batch, at half the speed. At 100 ms MiniLM is within 10 % of its fastest.
 - **No rate out of scattered evidence.** A size's rate is known only from at
   least two observations whose relative MAD (`MAD / median`) is within
   `KNEE_MAX_BUCKET_DISPERSION`, 0.20: four times the 5 % band, and between the
@@ -2053,7 +2052,9 @@ Worker, per batch within its window:
     a spill. A batch of several items that spilled, or allocated more than
     its room, drops the stored price if it allocated over 1.25 times that
     price (`LOW_PRICE_RATIO`) and over 512 MiB more (`LOW_PRICE_MIN_MB`).
-    Until there is a fit again, its own cost per unit is the price. A batch
+    Until there is a fit again, its own cost per unit is the price, and
+    windows that memory cuts take sizes not measured yet, as a fixed cost
+    would keep one size over the room. A batch
     that cost more than its price but fitted its room drops nothing: on
     Metal the cost of one size varies by more than twice.
   - Known limits. Another process's usage that jumps during a room-sized

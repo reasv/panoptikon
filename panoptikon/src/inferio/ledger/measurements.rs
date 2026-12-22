@@ -421,8 +421,6 @@ impl VramLedger {
         let mut ram_after: Option<(u64, Instant)> = None;
         let mut margin_samples: Vec<(u64, f64)> = Vec::new();
         let mut throughput: Vec<ThroughputSample> = Vec::new();
-        // What Metal took to compile a shape: its first batch less its second.
-        let mut compile_ms: Vec<f64> = Vec::new();
         let mut anchor = 0u64;
         // "Ran at its budget", for the gain rule and the throughput ring:
         // [`FULL_BATCH_RATIO`] of the admitted (post-squeeze) unit budget, or
@@ -693,29 +691,6 @@ impl VramLedger {
             window_pool = window_pool.max(pool_after);
             // Every batch that ran counts toward the warm-up, except negatives.
             ran_batches = ran_batches.saturating_add(1);
-            let metal = state.metal_allocator && gpu != cpu::DEVICE_KEY;
-            let shape = measurement.items.zip(units).filter(|_| metal);
-            let warmup = warmup_window || ran_batches <= KNEE_WARMUP_BATCHES;
-            let mut first_of_shape = false;
-            if let Some(shape) = shape
-                && let Some(entry) = state.workers.get_mut(&worker)
-            {
-                // Growing the pool or warming up takes time of its own.
-                let alone = measurement.duration_ms.filter(|_| !warmup && !high_water);
-                match entry.shapes_run.entry(shape) {
-                    Entry::Vacant(new) => {
-                        first_of_shape = true;
-                        new.insert(alone);
-                    }
-                    Entry::Occupied(mut seen) => {
-                        if let Some(again) = alone
-                            && let Some(first) = seen.get_mut().take()
-                        {
-                            compile_ms.push((first - again).max(0.0));
-                        }
-                    }
-                }
-            }
             // Throughput samples (units/sec) exclude negatives, unpriced
             // batches, batches below the full-batch floor, and clamped
             // batches. All still feed the fit.
@@ -736,19 +711,17 @@ impl VramLedger {
                 // The rate keeps the units that ran.
                 let at_budget = measurement.next_over_budget
                     && window.is_some_and(|charge| units.saturating_mul(2) > charge.unit_budget);
-                let units_per_sec = units as f64 * 1000.0 / (duration_ms * wall_ratio);
                 throughput.push(ThroughputSample {
                     units: if at_budget {
                         units.max(full_batch)
                     } else {
                         units
                     },
-                    units_per_sec,
+                    units_per_sec: units as f64 * 1000.0 / (duration_ms * wall_ratio),
                     window: None,
                     occupants,
                     grew_pool,
-                    warmup,
-                    compiled: first_of_shape.then_some((units_per_sec, duration_ms)),
+                    warmup: warmup_window || ran_batches <= KNEE_WARMUP_BATCHES,
                 });
             }
             // Every clean priced batch is a fit sample of the envelope
@@ -779,11 +752,11 @@ impl VramLedger {
                         already_resident: after <= before,
                     });
                 }
-                // Metal samples live allocations. A fast batch can finish
-                // between ticks even when it grew the driver pool.
                 if room > 0 && delta_mb > room && several(measurement) {
                     over_room.push(FitSample { units, delta_mb });
                 }
+                // Metal samples live allocations. A fast batch can finish
+                // between ticks even when it grew the driver pool.
                 if delta_mb > 0 || !state.metal_allocator || gpu == cpu::DEVICE_KEY {
                     fit_samples.push(FitSample { units, delta_mb });
                 }
@@ -1092,12 +1065,6 @@ impl VramLedger {
         {
             cal.max_units_measured_here = anchor;
         }
-        for ms in compile_ms {
-            cal.compile_ms.push_back(ms);
-            while cal.compile_ms.len() > COMPILE_RING {
-                cal.compile_ms.pop_front();
-            }
-        }
         let measured = grant
             .filter(|_| {
                 clean_window && !negative && ran_full && !queue_bound && !byte_bound && !ram_bound
@@ -1112,13 +1079,6 @@ impl VramLedger {
             cal.throughput.push_back(sample);
             while cal.throughput.len() > KNEE_RING {
                 cal.throughput.pop_front();
-            }
-        }
-        if let Some(compile) = median(&mut cal.compile_ms.iter().copied().collect::<Vec<_>>()) {
-            for sample in &mut cal.throughput {
-                if let Some((rate, ms)) = sample.compiled {
-                    sample.units_per_sec = rate * ms / (ms - compile).max(0.1 * ms);
-                }
             }
         }
         // Local samples ingested, not ring entries, for the confirmation gate.

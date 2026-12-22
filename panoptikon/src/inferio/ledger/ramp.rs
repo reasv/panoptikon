@@ -123,6 +123,12 @@ fn observed(samples: &[(u64, f64)], working: u64, trial: &Trial) -> Vec<(u64, Ve
     sizes
 }
 
+/// Whether a batch of `units` at the median of `rates` takes less than
+/// [`SHORT_BATCH_MS`]; false without rates.
+fn is_short(rates: &[f64], units: u64) -> bool {
+    median(&mut rates.to_vec()).is_some_and(|rate| units as f64 * 1000.0 < rate * SHORT_BATCH_MS)
+}
+
 /// The median of `rates`. `None` with fewer than
 /// [`MIN_KNEE_BUCKET_SAMPLES`] of them, or when their relative MAD exceeds
 /// `band`: something outside the ledger was moving the rate.
@@ -531,6 +537,7 @@ impl VramLedger {
             entry.can_repay_trial(usize::try_from(requests).unwrap_or(usize::MAX))
         };
         let band = self.budgets.for_gpu(&entry.gpu).knee_dispersion_in_force();
+        let metal = state.metal_allocator && entry.gpu != cpu::DEVICE_KEY;
         let deflated = entry.deflation > 0;
         // Neither a cut by the cold item cap nor a step toward a larger
         // opening target establishes a working size. A shape ceiling or death cap
@@ -601,6 +608,23 @@ impl VramLedger {
             return;
         }
         let mut samples = comparable(&cal.throughput);
+        if metal
+            && cal.trial.is_none()
+            && !deflated
+            && !charge.squeezed
+            && !charge.ram_bound
+            && is_short(&rates_at(&samples, working, working / 2), working)
+        {
+            cal.knee_units = Some(working.saturating_mul(2));
+            cal.knee_is_local = true;
+            tracing::debug!(
+                model = %key.0,
+                gpu = %key.1,
+                from_units = working,
+                "doubled the size of batches too short to compare"
+            );
+            return;
+        }
         let starts = cal.trial.is_none();
         let mut trial = match cal.trial {
             Some(trial) => Trial {
@@ -658,7 +682,7 @@ impl VramLedger {
             // Room or a ceiling took away a side of the comparison.
             Step::Over
         } else {
-            Self::trial_step(cal, &key, &mut trial, &samples, asked_up, band)
+            Self::trial_step(cal, &key, &mut trial, &samples, asked_up, band, metal)
         };
         cal.trial = Some(trial);
         match step {
@@ -742,7 +766,6 @@ impl VramLedger {
                 window: None,
                 occupants: 0,
                 grew_pool: None,
-                compiled: None,
                 warmup: false,
             });
         }
@@ -834,6 +857,7 @@ impl VramLedger {
         samples: &[(u64, f64)],
         mut asked_up: bool,
         band: f64,
+        metal: bool,
     ) -> Step {
         let Some(mut working) = cal.knee_units else {
             return Step::Over;
@@ -936,6 +960,9 @@ impl VramLedger {
         loop {
             let smaller = working / 2;
             if smaller == 0 {
+                return Step::Over;
+            }
+            if metal && is_short(&rates_at(samples, working, smaller), smaller) {
                 return Step::Over;
             }
             let smaller_rates = rates_at(samples, smaller, smaller / 2);
