@@ -884,11 +884,11 @@ impl VramLedger {
         if death.is_none() && (frame_oom.is_some() || ingested.oom) {
             Self::lower_seeded_anchor_locked(&mut state, worker);
         }
-        // An out-of-memory window the room sized was priced too low.
+        // The batch may have been priced too low.
         if let Some(charge) =
             charge.filter(|_| responded_negative && (frame_oom.is_some() || ingested.oom))
         {
-            self.raise_pool_margin_locked(&mut state, worker, charge);
+            self.correct_low_price_locked(&mut state, worker, charge);
         }
         // A one-item OOM with less room than one item costs; see
         // [`OOM_WINDOWS_AT_FLOOR`]. A spill to system RAM is slow but ran.

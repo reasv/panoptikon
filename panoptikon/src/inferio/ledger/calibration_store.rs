@@ -134,6 +134,7 @@ impl VramLedger {
             });
             // Only a fit measured here, under the exact torch, is written back.
             cal.fit_is_local = seed.fit_is_local && seed.exact_torch;
+            cal.price_is_stored = true;
         }
         // Any matching profile with a fit confers its anchor, always as a
         // seeded claim until a clean batch here reaches it.
@@ -346,6 +347,7 @@ impl VramLedger {
                 .and_then(|old| old.ram_retry_units)
                 .filter(|_| ram_retry_units.is_none()),
             max_units_measured,
+            replace_stored: std::mem::take(&mut cal.replace_stored),
             local_samples: cal.local_samples,
             ring: if cal.fit.is_none() && fit_version > 0 {
                 Vec::new()

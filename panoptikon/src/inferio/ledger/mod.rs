@@ -310,7 +310,7 @@ pub const POOL_MARGIN_MAX_CUDA: f64 = 2.0;
 pub const POOL_MARGIN_MAX_MPS: f64 = 4.0;
 
 /// What one out-of-memory window at the limit of a device's room raises the
-/// pool margin by ([`VramLedger::raise_pool_margin_locked`]): the next grant
+/// pool margin by ([`VramLedger::correct_low_price_locked`]): the next grant
 /// in the same room is a tenth smaller.
 pub const OOM_MARGIN_STEP: f64 = 1.1;
 
@@ -1267,6 +1267,12 @@ struct ModelCalibration {
     host_backoff: Option<(u32, u32)>,
     /// At most one sample per distinct `units`; see [`FIT_RING`].
     samples: VecDeque<FitSample>,
+    /// Those of `samples` measured by this process, not read from the store.
+    samples_here: VecDeque<FitSample>,
+    /// A stored profile set the price, and nothing here has disproved it.
+    price_is_stored: bool,
+    /// The next store update replaces the stored measurements.
+    replace_stored: bool,
     /// `(units, reserved/allocated)` for pool-growing batches over
     /// [`POOL_MARGIN_MIN_DELTA_MB`]. Runtime-only: the ratio does not reproduce
     /// across processes.

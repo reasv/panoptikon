@@ -312,6 +312,8 @@ fn an_oom_halves_a_seeded_anchor_but_not_a_measured_one() {
         }
 
         let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        // Another program took the room, so the stored price stands.
+        push_memory(&handle, 0, 0);
         token.finish(WindowOutcome::Responded {
             oom: Some(ErrorFrameOom::Prose),
         });

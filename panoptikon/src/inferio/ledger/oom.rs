@@ -233,20 +233,24 @@ impl VramLedger {
         );
     }
 
-    /// A window of more than one unit that the device's room sized
-    /// ([`GrantCharge::room_bound`]) ran out of memory: its batch needed more
-    /// than its price. The (model, device)'s pool margin is raised by
+    /// A window of more than one unit ran out of memory. If the room its price
+    /// counted on is still there, the batch needed more than its price. On a
+    /// discrete GPU a stored price is then dropped
+    /// ([`Self::drop_stored_price_locked`]), but for a window the device's
+    /// room sized ([`GrantCharge::room_bound`]) only from the second failure
+    /// on, as the first may be a few percent short. After a window the room
+    /// sized, the (model, device)'s pool margin is raised by
     /// [`OOM_MARGIN_STEP`], at most [`OOM_MARGIN_MAX_STEPS`] times, so the
     /// same room buys a smaller batch from now on, for every replica of the
     /// model here. Not while macOS is paging, which leaves any batch too
     /// little room.
-    pub(super) fn raise_pool_margin_locked(
+    pub(super) fn correct_low_price_locked(
         &self,
         state: &mut LedgerState,
         worker: WorkerId,
         charge: GrantCharge,
     ) {
-        if !charge.room_bound || charge.unit_budget <= 1 || charge.pressure.paging() {
+        if charge.unit_budget <= 1 || charge.pressure.paging() {
             return;
         }
         // The failed grant has already been removed. Add back this
@@ -275,12 +279,20 @@ impl VramLedger {
         let key = (entry.inference_id.clone(), entry.gpu.clone());
         let before = Self::pool_margin_locked(state, entry);
         let maximum = headroom::pool_margins(state, &entry.gpu).1;
-        if before >= maximum {
-            return;
-        }
         let private_gpu = entry.gpu != cpu::DEVICE_KEY
             && !state.metal_allocator
             && Self::host_ram_mb_locked(state, &entry.gpu).is_none();
+        if private_gpu
+            && let Some(cal) = state.calibration.get_mut(&key)
+            && cal.price_is_stored
+            && (!charge.room_bound || cal.oom_margin_steps > 0 || before >= maximum)
+        {
+            Self::drop_stored_price_locked(cal, &key, charge);
+            return;
+        }
+        if !charge.room_bound || before >= maximum {
+            return;
+        }
         let cal = state.calibration.entry(key.clone()).or_default();
         if cal.oom_margin_steps >= OOM_MARGIN_MAX_STEPS {
             return;
@@ -306,6 +318,42 @@ impl VramLedger {
             pool_margin = after,
             "a window sized by this device's room ran out of memory; raised \
              this model's pool margin on this device"
+        );
+    }
+
+    /// Go on from this process's own measurements, and have the store do the
+    /// same. Otherwise a stored ring that is too low outvotes the few sizes a
+    /// short job measures, and every restart runs out of memory again.
+    fn drop_stored_price_locked(
+        cal: &mut ModelCalibration,
+        key: &(String, String),
+        charge: GrantCharge,
+    ) {
+        cal.price_is_stored = false;
+        cal.samples = cal.samples_here.clone();
+        cal.local_samples = cal.samples.len() as u32;
+        // The caller refits.
+        cal.fit = None;
+        cal.fit_is_local = false;
+        cal.anchor_measured_here = cal.max_units_measured_here > 0;
+        cal.max_units_measured = match cal.max_units_measured_here {
+            0 => (charge.unit_budget / 2).max(1),
+            measured => measured,
+        };
+        if let Some(persisted) = &mut cal.persisted {
+            persisted.anchor = 0;
+            persisted.fit_version = 0;
+        }
+        cal.replace_stored = true;
+        cal.store_due = true;
+        tracing::info!(
+            model = %key.0,
+            gpu = %key.1,
+            failed_at_units = charge.unit_budget,
+            booked_mb = charge.mb,
+            samples_kept = cal.samples.len(),
+            "a batch ran out of memory with its booked room free: dropped the \
+             stored memory measurements of this model"
         );
     }
 

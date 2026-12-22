@@ -2025,6 +2025,16 @@ Worker, per batch within its window:
     every time deflation is repaid.
   - Three steps cover the measured spread of the ratio (3–5 % at large
     batches) several times over; a fourth failure has another cause.
+  - **A stored price that fails is dropped** (`price_is_stored`). A stored
+    ring that is too low outvotes the one or two sizes a short job measures,
+    so every restart would run out of memory again. On a discrete GPU, when
+    a batch of more than one unit runs out of memory with its booked room
+    still free, the model goes on with the samples this process measured.
+    For a window the room sized, the first failure only raises the margin
+    and the second drops the price. The ratchet restarts at the largest
+    size this process ran, or at half the failed one, and the next store
+    write replaces the stored ring, fit and anchor instead of merging. A
+    needless drop costs one relearning.
   - Known limits. Another process's usage that jumps during a room-sized
     window and is gone again by settle still raises the margin. A stored
     correction applies only to the same GPU identity, generator and torch
@@ -2648,7 +2658,9 @@ unified-memory device a memory kill halves the anchor once. A crash or
 cancellation provides no evidence about the batch's memory needs. An anchor a clean
 batch on this GPU has reached is a batch size it has actually run and no OOM
 unmeasures it, but a seeded one is a claim about another card and
-an OOM is the evidence against it. Both corrections are runtime-only; a seeded
+an OOM is the evidence against it. Both corrections are runtime-only, unless
+the OOM also drops the stored price ("The pool margin bridges the two
+currencies", below); a seeded
 anchor never travels into the local store under our own generator stamp,
 exactly as a seeded working size and a seeded fit do not. The local store's
 other fields — the ring, `local_samples` — still confer nothing from a

@@ -3039,6 +3039,7 @@ metadata.cost.seed_units = 1000000
             device_margin: None,
             retired_ram_peaks: Default::default(),
             max_units_measured: 16,
+            replace_stored: false,
             local_samples: 3,
             ring: vec![FitSample {
                 units: 16,

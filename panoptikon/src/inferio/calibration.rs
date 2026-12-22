@@ -470,6 +470,8 @@ pub struct ProfileUpdate {
     /// that has recorded a different peak must keep that newer evidence.
     pub retired_ram_peaks: VecDeque<FitSample>,
     pub max_units_measured: u64,
+    /// The stored price was wrong: keep none of its samples, fit or anchor.
+    pub replace_stored: bool,
     pub local_samples: u32,
     pub ring: Vec<FitSample>,
 }
@@ -904,6 +906,16 @@ impl CalibrationStore {
                 ram.into_iter().map(|s| (s.units, s.delta_mb)).unzip();
             match slot {
                 Some(slot) => {
+                    if update.replace_stored {
+                        slot.max_units_measured = 0;
+                        slot.local_samples = 0;
+                        slot.slope_mb_per_unit = 0.0;
+                        slot.intercept_mb = 0.0;
+                        slot.residual_mb = 0.0;
+                        slot.samples = 0;
+                        slot.sample_units.clear();
+                        slot.sample_delta_mb.clear();
+                    }
                     // Merge: monotone quantities take the maximum, so GPUs
                     // sharing one key cannot ratchet each other's anchor down.
                     profile.max_units_measured =
@@ -1478,6 +1490,7 @@ mod tests {
             device_margin: None,
             retired_ram_peaks: Default::default(),
             max_units_measured: 1024,
+            replace_stored: false,
             local_samples: 12,
             ring: (1..=4).map(|k| sample(k * 8)).collect(),
         }

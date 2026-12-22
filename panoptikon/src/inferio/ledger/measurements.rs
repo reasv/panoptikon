@@ -946,10 +946,12 @@ impl VramLedger {
             })
         {
             cal.samples.clear();
+            cal.samples_here.clear();
         }
         cal.startup_worker = first_here.then_some(worker);
         for sample in fit_samples {
             push_fit_sample(&mut cal.samples, sample);
+            push_fit_sample(&mut cal.samples_here, sample);
         }
         if let Some(startup) = startup_mb {
             cal.ram_store_due |= startup > cal.ram_startup_mb || first_units > cal.ram_first_units;

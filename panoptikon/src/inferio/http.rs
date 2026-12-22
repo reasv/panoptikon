@@ -2519,6 +2519,7 @@ metadata.cost.unit = "none"
             device_margin: None,
             retired_ram_peaks: Default::default(),
             max_units_measured: 1024,
+            replace_stored: false,
             local_samples: 12,
             ring: Vec::new(),
         });

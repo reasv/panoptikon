@@ -1404,6 +1404,95 @@ fn a_full_step_close_to_the_room_limit_can_raise_the_margin() {
     }
 }
 
+/// A store whose measurements are ten times too low, and runs of three
+/// windows each: a run that failed leaves its own measurements in place of the
+/// stored ones, so later runs do not fail again.
+#[test]
+fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
+    // The room the queue leaves unused, or a room that sizes the window.
+    for units in [400, u64::MAX] {
+        let root = tempfile::tempdir().unwrap();
+        // One run: a batch costs `cost` MiB a unit and fails over 1,000 MiB.
+        let run = |cost: u64, room_mb: u64, windows: usize| {
+            let store = CalibrationStore::with_debounce(
+                StorePaths {
+                    shipped_dirs: Vec::new(),
+                    local_path: root.path().join("inferio/calibration.toml"),
+                },
+                StoreEnv {
+                    platform: "linux".to_owned(),
+                    backend: "cuda".to_owned(),
+                    generator: "panoptikon test".to_owned(),
+                },
+                Duration::ZERO,
+            );
+            let ledger = VramLedger::for_test_with(
+                &[(GPU, "TEST 9000", 200_000)],
+                no_margin(),
+                Some(store.clone()),
+            );
+            let handle = loaded(Some(1000), Some(0));
+            let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+            room(&ledger, &handle, room_mb);
+            let mut failures = 0;
+            for _ in 0..windows {
+                let token = admission.request_grant(units, None, 1, 0).unwrap();
+                let size = token.grant().unit_budget;
+                if size * cost > room_mb {
+                    failures += 1;
+                    token.finish(OUT_OF_MEMORY);
+                    continue;
+                }
+                let sizes = [size, (size / 2).max(1)];
+                let batches = sizes.map(|units| measurement(units, 0, cost * units));
+                handle.lock().unwrap().record_measurements(batches.to_vec());
+                token.finish(CLEAN);
+                admission.earn_next_size();
+            }
+            store.flush();
+            let seed = store.lookup(&item_query("g/a")).unwrap();
+            (failures, seed.slope_mb_per_unit, seed.max_units_measured)
+        };
+        let (failures, slope, _) = run(1, 100_000, 12);
+        assert_eq!((failures, slope), (0, 1.0));
+
+        let runs: Vec<_> = (0..6).map(|_| run(10, 1_000, 3)).collect();
+        assert!(runs[0].0 > 0, "{runs:?}");
+        assert!(runs[3..].iter().all(|run| run.0 == 0), "{runs:?}");
+        let (_, slope, largest) = runs[5];
+        assert!((slope - 10.0).abs() < 1e-9 && largest <= 100, "{runs:?}");
+    }
+}
+
+/// A stored price is kept when something else took the room, and after one
+/// failure of a window the room sized.
+#[test]
+fn a_failure_the_price_did_not_cause_keeps_the_stored_price() {
+    let (ledger, handle, admission) = at_the_rooms_limit();
+    let key = ("g/a".to_owned(), GPU.to_owned());
+    let set = |stored| {
+        ledger
+            .lock()
+            .calibration
+            .get_mut(&key)
+            .unwrap()
+            .price_is_stored = stored
+    };
+    let stored = || ledger.lock().calibration[&key].price_is_stored;
+    set(true);
+
+    let token = admission.request_grant(60, None, 1, 0).unwrap();
+    push_memory(&handle, 400, 0);
+    token.finish(OUT_OF_MEMORY);
+    assert!(stored(), "another program took the room");
+
+    room(&ledger, &handle, 1_000);
+    room_window(&handle, &admission, OUT_OF_MEMORY);
+    assert!(stored(), "the first failure at the room's limit");
+    room_window(&handle, &admission, OUT_OF_MEMORY);
+    assert!(!stored(), "the second");
+}
+
 /// A real store and a new process's empty pool history. Once the new
 /// process measures its allocator ratio, it must still avoid the failed
 /// size near the room's edge.
