@@ -23,7 +23,7 @@ from functools import lru_cache
 from types import ModuleType
 from typing import Any, NamedTuple
 
-from inferio_worker import sdpa
+from inferio_worker import mps, sdpa
 
 logger = logging.getLogger("inferio_worker.memory")
 
@@ -2348,13 +2348,16 @@ def finish_load(before: dict[str, Any], instance: Any) -> dict[str, Any]:
 
 def after_load(price: Callable[[], Any]) -> tuple[Any, dict[str, str] | str]:
     """The step after `instance.load()`, shared by the worker and the ceiling
-    probe: refuse a pin that named nothing (RuntimeError), price the load with
-    `price()`, then run the GQA check, after the pricing so its test call is
+    probe: refuse a pin that named nothing (RuntimeError), move MPS `nonzero`
+    to the CPU, price the load with `price()`, then run the GQA check, after the pricing so its test call is
     not part of the load. Returns `price()`'s result and the check's decision.
     """
     problem = pinned_device_missing()
     if problem is not None:
         raise RuntimeError(problem)
+    torch = _torch_mps()
+    if torch is not None:
+        mps.use_cpu_nonzero(torch)
     priced = price()
     return priced, sdpa.expand_kv_heads_without_fused_gqa()
 

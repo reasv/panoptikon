@@ -472,6 +472,12 @@ New tier alongside the CUDA/HIP ones, gated on
   catches. The low watermark is also where the allocator garbage-collects
   cached buffers, which is what biases the peak approximation above
   downward near the ceiling.
+- **Masks** (`inferio_worker/mps.py`): on PyTorch 2.7.1, `nonzero` on MPS
+  sometimes returns wrong positions while another process uses the GPU, and
+  `x[mask]` and `masked_scatter` depend on it. Two copies of Qwen3-VL-2B on
+  an M3 Max produced wrong embeddings without an error. The worker therefore
+  runs `nonzero` on the CPU for every MPS model. A process alone on the GPU
+  was always right, and PyTorch 2.16 did not show the fault.
 
 ## Backend B: AMD APUs (ROCm)
 
