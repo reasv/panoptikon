@@ -789,6 +789,10 @@ impl VramLedger {
         let floor_strikes = state
             .calibration
             .get(&key)
+            .filter(|cal| {
+                cal.last_strike
+                    .is_some_and(|last| last.elapsed() < DEATH_VERDICT_LAPSE)
+            })
             .map_or(0, |cal| cal.floor_strikes);
         let id = state.next_id();
         let logged_gpu = gpu.clone();

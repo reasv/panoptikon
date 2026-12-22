@@ -339,12 +339,9 @@ Adopted from PR #25 (its best part), reworked onto the ledger:
 
 Partial jobs and systemic failures direct users to **Failed
 Files → Job Errors**. The tab reads `job_failures` with its own offset and
-count. It includes a transient refusal when an input exceeds available
-memory, whether the worker refused it or the dispatcher gave up waiting for
-host RAM (a window that still has no room after rechecks over about 0.4 s
-gets a transient slot per input, with no worker death and no calibration
-change). It also includes a single input that a reverse proxy refused with
-an untyped 413 (see "Batch isolation" below). A transient slot holds back
+count. It includes an input that ran out of memory on its own and a single
+input that a reverse proxy refused with an untyped 413 (see "Batch
+isolation" below). A transient slot holds back
 the whole item's results until a later run can process it. Recording the
 reason here never puts the file on the skip list.
 - `data_log` gains an `input_errors INTEGER NOT NULL DEFAULT 0` column

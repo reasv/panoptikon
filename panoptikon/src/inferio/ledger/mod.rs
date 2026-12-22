@@ -152,10 +152,9 @@ pub const CLEAN_WINDOWS_TO_RESTORE: u32 = 3;
 /// unable to run on this GPU.
 pub const OOM_WINDOWS_AT_FLOOR: u32 = CLEAN_WINDOWS_TO_RESTORE;
 
-/// How long a verdict reached by worker deaths refuses the model's loads; the
-/// strike count outlives it, so one more death at one unit refuses it again.
-/// The default ceiling of the load-failure cooldown.
-#[cfg(test)]
+/// How long failures count toward a verdict against a model
+/// ([`OOM_WINDOWS_AT_FLOOR`]). Also the default ceiling of the load-failure
+/// cooldown, which is how long the verdict refuses its loads.
 pub const DEATH_VERDICT_LAPSE: Duration = Duration::from_secs(300);
 
 /// Wall time with no window granted that repays one level of deflation, for
@@ -572,9 +571,6 @@ pub enum WindowOutcome {
     /// A response frame landed; `oom` is the tier that read an out-of-memory in
     /// the error frame, if any.
     Responded { oom: Option<ErrorFrameOom> },
-    /// A window with a per-input limit returned only transient failures.
-    /// Measurements distinguish an attempted batch from a complete refusal.
-    AllTransient,
     /// Aborted before a response: nothing is learned.
     Aborted,
     /// Process exit without evidence of memory exhaustion.
@@ -1360,8 +1356,13 @@ struct ModelCalibration {
     /// [`WorkerEntry::oom_at_floor`] after a worker death or host failure at the floor. The
     /// next replica starts from it, a clean window clears it.
     floor_strikes: u32,
-    /// Consecutive fatal windows of any size since the last clean one.
+    /// Fatal windows of any size since the last clean one, each within
+    /// [`DEATH_VERDICT_LAPSE`] of the one before.
     consecutive_deaths: u32,
+    /// The last death or single-item host failure. Both counts above start
+    /// over once it is [`DEATH_VERDICT_LAPSE`] old: one input that crashes
+    /// the worker in every daily run is not a crash loop.
+    last_strike: Option<Instant>,
     /// See [`PressureCap`]. Runtime-only; a reloaded replica inherits it.
     pressure_cap: Option<PressureCap>,
     /// A GPU replica's host RAM samples: batch units against the resident
@@ -1609,9 +1610,6 @@ struct LedgerState {
     remembered_bases: HashMap<(String, String), Option<u64>>,
     /// Negotiated dtype per (model, GPU), for the next load's profile key.
     remembered_dtypes: HashMap<(String, String), String>,
-    /// The least an unrunnable replica showed a (model, GPU) needs for one
-    /// item; later loads are refused against it until a clean window clears it.
-    remembered_working_sets: HashMap<(String, String), u64>,
     /// Time and strike count of a temporary refusal after repeated deaths,
     /// host allocation failures or device contention. It lasts for the
     /// configured load cooldown ceiling or until a clean window.

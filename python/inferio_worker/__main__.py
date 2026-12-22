@@ -491,25 +491,19 @@ def _serve(proto_in: BinaryIO, proto_out: BinaryIO) -> int:
                     prediction_input_from_frame(entry)
                     for entry in msg.get("inputs") or []
                 ]
-                if grant is None:
-                    # The whole window in one GPU batch.
-                    _send_ok(
-                        proto_out,
-                        req_id,
-                        **packing.run_grantless_window(instance, inputs),
-                    )
-                elif packing.batching_disabled(instance):
-                    if not batching_off_logged:
+                batching_off = packing.batching_disabled(instance)
+                if grant is None or batching_off:
+                    if grant is not None and not batching_off_logged:
                         batching_off_logged = True
                         logger.info(
-                            "%s - batching disabled, running eligible inputs in "
-                            "one predict call (no calibration units reported)",
+                            "%s - batching disabled, running each window in one "
+                            "predict call (no calibration units reported)",
                             inference_id,
                         )
                     _send_ok(
                         proto_out,
                         req_id,
-                        **packing.run_unbatched_window(instance, inputs, grant),
+                        **packing.run_grantless_window(instance, inputs),
                     )
                 else:
                     grant["batch_starts"] = request_receipts and batch_memory_frames

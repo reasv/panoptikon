@@ -298,11 +298,15 @@ impl VramLedger {
         entry.last_pressure_trim_at = back(entry.last_pressure_trim_at);
     }
 
-    /// Age every death verdict by `by`.
+    /// Age every death verdict and strike count by `by`.
     #[cfg(test)]
     pub(super) fn age_death_verdicts_for_test(&self, by: Duration) {
-        for (died_at, _) in self.lock().death_verdicts.values_mut() {
-            *died_at = died_at.checked_sub(by).expect("a clock that old");
+        let mut state = self.lock();
+        let state = &mut *state;
+        let verdicts = state.death_verdicts.values_mut().map(|(at, _)| at);
+        let strikes = state.calibration.values_mut();
+        for at in verdicts.chain(strikes.filter_map(|cal| cal.last_strike.as_mut())) {
+            *at = at.checked_sub(by).expect("a clock that old");
         }
     }
 

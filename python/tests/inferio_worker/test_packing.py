@@ -469,13 +469,6 @@ def test_nemotron_tiles_reach_the_window(fake_torch):
     payload = packing.run_window(model, inputs, window)
     assert [len(batch) for batch in model.batches] == [1, 1]
     assert [m["units"] for m in payload["measurements"]] == [canvas, canvas]
-    # Disabling batching keeps the individual size guard.
-    model = Recorder()
-    payload = packing.run_unbatched_window(
-        model, inputs, {**window, "max_input_units": canvas - 1}
-    )
-    assert model.batches == []
-    assert all(o["__error__"]["class"] == "transient" for o in payload["outputs"])
 
 
 def test_a_granted_canvas_reaches_the_window(fake_torch):
@@ -1609,45 +1602,20 @@ def test_the_clamp_shrinks_the_batches_actually_run(fake_torch):
 
 
 @pytest.mark.parametrize("device", ["cuda", "mps"])
-@pytest.mark.parametrize("limit", [0, 100, None])
-@pytest.mark.parametrize("batching", [True, False])
-def test_one_oversized_input_does_not_run_or_poison_its_neighbours(
-    request, device, limit, batching
-):
-    """A Mac's refusal names its GPU-MPS limit; elsewhere the limit is host
-    RAM's."""
+def test_an_input_over_the_budget_runs_alone(request, device):
+    """Its price is an estimate. Nothing refuses it before the model runs."""
     if device == "cuda":
         request.getfixturevalue("fake_torch")
     host = mps_host(available_mb=8_000) if device == "mps" else nullcontext()
     model = Recorder()
     inputs = [PredictionInput(data=label, file=png_bytes(n, n))
               for label, n in [("a", 10), ("b", 20), ("c", 10)]]
-    model.enable_batching = batching
-    run = packing.run_window if batching else packing.run_unbatched_window
     with host:
-        payload = run(
-            model, inputs, grant(unit_budget=50, unit="pixel", aggregation="sum",
-                                 max_input_units=limit)
+        payload = packing.run_window(
+            model, inputs, grant(unit_budget=200, unit="pixel", aggregation="sum")
         )
-    accepted = []
-    for entry, result in zip(inputs, payload["outputs"], strict=True):
-        if limit == 0 or (limit == 100 and entry.data == "b"):
-            assert result["__error__"]["class"] == "transient"
-            message = result["__error__"]["message"]
-            assert ("GPU-MPS" in message) is (device == "mps")
-            assert ("available host RAM" in message) is (device == "cuda")
-        else:
-            assert result == entry.data
-            accepted.append(entry)
-    assert [entry for batch in model.batches for entry in batch] == accepted
-    if batching:
-        assert len(payload["measurements"]) == len(accepted)
-    else:
-        assert model.batches == ([accepted] if accepted else [])
-        assert [m["items"] for m in payload["measurements"]] == [
-            len(batch) for batch in model.batches
-        ]
-        assert all("units" not in m for m in payload["measurements"])
+    assert payload["outputs"] == ["a", "b", "c"]
+    assert model.batches == [[entry] for entry in inputs]
 
 
 def test_a_window_is_split_into_batches_and_order_is_restored(fake_torch):
@@ -3546,34 +3514,7 @@ def test_a_spill_that_outlives_its_release_releases_nothing_until_one_fits(
     )
 
 
-@pytest.mark.parametrize("counts", [[3, 400, None], RuntimeError("tokenizer"), [1]])
-def test_the_metal_guard_raises_a_token_price_to_the_processed_length(counts):
-    """Dense text (digits, OCR noise) tokenizes at up to 4x its byte price.
-    The guard never lowers the price. A missing count keeps the estimate."""
-
-    class Counted(Recorder):
-        def processed_tokens(self, inputs):
-            if isinstance(counts, Exception):
-                raise counts
-            return counts
-
-    model = Counted()
-    inputs = [PredictionInput(data={"text": "x" * 400}) for _ in range(3)]
-    with mps_host(available_mb=8_000):
-        payload = packing.run_window(
-            model, inputs,
-            grant(unit_budget=10_000, unit="token", aggregation="max-times-count",
-                  max_input_units=200),
-        )
-    refused = [isinstance(out, dict) and "__error__" in out for out in payload["outputs"]]
-    assert refused == [False, counts == [3, 400, None], False]
-    ran = [entry for batch in model.batches for entry in batch]
-    assert ran == [entry for entry, no in zip(inputs, refused) if not no]
-    assert [m["units"] for m in payload["measurements"]] == [102 * len(b) for b in model.batches]
-
-
-@pytest.mark.parametrize("limit", [None, 600])
-def test_metal_packs_dense_text_at_the_padded_length(limit):
+def test_metal_packs_dense_text_at_the_padded_length():
     class Counted(Recorder):
         def processed_tokens(self, inputs):
             return [180, 400, 180]
@@ -3583,8 +3524,7 @@ def test_metal_packs_dense_text_at_the_padded_length(limit):
     with mps_host(available_mb=8_000):
         payload = packing.run_window(
             model, inputs,
-            grant(unit_budget=500, unit="token", aggregation="max-times-count",
-                  max_input_units=limit),
+            grant(unit_budget=500, unit="token", aggregation="max-times-count"),
         )
     # Each input fits. Padding a neighbour to the longest one would cost 800.
     assert model.batches == [[inputs[1]], [inputs[0], inputs[2]]]
@@ -3610,32 +3550,6 @@ def test_a_cuda_worker_packs_dense_text_at_the_processed_length(fake_torch):
     assert [m["units"] for m in payload["measurements"]] == [400, 360]
 
 
-def test_off_a_mac_the_input_limit_compares_the_processed_length(fake_torch):
-    """`max_input_units` off a Mac is the host RAM room, in the units the
-    worker measured. 400 bytes count 150 tokens and run; 1,200 bytes count
-    400, over 200, and are refused."""
-
-    class Counted(Recorder):
-        def processed_tokens(self, inputs):
-            return [150, 400]
-
-    model = Counted()
-    inputs = [PredictionInput(data={"text": "x" * n}) for n in (400, 1_200)]
-    payload = packing.run_window(
-        model, inputs,
-        grant(unit_budget=10_000, unit="token", aggregation="max-times-count",
-              max_input_units=200),
-    )
-    assert payload["outputs"][0] == inputs[0].data
-    refused = payload["outputs"][1]["__error__"]
-    assert refused["class"] == "transient"
-    assert refused["message"].startswith(
-        "This input is too large for the available host RAM. Estimated size "
-        "in tokens is 400, with room for 200."
-    )
-    assert [m["units"] for m in payload["measurements"]] == [150]
-
-
 @pytest.mark.parametrize(
     "counter",
     [None, RuntimeError("private input"), [400]],
@@ -3644,8 +3558,8 @@ def test_off_a_mac_the_input_limit_compares_the_processed_length(fake_torch):
 def test_without_a_usable_count_a_cuda_worker_keeps_the_byte_price(
     fake_torch, monkeypatch, caplog, counter
 ):
-    """An impl with no counter (sentence-transformers) is priced by bytes,
-    as before. A counter that fails is warned about once per process."""
+    """An impl with no counter is priced by bytes. A counter that fails is
+    warned about once per process."""
     monkeypatch.setattr(packing, "_token_count_warned", False)
 
     class Model(Recorder):

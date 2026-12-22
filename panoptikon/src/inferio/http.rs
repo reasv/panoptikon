@@ -2085,7 +2085,6 @@ metadata.description = "echo fixture"
             room_mb: 31_159,
             refusal_duration: None,
             failures: 0,
-            host_ram: false,
         })
         .context(format!("failed to load model {model}"));
         let api = predict_failure_response(err, model).expect_err("a load failure is a plain 500");

@@ -93,10 +93,7 @@ impl VramLedger {
     /// bounds restart loops at any size. Both survive a worker reload.
     ///
     /// Confirmed host failures at one item also count regardless of VRAM.
-    /// Both use a temporary refusal. Only device failures establish a GPU
-    /// working set for the model. In that case the next load
-    /// is refused while the refusal room ([`Self::refusal_room_locked`],
-    /// margin reserve not deducted) is below it.
+    /// The refusal is always temporary: other programs may have caused it.
     pub(super) fn note_floor_oom_locked(
         &self,
         state: &mut LedgerState,
@@ -131,10 +128,8 @@ impl VramLedger {
                             && (charge.room as f64) < one_unit))
             });
         // A neighbour's reservation or retained pool may be exactly
-        // what was missing. A refusal based on the whole GPU would then
-        // survive even after the neighbour unloaded. Allow one further
-        // run of floor strikes for a requested release to land and bound
-        // the refusal if contention persists.
+        // what was missing. Allow one further run of floor strikes for a
+        // requested release to land.
         let contended = at_floor
             && matches!(event, FloorEvent::Device)
             && charge.is_some_and(|charge| {
@@ -149,15 +144,23 @@ impl VramLedger {
         let entry = state.workers.get_mut(&worker)?;
         if matches!(event, FloorEvent::Clean) {
             entry.oom_at_floor = 0;
-            // A clean window, not a load, clears the working set: a load only
-            // proves the weights fit.
-            state.remembered_working_sets.remove(&key);
             state.death_verdicts.remove(&key);
             if let Some(cal) = state.calibration.get_mut(&key) {
                 cal.floor_strikes = 0;
                 cal.consecutive_deaths = 0;
             }
             return None;
+        }
+        if temporary || at_floor {
+            let cal = state.calibration.entry(key.clone()).or_default();
+            if cal
+                .last_strike
+                .replace(Instant::now())
+                .is_some_and(|last| last.elapsed() >= DEATH_VERDICT_LAPSE)
+            {
+                cal.consecutive_deaths = 0;
+                entry.oom_at_floor = 0;
+            }
         }
         let mut strikes = 0;
         if fatal {
@@ -183,39 +186,18 @@ impl VramLedger {
         let inference_id = entry.inference_id.clone();
         let gpu = entry.gpu.clone();
         let base_mb = entry.base_mb.unwrap_or(0);
-        // A death or temporary contention says nothing about what the
-        // model needs on this device when the competing claim is gone.
-        if temporary || contended {
-            state.death_verdicts.insert(
-                (inference_id.clone(), gpu.clone()),
-                (Instant::now(), strikes),
-            );
-            return Some(UnrunnableReplica {
-                windows: strikes,
-                inference_id,
-                room_mb: self.limit_locked(state, &gpu),
-                gpu,
-                base_mb,
-                needs_mb: 0,
-                refusal_duration: Some(self.death_verdict_lapse),
-            });
-        }
-        // A lower bound: base plus more than the failed window's room, and
-        // above the current refusal room so an unchanged card refuses it.
-        let needs_mb = base_mb
-            .saturating_add(charge.map_or(0, |charge| charge.room).saturating_add(1))
-            .max(self.refusal_room_locked(state, &gpu).saturating_add(1));
-        state
-            .remembered_working_sets
-            .insert((inference_id.clone(), gpu.clone()), needs_mb);
+        state.death_verdicts.insert(
+            (inference_id.clone(), gpu.clone()),
+            (Instant::now(), strikes),
+        );
         Some(UnrunnableReplica {
             windows: strikes,
             inference_id,
             room_mb: self.limit_locked(state, &gpu),
             gpu,
             base_mb,
-            needs_mb,
-            refusal_duration: None,
+            out_of_memory: !matches!(event, FloorEvent::Death | FloorEvent::Crash),
+            refusal_duration: self.death_verdict_lapse,
         })
     }
 
@@ -418,38 +400,30 @@ pub struct UnrunnableReplica {
     pub gpu: String,
     /// The measured base; `0` when the load reported none.
     pub base_mb: u64,
-    /// Lower bound on the model's working set here, for the next load's
-    /// refusal.
-    pub needs_mb: u64,
     /// The GPU's limit with the reserve deducted, which a window is priced
-    /// against; the refusal room and `needs_mb` leave the margin reserve out.
+    /// against.
     pub room_mb: u64,
-    /// The last strike was a death, a host failure or a contended device failure.
-    /// `needs_mb` is 0 and the refusal lapses after this duration.
-    pub refusal_duration: Option<Duration>,
+    /// The last failure was a reported out-of-memory, not a death.
+    pub(super) out_of_memory: bool,
+    /// How long the next load of the model here is refused.
+    pub refusal_duration: Duration,
 }
 
 impl std::fmt::Display for UnrunnableReplica {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(duration) = self.refusal_duration {
-            return write!(
-                f,
-                "the worker of model {} failed {} times in a row \
-                 on device {}; it is not loaded there again for {} s",
-                self.inference_id,
-                self.windows,
-                self.gpu,
-                duration.as_secs()
-            );
-        }
         write!(
             f,
-            "model {} did not fit in memory (out of memory, or spilled to \
-             system RAM) on GPU {} at a one-item batch {} windows running: \
-             its base is {} MiB of the {} MiB this GPU lends a window after \
-             its reserve, and one item on top of it did not fit; the next \
-             load of it here is refused until this GPU has room for {} MiB",
-            self.inference_id, self.gpu, self.windows, self.base_mb, self.room_mb, self.needs_mb
+            "the worker of model {} {} {} times in a row on device {}; \
+             it is not loaded there again for {} s",
+            self.inference_id,
+            if self.out_of_memory {
+                "ran out of memory on a single item"
+            } else {
+                "failed"
+            },
+            self.windows,
+            self.gpu,
+            self.refusal_duration.as_secs()
         )
     }
 }

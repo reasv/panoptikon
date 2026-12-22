@@ -56,21 +56,10 @@ fn oom_at_the_one_item_floor_declares_the_replica_unrunnable() {
         verdict.room_mb, 9_900,
         "the card's limit: all of it but the 100 MB another process holds"
     );
+    let reason = verdict.to_string();
     assert!(
-        verdict.to_string().contains("g/big") && verdict.to_string().contains("9900"),
-        "the reason carries both numbers: {verdict}"
-    );
-    // The figure that will refuse the next load is in the sentence too, and
-    // each of the two rooms says which one it is.
-    assert!(
-        verdict
-            .to_string()
-            .contains("9900 MiB this GPU lends a window after its reserve"),
-        "the window's room, named: {verdict}"
-    );
-    assert!(
-        verdict.to_string().contains("room for 9901 MiB"),
-        "and what it will be refused under: {verdict}"
+        reason.contains("g/big") && reason.contains("out of memory on a single item 3 times"),
+        "{reason}"
     );
 }
 
@@ -551,9 +540,8 @@ fn seed_window(
         .finish(outcome)
 }
 
-/// A verdict reached by deaths gives no memory figure
-/// and refuses loads for [`DEATH_VERDICT_LAPSE`] only. The strike count
-/// outlives it: the next death at one unit refuses the model again at once,
+/// A verdict reached by deaths refuses loads for the load cooldown's ceiling
+/// only. The strike count lasts [`DEATH_VERDICT_LAPSE`] from the last death,
 /// and a clean window clears everything.
 #[tokio::test]
 async fn a_verdict_reached_by_deaths_lapses() {
@@ -565,8 +553,6 @@ async fn a_verdict_reached_by_deaths_lapses() {
     let load = || ledger.reserve_load("g/a", item_cost(1), "CPU", None);
     assert!(died().is_none() && died().is_none());
     let verdict = died().expect("the third death in a row");
-    assert!(verdict.refusal_duration.is_some());
-    assert_eq!(verdict.needs_mb, 0);
 
     let refusal = load().await.err().expect("refused");
     assert!(refusal.refusal_duration.is_some());
@@ -586,16 +572,21 @@ async fn a_verdict_reached_by_deaths_lapses() {
     assert!(load().await.is_ok(), "one attempt");
     assert!(!ledger.was_condemned("g/a", "CPU"));
 
-    // Still at three strikes: one more death refuses it for another term.
-    assert!(died().is_some_and(|verdict| verdict.refusal_duration.is_some()));
+    // The shorter ceiling lapsed, the count did not.
+    assert!(died().is_some());
     assert!(load().await.is_err());
 
     // A clean window clears the verdict and the count.
     assert!(seed_window(&ledger, 1, WindowOutcome::Responded { oom: None }).is_none());
     assert!(!ledger.was_condemned("g/a", "CPU"));
     assert!(load().await.is_ok());
-    assert!(died().is_none() && died().is_none());
-    assert!(load().await.is_ok());
+    // One input that kills the worker twice in every job never adds up to a
+    // crash loop.
+    for _ in 0..3 {
+        assert!(died().is_none() && died().is_none());
+        assert!(load().await.is_ok());
+        ledger.age_death_verdicts_for_test(DEATH_VERDICT_LAPSE);
+    }
 }
 
 /// Any fatal window counts toward a crash loop. Ordinary device errors stay local
@@ -652,11 +643,6 @@ async fn a_capped_model_is_still_condemned_at_the_one_item_floor() {
         .expect("admitted");
     push_memory_with_total(&handle, 0, 0, Some(CPU_RAM_MB), "ram");
     ledger.ingest_all_for_test();
-    // At zero the host guard never dispatches, so the wait itself
-    // cannot count as a death or a failed single-item attempt.
-    let blocked = admission.request_grant(1, None, 1, 0).unwrap();
-    assert!(blocked.wait_for_room(|| false).await.is_err());
-    assert_eq!(death_cap(&ledger), None);
     // One MiB above the host floor allows an unpriced single input.
     // That is still well below its estimated one-item appetite.
     push_memory_with_total(&handle, CPU_RAM_MB / 10 + 1, 0, Some(CPU_RAM_MB), "ram");
@@ -749,11 +735,6 @@ fn a_one_item_oom_with_less_room_than_one_item_costs_condemns() {
     }
     let verdict = verdict.expect("three windows at the floor condemn it");
     assert_eq!(verdict.base_mb, 31_150);
-    assert_eq!(
-        verdict.needs_mb, 31_607,
-        "more room than the window that failed had (31 150 + 306), \
-         floored just over the card's 31 606 MiB of reserve-less room"
-    );
 }
 
 /// The same one-item out-of-memory on a card with **room to spare** deflates
@@ -786,44 +767,33 @@ fn a_one_item_oom_with_room_to_spare_condemns_nothing() {
     }
 }
 
-/// Where a full GPU spills to system RAM, a model too big for it never runs
-/// out of memory: a one-item window whose batch spilled is a strike as a
-/// one-item out-of-memory window is, with less room than one item costs and
-/// not with room to spare.
+/// Where a full GPU spills to system RAM, a one-item window that spilled was
+/// slow but returned its output. No number of them stops the model.
 #[test]
-fn one_item_windows_that_spill_with_no_room_for_one_condemn_the_replica() {
-    for (total_mb, base_mb, free_mb, condemned) in
-        [(32_607, 31_150, 456, true), (100_000, 1_000, 90_000, false)]
-    {
-        let ledger = ledger(total_mb, no_margin());
-        let handle = loaded(Some(base_mb), Some(0));
-        let admission = ledger
-            .register_worker("g/too-big", item_cost(4), &handle, None)
-            .expect("registers");
-        push_memory(&handle, free_mb, 0);
-        ledger.ingest_all_for_test();
-        let window = || {
-            let token = admission.request_grant(1, None, 1, 0).expect("granted");
-            assert_eq!(token.grant().unit_budget, 1);
-            handle
-                .lock()
-                .unwrap()
-                .record_measurements(vec![BatchMeasurement {
-                    spilled: true,
-                    items: Some(1),
-                    ..warm_batch(1, 1.0)
-                }]);
-            token.finish(WindowOutcome::Responded { oom: None })
-        };
-        for _ in 1..OOM_WINDOWS_AT_FLOOR {
-            assert!(window().is_none());
-        }
-        let verdict = window();
-        assert_eq!(verdict.is_some(), condemned, "{total_mb} MiB card");
-        if let Some(verdict) = verdict {
-            assert_eq!(verdict.base_mb, base_mb);
-            assert!(verdict.needs_mb > verdict.room_mb, "{verdict}");
-        }
+fn one_item_windows_that_spill_never_condemn_the_replica() {
+    let ledger = ledger(32_607, no_margin());
+    let handle = loaded(Some(31_150), Some(0));
+    let admission = ledger
+        .register_worker("g/too-big", item_cost(4), &handle, None)
+        .expect("registers");
+    push_memory(&handle, 456, 0);
+    ledger.ingest_all_for_test();
+    for _ in 0..4 * OOM_WINDOWS_AT_FLOOR {
+        let token = admission.request_grant(1, None, 1, 0).expect("granted");
+        assert_eq!(token.grant().unit_budget, 1);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                spilled: true,
+                items: Some(1),
+                ..warm_batch(1, 1.0)
+            }]);
+        assert!(
+            token
+                .finish(WindowOutcome::Responded { oom: None })
+                .is_none()
+        );
     }
 }
 

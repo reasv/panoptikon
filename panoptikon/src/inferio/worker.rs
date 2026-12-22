@@ -2245,10 +2245,6 @@ fn field_bool(map: &[(Value, Value)], key: &str) -> bool {
 fn encode_grant(grant: &Grant) -> Value {
     let mut fields = vec![
         (Value::from("unit_budget"), Value::from(grant.unit_budget)),
-        (
-            Value::from("max_input_units"),
-            grant.max_input_units.map_or(Value::Nil, Value::from),
-        ),
         (Value::from("mb"), Value::from(grant.mb)),
         (Value::from("unit"), Value::from(grant.unit.as_str())),
         (
@@ -2623,7 +2619,6 @@ mod tests {
     fn item_grant(unit_budget: u64) -> Grant {
         Grant {
             unit_budget,
-            max_input_units: None,
             mb: 1024,
             unit: super::super::cost::CostUnit::Item,
             aggregation: super::super::cost::CostAggregation::Count,
@@ -4026,7 +4021,6 @@ os.close(fd)
     fn the_grant_states_the_models_per_item_caps() {
         let grant = |canvas_pixels, max_tokens| Grant {
             unit_budget: 8,
-            max_input_units: None,
             mb: 512,
             unit: super::super::cost::CostUnit::Pixel,
             aggregation: super::super::cost::CostAggregation::Sum,
@@ -4088,7 +4082,6 @@ os.close(fd)
         // The fixed part of the price, the host RAM a window may take, the
         // reserve its clamp keeps and whether it keeps its pool.
         let encoded = encode_grant(&Grant {
-            max_input_units: Some(0),
             fixed_mb: 35,
             fixed_allocated_mb: 28,
             device_reserve_mb: 512,
@@ -4101,7 +4094,6 @@ os.close(fd)
         let Value::Map(map) = &encoded else {
             panic!("a grant encodes as a map, got {encoded:?}");
         };
-        assert_eq!(map_get(map, "max_input_units"), Some(&Value::from(0u64)));
         assert_eq!(map_get(map, "fixed_mb"), Some(&Value::from(35u64)));
         assert_eq!(
             map_get(map, "fixed_allocated_mb"),

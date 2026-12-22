@@ -176,9 +176,9 @@ async fn a_base_larger_than_the_cards_room_refuses_the_load() {
 }
 
 /// The M3 Max knows its profile key before the first worker starts.
-/// The model fits this machine, but cannot load beside a busy desktop.
+/// Beside a busy desktop the load books what is left; macOS pages the rest.
 #[tokio::test]
-async fn a_mac_checks_the_stored_base_against_live_ram_before_the_first_load() {
+async fn a_mac_books_the_stored_base_within_live_ram_before_the_first_load() {
     use crate::inferio::registry::{Registry, RegistryConfig};
     let root = tempfile::tempdir().unwrap();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../python/inferio/config");
@@ -214,24 +214,23 @@ async fn a_mac_checks_the_stored_base_against_live_ram_before_the_first_load() {
         }]
     };
     ledger.install_probe_stub(Some(reading(32_768)));
-    let Err(refusal) = reserve().await else {
-        panic!("no room for the model plus the RAM reserve")
+    let booked = || -> u64 {
+        let state = ledger.lock();
+        state.gpus[MPS_GPU].load_reservations.values().sum()
     };
-    assert!(refusal.host_ram);
-    assert_eq!(
-        (refusal.needs_mb, refusal.room_mb),
-        (32_110, 32_768 - cpu::ram_reserve_mb(MAC_RAM_MB))
-    );
-    assert!(ledger.lock().gpus[MPS_GPU].load_reservations.is_empty());
+    let busy = reserve().await.unwrap().unwrap();
+    assert_eq!(booked(), 32_768 - cpu::ram_reserve_mb(MAC_RAM_MB));
+    drop(busy);
 
-    // A later reading admits a retry. A concurrent load must see the
-    // pending reservation even before the first worker reports memory.
+    // A concurrent load must see the pending reservation even before the
+    // first worker reports memory.
     ledger.install_probe_stub(Some(reading(60_000)));
     ledger.lock().gpus.get_mut(MPS_GPU).unwrap().free = None;
     let first = reserve().await.unwrap().unwrap();
-    assert!(matches!(reserve().await, Err(e) if e.host_ram));
-    drop(first);
-    assert!(reserve().await.unwrap().is_some());
+    assert_eq!(booked(), 32_110);
+    let second = reserve().await.unwrap().unwrap();
+    assert_eq!(booked(), 60_000 - cpu::ram_reserve_mb(MAC_RAM_MB));
+    drop((first, second));
 }
 
 /// The same refusal on a base this run **measured**: the next load of that
@@ -381,10 +380,10 @@ async fn this_runs_measurement_outranks_a_profile_row_for_the_refusal() {
     );
 }
 
-/// Distinguish a known model whose weights would force swapping now
-/// from a model too large for the Mac even with no other apps running.
+/// A Mac refuses only a model larger than the machine, not one that other
+/// apps leave too little room for now.
 #[tokio::test]
-async fn a_mac_distinguishes_current_ram_pressure_from_an_oversized_model() {
+async fn a_mac_refuses_only_a_model_larger_than_the_machine() {
     async fn after_the_ram_went(base_mb: u64) -> Result<Option<LoadReservation>, OversizedLoad> {
         let ledger = mps_ledger();
         let handle = loaded_mps(Some(MAC_RAM_MB / 10 * 9));
@@ -404,15 +403,10 @@ async fn a_mac_distinguishes_current_ram_pressure_from_an_oversized_model() {
             .reserve_load("clip/big", item_cost(4), MPS_GPU, None)
             .await
     }
-    let Err(busy) = after_the_ram_went(40_000).await else {
-        panic!("40 GB cannot fit into 30 GB free")
-    };
-    assert!(busy.host_ram && busy.room_mb < 30_000);
-    assert!(after_the_ram_went(10_000).await.is_ok());
+    assert!(after_the_ram_went(40_000).await.is_ok());
     let Err(refusal) = after_the_ram_went(MAC_RAM_MB + 10_000).await else {
         panic!("a model larger than the machine is refused whatever is free");
     };
-    assert!(!refusal.host_ram);
     assert_eq!(refusal.needs_mb, MAC_RAM_MB + 10_000);
     assert_eq!(
         refusal.room_mb,
@@ -421,132 +415,21 @@ async fn a_mac_distinguishes_current_ram_pressure_from_an_oversized_model() {
     );
 }
 
-/// A condemned replica's next load of that pair is judged against the
-/// **working set** (the base plus more room than the failing window had),
-/// where the base alone fits and would be reloaded at once.
+/// A replica that cannot run one item is reloaded only after the cooldown,
+/// and then whatever the card has free: other programs may have caused it.
 #[tokio::test]
-async fn a_condemned_replicas_working_set_refuses_the_reload() {
+async fn a_condemned_replica_is_refused_for_the_cooldown_only() {
     let ledger = ledger(10_000, no_margin());
-    let (handle, admission) = resident(&ledger, "g/big", 9_900, 0);
+    let (_handle, admission) = resident(&ledger, "g/big", 9_900, 0);
     let verdict = oom_at_floor(&admission, u64::MAX, |_| {}).expect("condemned");
-    assert_eq!(
-        verdict.base_mb, verdict.room_mb,
-        "the base is the whole card"
-    );
-    assert_eq!(
-        verdict.needs_mb, 9_901,
-        "just over the reserve-less room, the comparand the reload is \
-         judged on"
-    );
-    // The dispatcher kills the worker and the manager drops the model.
+    assert_eq!(verdict.refusal_duration, DEATH_VERDICT_LAPSE);
     drop(admission);
-    push_memory(&handle, 10_000, 0);
-    ledger.ingest_all_for_test();
-    let Err(refusal) = ledger.reserve_load("g/big", item_cost(4), GPU, None).await else {
-        panic!("the base fits the emptied card; the working set does not");
-    };
-    assert_eq!(refusal.needs_mb, 9_901);
-    assert_eq!(
-        refusal.room_mb, 9_900,
-        "the base alone is not *over* this room, which is why the base \
-         alone reloaded the same worker"
-    );
-    // An out-of-memory verdict does not lapse with time.
-    assert!(
-        refusal.refusal_duration.is_none() && refusal.to_string().contains("needs about 9901 MiB")
-    );
-    ledger.age_death_verdicts_for_test(2 * DEATH_VERDICT_LAPSE);
-    let later = ledger.reserve_load("g/big", item_cost(4), GPU, None).await;
-    assert_eq!(later.err(), Some(refusal));
-}
-
-/// On a memory-blind grant `base + room + 1` pins at the base, which would
-/// re-admit the condemned model forever. The stored figure is floored just
-/// over the reserve-less room instead, so a card that later frees more
-/// still tries.
-#[tokio::test]
-async fn a_memory_blind_condemnation_refuses_the_reload_on_an_unchanged_card() {
-    let profiles = profiled(670);
-    let ledger = ledger_with(24_576, VramBudget::default(), &profiles);
-    let handle = loaded(Some(670), Some(0));
-    let admission =
-        register_item_worker(&ledger, "tags/wd-vit-tagger-v3", 4, &handle).expect("registers");
-    // 981 MiB of reserve-less room, 670 of it this model's: the capped
-    // reserve withholds more than the 311 left, so every window is blind.
-    push_memory(&handle, 311, 0);
-    ledger.ingest_all_for_test();
-    let verdict = oom_at_floor(&admission, u64::MAX, |token| {
-        assert_eq!(token.grant().mb, 0, "memory-blind: no room priced");
-    })
-    .expect("condemned");
-    assert_eq!(
-        verdict.needs_mb, 982,
-        "the reserve-less room and one more, not the base plus nothing"
-    );
-    drop(admission);
-    stub_free(&ledger, GPU, 24_576, 981);
-    let Err(refusal) = ledger
-        .reserve_load("tags/wd-vit-tagger-v3", item_cost(4), GPU, None)
-        .await
-    else {
-        panic!("the unchanged card re-admits the condemned model");
-    };
-    assert_eq!((refusal.needs_mb, refusal.room_mb), (982, 981));
-    // A neighbour loads and its readings show the card with 1 500 MiB.
-    let (_neighbour_handle, _neighbour) = resident(&ledger, "g/neighbour", 0, 1_500);
-    assert!(
-        ledger
-            .reserve_load("tags/wd-vit-tagger-v3", item_cost(4), GPU, None)
-            .await
-            .is_ok(),
-        "a card that freed more than the stored figure tries again"
-    );
-}
-
-/// A card the model truly cannot run one item on converges on a refusal,
-/// and each condemnation raises the remembered figure by the room the
-/// failing window had, bounded by the price of one item
-/// ([`PRE_FIT_ONE_UNIT_BASE_DIVISOR`]) rather than the whole base.
-#[tokio::test]
-async fn the_remembered_working_set_climbs_until_it_refuses() {
-    let ledger = ledger(32_607, no_margin());
-    let bound = 31_150 + 31_150 / PRE_FIT_ONE_UNIT_BASE_DIVISOR + 1;
-    let (_handle, admission) = resident(&ledger, "clip/qwen3-vl-embedding-8b", 31_150, 456);
-    let first = oom_at_floor(&admission, 1, |token| {
-        assert_eq!(token.grant().unit_budget, 1, "one item in hand");
-    })
-    .expect("condemned: 305 MiB does not run an item of it");
-    assert_eq!(first.needs_mb, 31_607);
-    assert!(first.needs_mb <= bound, "bounded: {}", first.needs_mb);
-    drop(admission);
-    stub_free(&ledger, GPU, 32_607, 32_607);
-    // Cycle two: the card has more room than the figure that condemned it,
-    // so the reload is admitted. An unchanged card would refuse it.
-    let reservation = ledger
-        .reserve_load("clip/qwen3-vl-embedding-8b", item_cost(4), GPU, None)
-        .await
-        .expect("not refused: the working set is under the emptied card")
-        .expect("a known GPU charges the load");
-    drop(reservation);
-    let (handle, admission) = resident(&ledger, "clip/qwen3-vl-embedding-8b", 31_150, 3_000);
-    let second = oom_at_floor(&admission, 1, |_| {}).expect("condemned again, on a roomier card");
-    assert!(
-        second.needs_mb > first.needs_mb && second.needs_mb <= bound,
-        "the climb is one item's price per cycle, not one base: {} then {}",
-        first.needs_mb,
-        second.needs_mb
-    );
-    drop(admission);
-    push_memory(&handle, 32_607, 0);
-    ledger.ingest_all_for_test();
-    let Err(refusal) = ledger
-        .reserve_load("clip/qwen3-vl-embedding-8b", item_cost(4), GPU, None)
-        .await
-    else {
-        panic!("the climbed working set finally refuses the reload");
-    };
-    assert_eq!(refusal.needs_mb, second.needs_mb);
-    assert_eq!(refusal.room_mb, 32_607, "the whole empty card");
+    stub_free(&ledger, GPU, 10_000, 10_000);
+    let load = || ledger.reserve_load("g/big", item_cost(4), GPU, None);
+    let refusal = load().await.err().expect("temporarily refused");
+    assert_eq!(refusal.failures, OOM_WINDOWS_AT_FLOOR);
+    ledger.age_death_verdicts_for_test(DEATH_VERDICT_LAPSE);
+    assert!(load().await.is_ok());
 }
 
 /// Pre-fit, one item is priced at a lower bound, not at the whole base: a
@@ -573,10 +456,9 @@ fn a_pre_fit_one_item_oom_with_room_under_the_base_condemns_nothing() {
     }
 }
 
-/// A clean window clears a condemnation; a load coming up does not, since
-/// the condemnation already granted that the weights fit.
+/// A clean window clears a condemnation.
 #[tokio::test]
-async fn a_clean_window_clears_the_remembered_working_set() {
+async fn a_clean_window_clears_a_condemnation() {
     let ledger = ledger(10_000, no_margin());
     let (handle, admission) = resident(&ledger, "g/big", 9_900, 0);
     oom_at_floor(&admission, u64::MAX, |_| {}).expect("condemned");

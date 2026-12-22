@@ -1333,72 +1333,6 @@ def _input_size(entry: Any) -> int:
     return _text_bytes(file if file is not None else getattr(entry, "data", None))
 
 
-def _input_slots(
-    instance: Any,
-    inputs: Sequence[Any],
-    unit: str,
-    units: list[int],
-    limit: int | None,
-) -> tuple[list[int], list[int], list[Any]]:
-    """One input may exceed the packing target. A fitted per-input limit
-    instead describes what fits alone. Keep each refusal in its original
-    output slot and leave it out of the measured work. A token price is
-    raised to the impl's processed length where it reports one."""
-    outputs: list[Any] = [None] * len(inputs)
-    on_mac = memory.device_kind() == "mps"
-    if unit == "token":
-        units = _processed_token_units(instance, inputs, units)
-    pending = []
-    for index, price in enumerate(units):
-        if limit is not None and price > limit:
-            where, advice = (
-                ("memory on this Mac", "Close other applications or check the GPU-MPS limit")
-                if on_mac
-                else ("host RAM", "Close other applications")
-            )
-            outputs[index] = {
-                "__error__": {
-                    "class": "transient",
-                    "message": (
-                        f"This input is too large for the available {where}. "
-                        f"Estimated size in {unit}s is {price:,}, with room for {limit:,}. "
-                        f"{advice} and retry."
-                    ),
-                }
-            }
-        else:
-            pending.append(index)
-    return units, pending, outputs
-
-
-def run_unbatched_window(
-    instance: Any, inputs: Sequence[Any], grant: dict[str, Any]
-) -> dict[str, Any]:
-    """With batching disabled, pass all eligible inputs to one predict call.
-    The per-input memory limit still applies, even without a packing budget.
-    """
-    limit = grant.get("max_input_units")
-    if limit is None:
-        return run_grantless_window(instance, inputs)
-    unit = str(grant.get("unit") or "item")
-    prices = price_inputs(
-        inputs, unit,
-        resolve_canvas_pixels(grant, instance, unit),
-        resolve_max_tokens(grant, instance, unit),
-        grant.get("tile_grid"),
-    )
-    _, pending, outputs = _input_slots(instance, inputs, unit, prices, limit)
-    if not pending:
-        return {"outputs": outputs, "measurements": []}
-    if len(pending) == len(inputs):
-        return run_grantless_window(instance, inputs)
-    payload = run_grantless_window(instance, [inputs[i] for i in pending])
-    for index, result in zip(pending, payload["outputs"], strict=True):
-        outputs[index] = result
-    payload["outputs"] = outputs
-    return payload
-
-
 def run_grantless_window(instance: Any, inputs: Sequence[Any]) -> dict[str, Any]:
     """The grantless path: the whole window in one GPU batch. The `finally`
     stops the batch's peak sampler if `predict` raises.
@@ -1836,8 +1770,10 @@ def run_window(
     if shapes is None and callable(getattr(instance, MAX_BATCH_ATTR, None)):
         shapes = _shape_readings(inputs)
 
-    limit = grant.get("max_input_units")
-    units, pending, outputs = _input_slots(instance, inputs, unit, units, limit)
+    if unit == "token":
+        units = _processed_token_units(instance, inputs, units)
+    pending = list(range(len(inputs)))
+    outputs: list[Any] = [None] * len(inputs)
     measurements: list[dict[str, Any]] = []
     announce = grant.get("batch_starts") is True
     previous_sample: dict[str, Any] | None = None
@@ -1904,9 +1840,7 @@ def run_window(
         # when every neighbour is padded to the same length.
         remaining_units = [units[index] for index in pending]
         remaining_raw = [raw_units[index] for index in pending]
-        target = min(live.units, limit) if limit is not None else live.units
-        if unit_cap is not None:
-            target = min(target, unit_cap)
+        target = live.units if unit_cap is None else min(live.units, unit_cap)
         plan = plan_batches(
             remaining_units,
             aggregation,

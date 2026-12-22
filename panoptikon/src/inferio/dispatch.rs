@@ -1138,30 +1138,10 @@ async fn run_batch(
                 || window.iter().all(|queued| queued.request.reply.is_closed())
         };
         match token.wait_for_room(cancelled).await {
-            Ok(token) => Some(token),
-            Err(_)
-                if ctx
-                    .stats
-                    .stopping
-                    .load(std::sync::atomic::Ordering::Acquire) =>
-            {
+            Some(token) => Some(token),
+            // Cancelled, stopping, or the replica is already retired.
+            None => {
                 refuse_unloaded(window.into_iter().map(|q| q.request), &ctx.inference_id);
-                return (replica, BatchOutcome::Continue);
-            }
-            Err(message) => {
-                use super::slot_error::{SlotError, SlotErrorClass};
-                // The worker is healthy. Preserve slot order and let
-                // callers retry once the host has room again.
-                for queued in window {
-                    let request = queued.request;
-                    if !request.reply.is_closed() {
-                        let error = WorkerOutput::Error(SlotError {
-                            class: SlotErrorClass::Transient,
-                            message: message.to_owned(),
-                        });
-                        let _ = request.reply.send(Ok(vec![error; request.inputs.len()]));
-                    }
-                }
                 return (replica, BatchOutcome::Continue);
             }
         }
@@ -1242,23 +1222,6 @@ async fn run_batch(
         _ => outcome,
     };
     (replica, outcome)
-}
-
-/// Only a window with a per-input ceiling can refuse a whole window
-/// before running a batch. The ledger also checks for actual measurements.
-fn output_outcome(grant: Option<&Grant>, outputs: &[WorkerOutput]) -> WindowOutcome {
-    use super::slot_error::SlotErrorClass;
-
-    if grant.is_some_and(|grant| grant.max_input_units.is_some())
-        && !outputs.is_empty()
-        && outputs.iter().all(|slot| {
-            matches!(slot, WorkerOutput::Error(err) if err.class == SlotErrorClass::Transient)
-        })
-    {
-        WindowOutcome::AllTransient
-    } else {
-        WindowOutcome::Responded { oom: None }
-    }
 }
 
 type HeldReply = (
@@ -1358,13 +1321,16 @@ async fn run_window(
 
     match predict_chunked(inference_id, worker, &combined, grant, fit, item_bound).await {
         Ok(outputs) => {
-            let outcome = output_outcome(grant, &outputs);
             let held = window
                 .into_iter()
                 .zip(split_window_outputs(outputs, &counts))
                 .map(|(request, slice)| (request.reply, slice))
                 .collect();
-            (BatchOutcome::Continue, outcome, HeldReplies(held))
+            (
+                BatchOutcome::Continue,
+                WindowOutcome::Responded { oom: None },
+                HeldReplies(held),
+            )
         }
         Err(err) if exhausted_mps(&err, grant) => retire_mps(window.into_iter().zip(counts)),
         Err(err) if err.downcast_ref::<WorkerError>().is_some() => {
@@ -1508,9 +1474,12 @@ async fn run_single_held(
     .await
     {
         Ok(outputs) => {
-            let outcome = output_outcome(grant, &outputs);
             let held = HeldReplies(vec![(request.reply, outputs)]);
-            (BatchOutcome::Continue, outcome, held)
+            (
+                BatchOutcome::Continue,
+                WindowOutcome::Responded { oom: None },
+                held,
+            )
         }
         Err(err) if exhausted_mps(&err, grant) => {
             let count = request.inputs.len();
@@ -1778,7 +1747,6 @@ mod tests {
     fn test_grant(unit_budget: u64, squeezed: bool) -> Grant {
         Grant {
             unit_budget,
-            max_input_units: None,
             mb: 512,
             unit: CostUnit::Item,
             aggregation: CostAggregation::Count,
@@ -2983,9 +2951,9 @@ mod tests {
         ledger.record_free_for_test(super::super::cpu::DEVICE_KEY, 0);
         let (request, answer) = lone_request();
         tx.send(DispatchMsg::Predict(request)).expect("queued");
-        let refused = answer.await.expect("reply").expect("transient slots");
-        assert!(matches!(refused.as_slice(), [WorkerOutput::Error(_)]));
-        assert_eq!(last_dispatch(), (2, 2), "a refusal never reached Python");
+        let outputs = answer.await.expect("replied").expect("succeeded");
+        assert_eq!(batch_sizes(&outputs), [1], "it runs with no RAM to spare");
+        assert_eq!(last_dispatch(), (1, 1));
         tx.send(DispatchMsg::Shutdown).expect("shutdown");
         dispatcher.await.expect("dispatcher exits");
     }
@@ -3443,53 +3411,6 @@ mod tests {
         )
     }
 
-    /// The worker can skip a whole window at the input ceiling. It can
-    /// also run just the eligible neighbours in a merged window. Only a
-    /// complete refusal is a candidate for skipping settlement.
-    #[tokio::test]
-    async fn input_limit_refusals_are_distinct_from_mixed_and_grantless_windows() {
-        let mut worker = echo_worker().await;
-        let grant = Grant {
-            unit: CostUnit::Token,
-            aggregation: CostAggregation::MaxTimesCount,
-            max_input_units: Some(10),
-            ..test_grant(10, false)
-        };
-        let text = cost(grant.unit, Some(grant.aggregation));
-        for (one, mixed) in [(true, false), (false, false), (false, true)] {
-            let (mut first, first_answer) = lone_request();
-            first.inputs = vec![json_input(json!("a".repeat(44)))];
-            let mut window = vec![enqueue(first, &text)];
-            let (mut second, second_answer) = lone_request();
-            if !one {
-                if !mixed {
-                    second.inputs = vec![json_input(json!("b".repeat(48)))];
-                }
-                window.push(enqueue(second, &text));
-            }
-            let (_, outcome) =
-                run_batch_inner("test/echo", &mut worker, window, Some(&grant), None, None).await;
-            let outputs = first_answer.await.unwrap().unwrap();
-            assert!(matches!(outputs.as_slice(), [WorkerOutput::Error(_)]));
-            if !one {
-                let outputs = second_answer.await.unwrap().unwrap();
-                assert_eq!(matches!(outputs.as_slice(), [WorkerOutput::Json(_)]), mixed);
-            }
-            if mixed {
-                assert_eq!(outcome, WindowOutcome::Responded { oom: None });
-            } else {
-                assert_eq!(outcome, WindowOutcome::AllTransient);
-            }
-        }
-        let (request, answer) = lone_request();
-        let (_, outcome) = run_single("test/echo", &mut worker, request, None, None, None).await;
-        assert_eq!(outcome, WindowOutcome::Responded { oom: None });
-        assert!(matches!(
-            answer.await.unwrap().unwrap().as_slice(),
-            [WorkerOutput::Json(_)]
-        ));
-    }
-
     #[tokio::test]
     async fn a_window_spawned_before_shutdown_cannot_start_a_predict_afterwards() {
         let cost = item_cost(8);
@@ -3515,11 +3436,11 @@ mod tests {
         replica.worker.shutdown().await.unwrap();
     }
 
-    /// A memory refusal affects only this window. Each input gets a
-    /// transient slot and the same subprocess can answer a later request.
+    /// With no RAM above the reserve the window still runs, its inputs one
+    /// at a time, and every request gets its outputs.
     #[tokio::test]
-    async fn a_window_without_host_ram_returns_transient_slots_and_keeps_the_worker() {
-        use super::super::{cpu, gpu::GpuInventory, slot_error::SlotErrorClass};
+    async fn a_window_without_host_ram_runs_one_input_at_a_time() {
+        use super::super::{cpu, gpu::GpuInventory};
 
         let worker = echo_worker().await;
         let telemetry = worker.telemetry();
@@ -3541,6 +3462,7 @@ mod tests {
             .register_worker("test/echo", cost, &telemetry, Some(cpu::DEVICE_KEY))
             .expect("admitted");
         let grant = admission.request_grant(3, None, 2, 0).unwrap();
+        assert_eq!((grant.grant().unit_budget, grant.grant().mb), (1, 0));
         let replica = Replica::new(worker, Some(admission), None);
         let (mut first, first_answer) = lone_request();
         first.inputs.push(json_input(json!(2)));
@@ -3554,27 +3476,17 @@ mod tests {
             shape: WindowShape::default(),
         };
         let ctx = dispatcher_ctx(cost, Arc::default());
-        let (mut replica, outcome) = run_batch(&ctx, replica, window, plan).await;
+        let (_replica, outcome) = run_batch(&ctx, replica, window, plan).await;
         assert!(matches!(outcome, BatchOutcome::Continue));
-        assert_eq!(ctx.stats.last_grant_units.load(Relaxed), 0);
-        assert_eq!(ctx.stats.last_window_items.load(Relaxed), 0);
         for (answer, count) in [(first_answer, 2), (second_answer, 1)] {
             let outputs = answer.await.unwrap().unwrap();
             assert_eq!(outputs.len(), count);
-            for slot in outputs {
-                let WorkerOutput::Error(error) = slot else {
-                    panic!("ran without RAM")
-                };
-                assert_eq!(error.class, SlotErrorClass::Transient);
-                assert!(error.message.contains("host RAM"));
-            }
+            assert!(
+                outputs
+                    .iter()
+                    .all(|slot| matches!(slot, WorkerOutput::Json(_)))
+            );
         }
-        let (request, answer) = lone_request();
-        run_single("test/echo", &mut replica.worker, request, None, None, None).await;
-        assert!(matches!(
-            answer.await.unwrap().unwrap().as_slice(),
-            [WorkerOutput::Json(_)]
-        ));
     }
 
     /// A request future dropped mid-flight desynchronizes the stream and the

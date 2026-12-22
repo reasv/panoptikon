@@ -306,10 +306,10 @@ Behavior (important)
   worker may report verified CUDA residency through `nvml_process` with
   zero seed and budget. Keep it visible to other replicas without a grant.
 - While a competing booking blocks even one unit, retry after 10, 25, 50,
-  100 and 200 ms without holding host or device reservations. Distinguish
-  the final GPU attempt from a host RAM refusal. Six consecutive failures
-  at the minimum under contention trigger a temporary refusal. Only an
-  uncontended size verdict can condemn the model on that device.
+  100 and 200 ms without holding host or device reservations, then run one
+  input anyway. With no competing window, run it at once. Never fail an input
+  or a load on a memory estimate. Six consecutive failures at the minimum
+  under contention, three otherwise, trigger a temporary refusal.
 - The temporary per-device refusal after repeated worker deaths or single-item
   host allocation failures uses the manager's bounded `cooldown_max`. Carry
   that duration into both errors. It applies independently of the exponential
@@ -410,8 +410,9 @@ Behavior (important)
     estimate: a batch then never costs fewer units than in stored byte-unit
     fits (design doc, after "text epoch 5"). Pricing the same peak at a
     smaller number of units can make the next identical input look too
-    expensive. Impls without the method
-    keep the byte estimate. On the host reserve for a dense single input
+    expensive. Sentence-transformers models count the same way, once per
+    window, and reuse the count in `predict`. Impls without the method keep
+    the byte estimate. On the host reserve for a dense single input
     up to the configured token cap on every device. Keep the byte-based
     window target. Qwen3-VL wraps `process` in `run_with_oom_retry`
     off Metal only.
@@ -432,15 +433,10 @@ Behavior (important)
     Lower the recovery bound only for a full window at the bound (or the
     smaller size asked) that began paging. Count pool regrowth after a release.
   - On MPS derive the profile key from the Apple chip name before load.
-    Check a known weight footprint against live headroom, including
-    concurrent loads. Reject a shortfall before spawning. Preserve the
-    capacity test for condemned models and the fallback for unknown sizes.
+    Refuse a known weight footprint only above the machine's capacity, never
+    for what other apps hold: macOS can page those out.
     The bundled M3 Qwen rows include separate image and text fits for
     both sizes measured with sliced attention. Keep the four IDs separate.
-    For token and pixel models with a Metal fit, `max_input_units` is
-    the limit for one input at the entire available room. Return a
-    transient slot for an input above it. Keep valid neighbours and
-    exclude refused inputs from measurements.
     Extraction commits a whole item's outputs together. A transient slot
     leaves that item eligible for retry. Keep the specific reason in
     `job_failures`. The UI shows those rows under Failed Files → Job Errors,

@@ -523,13 +523,11 @@ Notes:
   both charge the area of the tiles that the processor will produce,
   including a thumbnail for a split image when enabled. Nemotron epoch 3
   uses this rule because a 640×480 input can fill the entire 1.84 MP grid.
-  The grant carries the same grid to the worker for packing and checking
-  the individual input limit. A mismatch would put the window bound and
-  the batches inside it in different units. With `enable_batching = false`,
-  the worker still checks a granted `max_input_units` before sending all
-  eligible items through one predict call. The three shipped `easyocr_*`
-  ids have a flat memory cost in this mode and declare `none`. The C7
-  registry keeps the `pixel` declaration for the batched acceptance test.
+  The grant carries the same grid to the worker for packing. A mismatch
+  would put the window bound and the batches inside it in different units.
+  The three shipped `easyocr_*` ids run with `enable_batching = false`, have
+  a flat memory cost in this mode and declare `none`. The C7 registry keeps
+  the `pixel` declaration for the batched acceptance test.
   A model whose canvas lives in a processor downloaded with the weights
   rather than in the registry is covered by a documented fallback — the
   worker reads the loaded impl's own `max_pixels`/`canvas_pixels` attribute,
@@ -826,12 +824,12 @@ therefore differs from a GPU in six ways.
   nothing else uses. With a cap configured, the limit is the smaller of the
   cap and what is left after the reserve. A load is refused against all of
   RAM less the floor (at most the cap), not against the free reading. A
-  window whose room cannot pay for one unit gets no grant. It waits in its
-  dispatcher task, outside the ledger lock, and is re-priced after 10, 25,
-  50, 100 and 200 ms while other replicas settle. If one unit still does not
-  fit, each of its inputs gets a `transient` error. That is no worker death
-  and no calibration change, and the caller can retry later. A caller that
-  goes away releases the pending demand.
+  window whose room cannot pay for one unit runs one input anyway: its price
+  can be wrong, and nothing else would ever run it. Only while another
+  replica's window holds host RAM does it wait first, in its dispatcher task,
+  outside the ledger lock. It is re-priced after 10, 25, 50, 100 and 200 ms,
+  the last time with the one-input floor. A caller that goes away releases the
+  pending demand.
 - **The worker keeps the same reserve.** The grant carries it
   (`ram_reserve_mb`) and the worker's per-batch clamp spends
   `free − reserve + pool`. Without it the clamp would size the batch to all
@@ -881,7 +879,9 @@ therefore differs from a GPU in six ways.
   The shape ceiling and Mac pressure cap remain independent bounds.
 - **Crash loops.** An ordinary crash changes no memory estimate. Three
   fatal windows on a model and device without a clean response trigger
-  a five-minute refusal, even across reloads or different batch sizes.
+  a five-minute refusal, even across reloads or different batch sizes. A
+  death counts for five minutes after the one before it, so an input that
+  kills the worker in every daily run never adds up to a crash loop.
   Aborted windows leave the count unchanged. A clean window clears it.
   Refusal after a crash carries no claim about the model's memory needs.
 
@@ -926,9 +926,11 @@ booked centrally on the CPU device. It is never a throughput signal.
   in the same critical section as the GPU reservation: the expected GPU base
   plus 1536 MiB, or 3072 MiB without a positive base, or the highest load
   RSS this process saw for that model and GPU when that is larger. Another
-  load or a concurrent window sees the reduced room. A refused, failed or
-  cancelled load leaves no reservation. If a claimed warm worker may account
-  for the shortage, reap it and remeasure once before refusing. A numeric
+  load or a concurrent window sees the reduced room. These figures never
+  refuse a load. The booking is capped at the RAM left above the reserve, and
+  a shortage is only logged: the flat 3072 MiB exceeds what the smallest
+  models use, and weights read from a mapped file need not stay in RAM. A
+  failed or cancelled load leaves no reservation. A numeric
   CUDA mask hides which GPU the load lands on. Host RAM is shared, so such a
   load reserves the largest estimate across the masked GPUs (profiles per
   architecture, remembered bases, observed load RSS) without assigning VRAM
@@ -1023,19 +1025,18 @@ booked centrally on the CPU device. It is never a throughput signal.
 - **Grant.** The GPU side is sized as before, then capped at
   `floor((room − fixed) / MiB per unit)`, where room is the CPU device's
   headroom plus the replica's own resident growth no booking claims. When
-  even one unit does not fit, the window waits and then fails transiently,
-  as on the CPU device (above). Replicas with pending work and no grant
-  split new host RAM. Each keeps one unit where possible, and the rest is
+  even one unit does not fit, one input still runs, as on the CPU device
+  (above). Replicas with pending work and no grant split new host RAM. Each
+  keeps one unit where possible, and the rest is
   shared in proportion to the extra MiB each needs to reach its working
   size. When not every unit fits, the first caller that can run one is
   funded and the others wait. Resident memory stays with the replica that
   holds it. A replica that holds retained growth advances at
   most to its seed or twice its largest measured or run batch, whichever is
   larger, so a stored GPU working size cannot jump on a few cheap pages.
-  Once the host cost is measured the grant also carries `max_input_units`
-  for this room (any unit but `item`), so one oversized input is refused
-  rather than run. Past `RATCHET_FACTOR` × the largest batch measured the cap
-  is `floor((room − fixed) / whole)` if that is larger, so with RAM to spare
+  An input too large for the room still runs, alone. Past `RATCHET_FACTOR` ×
+  the largest batch measured the cap is `floor((room − fixed) / whole)` if
+  that is larger, so with RAM to spare
   the batch size is unchanged and under tight RAM it can still double each
   window. The grant also tells the worker the CPU device's reserve and the
   RAM the booking needs beyond what the replica holds (`ram_reserve_mb`,
@@ -1059,8 +1060,7 @@ booked centrally on the CPU device. It is never a throughput signal.
   throughput ring (the first window is warm-up, as always) and the anchor.
   A fit borrowed from a profile is kept while all of fewer than five local
   sizes lie below the profile's anchor, so the startup cost of one-item
-  windows is not extrapolated across a wide GPU opening. A cold window is
-  admitted only while host RAM is above the reserve.
+  windows is not extrapolated across a wide GPU opening.
   So a cold load without a profile grows from the single item, each size at
   most twice the largest run and each kept only while it measures faster
   (1, 2, 2, 4, 8, …), which is where a model whose rate stops rising early
@@ -1391,20 +1391,18 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   business. When a neighbour's reservation or retained pool may be what was
   missing (other windows ran beside the failed one, or its room plus its
   peers' charges would hold one item), the count runs to twice that before
-  the replica is failed, and the refusal is the expiring kind: one based on
-  the whole GPU must not outlive the neighbour. When the worker announced a
+  the replica is failed. When the worker announced a
   single-item attempt, that item's own price is the one-item cost. Where the
-  driver spills instead of failing (WDDM's sysmem fallback),
-  a one-unit window whose batch spilled counts as such an out-of-memory window
-  does, against the same room. Unpriced (`none`) models have no admission, are
-  outside this rule and still run, with the grantless path's release and spill
+  driver spills instead of failing (WDDM's sysmem fallback), a one-unit
+  window whose batch spilled ran, slowly, and counts as no failure. Unpriced
+  (`none`) models have no admission, are outside this rule and still run,
+  with the grantless path's release and spill
   handling ("Windows display driver: the pool outgrows the card").
 
   **The pre-fit price of one item.** With no slope there is no measured
   price for one item, and both obvious stand-ins fail. The whole base
   is too high: the test becomes `room < base`, which condemns a replica with
-  tens of GB free, and the working set remembered for it (base plus that room)
-  approaches twice the base. The flat `SEED_BATCH_FLOOR_MB` (256 MiB) alone is
+  tens of GB free. The flat `SEED_BATCH_FLOOR_MB` (256 MiB) alone is
   too low for a large model: in the 5090 case above, one-item windows with a
   few hundred MiB of room, above 256 MiB, against a base of about 31 GB all
   ran out of memory, and none of them counted toward condemnation. The
@@ -1434,43 +1432,20 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   reading is missing or stale — the staleness refresh only runs from a
   grant request, which needs a resident worker, and a GPU that has never
   had one would otherwise be priced as empty however full it is.
-  An expected base over the room the card has for it — what is left over
-  other processes, the **reserve excluded**, because the reserve is a
-  batch-time margin and not a verdict on whether the weights fit (a model
-  that fits in what is free is loaded and then run on memory-blind one-item
-  grants) — is not an evict-before-load signal but a refusal: no eviction
-  makes room for it, and the load fails naming the base and the room, with
-  the load-failure cooldown keeping a job from asking again once per item.
-  Only a base the ledger *knows* refuses a load; the conservative constant is
-  a guess, and this run's own measurement outranks a profile row measured on
-  another board. Once a replica of that
-  pair has been condemned the comparand is the model's **working set** — its
-  base plus more room than the window that failed was given, floored at one
-  more than the reserve-less room that window saw — because the
-  weights fitting is not the same as the model running; that bound is measured,
-  and a later clean window of that model on that card clears it (a load that
-  succeeds does not: it proves only that the weights fit, which the
-  condemnation already granted). A **unified-memory** device judges
-  that working set against capacity. On Metal, a separate check compares
-  the known weight footprint with current headroom before starting a load.
-  This includes running workers, other loads and the RAM reserve. The
-  most recent local load takes precedence over an unambiguous profile.
-  A shortfall blocks this attempt and leaves the saved profile intact.
-  An unknown base still uses the conservative reservation. A death the
-  ledger itself called — on the card that condemned it, never another — arms
-  the same cooldown ladder as a failed load. The ladder does not escalate
-  across cycles: a load that comes up clears it, so a reload that is admitted
-  and then condemned again starts over at 2 s. What ends the cycling is the
-  refusal, and it takes **one** cycle: the figure remembered exceeds the room
-  the reload is judged on, so a card whose room has not moved refuses the very
-  next load — that cycle costing one deflation ladder, 21 windows on the 5090,
-  after which *those* failures escalate. The floor is what makes it one rather
-  than a climb: one item is priced pre-fit at a lower bound rather than the
-  whole base, and on a genuinely memory-blind grant the window's room is 0, so
-  the base plus that room never grows and would re-admit the model for ever.
-  It stays a bound and not a ceiling — a card that later frees more than the
-  remembered figure gets to try the model again. The 500 carries the refusal sentence, which is what the
-  job records as its `failure_reason`.
+  A **known** base over the room the card has for it is refused before a
+  worker starts, naming the base and the room, with the load-failure cooldown
+  keeping a job from asking again once per item: this run's measurement, else
+  an unambiguous profile row, never the conservative constant. The room is
+  what is left over other processes, or the whole device where the system can
+  page those out (unified memory, a GPU that spills to system RAM), with the
+  margin **reserve excluded**: that is a batch-time margin and says nothing
+  about whether the weights fit. A model that fits only by paging others out
+  is loaded, and then runs one item per batch until there is room.
+  A replica the ledger itself failed (three one-item failures or deaths, see
+  above) is not loaded on that card again for the load cooldown's ceiling,
+  five minutes by default. The refusal always expires: other programs may have
+  caused the failures, and no batch can run to prove otherwise while loads are
+  refused. That death arms the same cooldown ladder as a failed load.
   One wrinkle: `dtype` is in the profile key, but dtype negotiation
   (Package 1) resolves *during* the load — on the first-ever load of a
   model on a GPU the orchestrator cannot know which dtype's profile to
@@ -2070,9 +2045,7 @@ Worker, per batch within its window:
   reaches the fit), and treats an absorbed halving inside the impl as a
   negative sample. An impl whose own batching is switched off is not packed:
   it is `none`-class for calibration until re-enabled ("easyOCR stays
-  per-image", below). If a custom registry prices it anyway, its window still
-  refuses an input above the grant's per-input limit and runs the rest in
-  one call.
+  per-image", below).
 - **Reactive shrink**: grants shrink as external usage rises, but freeing
   our tensors is not enough to give memory *back* — the allocator pool
   holds it — so when the grant falls materially below the pool's
@@ -2220,8 +2193,7 @@ Worker, per batch within its window:
   on this device at half the smallest failed item count, rounded down with
   a floor of one. Without a count start at one. Twelve clean windows that
   fill this cap allow another trial under the normal budgets. The cap lives
-  in memory only. Three failures at one item use the five-minute refusal
-  for possible host kills because no amount of VRAM proves a retry safe.
+  in memory only. Three failures at one item stop the model for five minutes.
   Independent GPU negatives in the same window still count. On CPU and
   unified devices the ordinary device backoff applies directly.
 - **What counts as an out-of-memory condition at all** (host half). The host

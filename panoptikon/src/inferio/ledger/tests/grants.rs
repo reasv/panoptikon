@@ -1027,7 +1027,7 @@ async fn a_device_floor_can_wait_for_a_neighbours_unspent_grant() {
     assert_eq!(held.grant().mb, 4000);
     let waiting = window(&second);
     assert_eq!(ledger.health()[0].grants_outstanding, 1);
-    assert!(waiting.wait_for_room(|| true).await.is_err());
+    assert!(waiting.wait_for_room(|| true).await.is_none());
     assert_eq!(
         ledger.lock().workers[&second.worker_id()].pending_requests,
         0

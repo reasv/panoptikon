@@ -377,8 +377,7 @@ Single synthetic device:
   the worker's `ram` source to `mac_available_bytes`), so CPU replicas follow
   the same rule; their batches have no pool to reuse and run at one unit
   while the Mac pages. Linux and Windows readings are unchanged. A
-  unified device checks a condemned working set against capacity. The Mac
-  also checks known Metal weights against current RAM headroom before load.
+  load is refused only against the machine's whole capacity.
   A load that starts above normal logs one WARN per model and
   device per episode (until a reading at normal), naming the level and what
   it does. A zero from paging suppresses the VRAM-headroom WARN until

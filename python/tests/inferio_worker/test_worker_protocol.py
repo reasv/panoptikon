@@ -650,34 +650,6 @@ def test_an_impl_with_batching_off_ignores_the_grant(
     assert worker.wait() == 0
 
 
-def test_batching_off_keeps_the_per_input_memory_limit(worker: WorkerProcess) -> None:
-    """A custom priced impl can choose how to batch without opting oversized
-    inputs back in. Only the two accepted slots reach its single call."""
-    bring_up(worker, impl_class="nobatching_test")
-    grant = {
-        "unit": "token", "aggregation": "max-times-count",
-        "unit_budget": 1, "max_input_units": 100,
-    }
-    inputs = [{"data": "x" * size, "file": None} for size in (400, 404, 8)]
-    worker.send({"type": "predict", "id": 4, "inputs": inputs, "grant": grant})
-    resp = worker.recv()
-    assert resp["type"] == "ok", resp
-    first, refused, last = resp["outputs"]
-    assert first == last == {"batch": 2}
-    assert refused["__error__"]["class"] == "transient"
-    assert "101, with room for 100" in refused["__error__"]["message"]
-    measurement, = resp["measurements"]
-    assert measurement["items"] == 2 and "units" not in measurement
-
-    worker.send({"type": "predict", "id": 5, "inputs": inputs[1:2], "grant": grant})
-    resp = worker.recv()
-    assert resp["type"] == "ok" and resp["outputs"] == [refused]
-    assert resp["measurements"] == []
-    worker.send({"type": "unload", "id": 6})
-    assert worker.recv()["type"] == "ok"
-    assert worker.wait() == 0
-
-
 MEMORY_SAMPLE_KEYS = (
     "free_mb", "total_mb", "free_source", "reserved_mb", "allocated_mb",
 )

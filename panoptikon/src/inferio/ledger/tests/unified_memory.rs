@@ -33,9 +33,8 @@ fn exhausted_metal_workers_back_off_across_reloads_without_a_permanent_refusal()
     let verdict = window(exhausted)
         .2
         .expect("bound consecutive cold failures");
-    assert!(verdict.refusal_duration.is_some());
+    assert_eq!(verdict.refusal_duration, DEATH_VERDICT_LAPSE);
     assert!(ledger.was_condemned("g/a", MPS_GPU));
-    assert!(ledger.lock().remembered_working_sets.is_empty());
 }
 
 /// The unified-memory total is adopted from the first worker, unmoved by an
@@ -3194,7 +3193,7 @@ fn old_metal_profiles_with_missed_peaks_cannot_start_at_the_stored_size() {
 }
 
 #[test]
-fn the_metal_single_input_limit_uses_fitted_room_instead_of_the_packing_target() {
+fn a_metal_text_grant_covers_dense_text() {
     let ledger = mps_ledger();
     let handle = loaded_mps(Some(MAC_TOTAL_MB));
     let cost = CostDimension {
@@ -3207,21 +3206,9 @@ fn the_metal_single_input_limit_uses_fitted_room_instead_of_the_packing_target()
         .register_worker("g/text", cost, &handle, None)
         .unwrap();
     push_ram(&handle, MAC_TOTAL_MB, 90_000, 0, 0);
-    let limit = || {
-        admission
-            .request_grant(1, None, 1, 0)
-            .unwrap()
-            .grant()
-            .max_input_units
-    };
-    assert_eq!(limit(), None, "no fit yet");
     for units in [4, 8, 16, 32] {
         measured_window(&handle, &admission, units);
     }
-    assert!(
-        limit().unwrap() > 32,
-        "a small request can still fit a large input"
-    );
     // At 56 estimated tokens, a string of digits plus its prompt may
     // occupy all 256 positions. Its reservation must cover that case.
     let booked = |largest| {
@@ -3241,8 +3228,6 @@ fn the_metal_single_input_limit_uses_fitted_room_instead_of_the_packing_target()
     };
     assert_eq!(booked(56), booked(256));
     assert!(booked(56).1 > booked(1).1);
-    push_ram(&handle, MAC_TOTAL_MB, 0, 0, 0);
-    assert_eq!(limit(), Some(0));
 }
 
 /// Five samples. A smaller tail confirms the margin without fitting a slope.

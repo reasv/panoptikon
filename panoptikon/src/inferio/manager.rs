@@ -1850,27 +1850,14 @@ impl ModelManager {
         // Failed and cancelled loads release their guards on drop.
         let mut load_reservations: Vec<Option<LoadReservation>> = Vec::with_capacity(replica_count);
         for key in &device_keys {
-            let reserve = || async {
-                match key {
-                    Some(gpu) => {
-                        self.ledger
-                            .reserve_load(inference_id, cost, gpu, None)
-                            .await
-                    }
-                    None => self.ledger.reserve_masked_load(inference_id, cost),
+            let reservation = match key {
+                Some(gpu) => {
+                    self.ledger
+                        .reserve_load(inference_id, cost, gpu, None)
+                        .await
                 }
+                None => Ok(self.ledger.reserve_masked_load(inference_id, cost)),
             };
-            let mut reservation = reserve().await;
-            if reservation.as_ref().is_err_and(|failure| failure.host_ram)
-                && let Some(warm) = claimed.take()
-            {
-                // The live RAM reading already includes the parked worker.
-                // Reap it and remeasure before refusing the full cold footprint.
-                // A failed configure can also require a fresh process, so a
-                // speculative discount for its imports would be unsafe.
-                warm.kill().await;
-                reservation = reserve().await;
-            }
             match reservation {
                 Ok(reservation) => load_reservations.push(reservation),
                 // Arms the cooldown although no worker was spawned.
@@ -3621,11 +3608,11 @@ metadata.cost.seed_units = 1000000
         manager.shutdown().await;
     }
 
-    /// One cold replica fits, but the second shares the same host. Refusal
-    /// must unwind the earlier pair of claims before a later retry.
+    /// Host RAM for one cold replica by the estimate, but not for the second:
+    /// both load, and no claim outlives the loads.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn second_cold_replica_refusal_releases_both_devices_and_host() {
+    async fn low_host_ram_does_not_stop_a_second_replica_from_loading() {
         let dir = tempfile::tempdir().unwrap();
         let roots = crate::inferio::cpu::MemRoots {
             meminfo: dir.path().join("meminfo"),
@@ -3633,30 +3620,20 @@ metadata.cost.seed_units = 1000000
         };
         // 6 GiB available on a 16 GiB host, with 2 GiB reserved for the OS.
         fs::write(&roots.meminfo, "MemAvailable: 6291456 kB\n").unwrap();
-        // A numeric CUDA mask leaves the cards unknown until the load
-        // reply. Each reservation still checks the candidate architecture
-        // for its host charge. Neither lookup admits an unknown card.
+        // A numeric CUDA mask leaves the cards unknown until the load reply.
         let masked = GpuInventory::masked(test_gpus().gpus().unwrap().to_vec());
-        for (gpus, devices) in [(rocm_test_gpus(), 3), (masked, 1)] {
-            let profiles = Arc::new(RecordingProfiles::default());
+        for gpus in [rocm_test_gpus(), masked] {
             let setup = test_manager_with(ManagerOpts {
                 gpus: gpus.with_cpu(16 * 1024, roots.clone()),
-                calibration: Some(profiles.clone()),
+                calibration: Some(Arc::new(RecordingProfiles::default())),
                 ..Default::default()
             });
             let manager = &setup.manager;
-            let err = load(manager, "device/test", "k", -1)
+            load(manager, "device/test", "k", -1)
                 .await
-                .expect_err("the second replica cannot fit");
-            let reason = format!("{err:#}");
-            assert!(
-                reason.contains("host RAM") && reason.contains("1024"),
-                "{reason}"
-            );
-            assert_eq!(profiles.reservation_gpus.lock().unwrap().len(), 2);
+                .expect("both replicas load");
             let health = manager.health();
-            assert_eq!(health.model_count, 0);
-            assert_eq!(health.vram.len(), devices);
+            assert_eq!(health.model_count, 1);
             assert!(health.vram.iter().all(|gpu| gpu.load_reservations_mb == 0));
             manager.shutdown().await;
         }
@@ -4184,7 +4161,7 @@ metadata.cost.seed_units = 1000000
                 .await
                 .expect("replicas pinned to their cards");
             let generation = manager.loaded_generation(id).expect("loaded");
-            manager.ledger.condemn_for_test(id, "GPU-0000", 40_000);
+            manager.ledger.condemn_for_test(id, "GPU-0000");
 
             let die = || {
                 let manager = manager.clone();
@@ -4356,7 +4333,7 @@ metadata.cost.seed_units = 1000000
         // A different card entirely.
         manager
             .ledger
-            .condemn_for_test("dieledger/test", "GPU-3333", 40_000);
+            .condemn_for_test("dieledger/test", "GPU-3333");
 
         predict_one(
             &manager,

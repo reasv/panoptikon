@@ -1282,8 +1282,7 @@ async fn a_neighbours_persistent_claim_can_only_cause_a_temporary_refusal() {
     }
     let verdict = verdict.expect("bounded retries");
     assert_eq!(verdict.windows, 2 * OOM_WINDOWS_AT_FLOOR);
-    assert_eq!(verdict.refusal_duration, Some(DEATH_VERDICT_LAPSE));
-    assert_eq!(verdict.needs_mb, 0);
+    assert_eq!(verdict.refusal_duration, DEATH_VERDICT_LAPSE);
     drop(s);
     let load = || ledger.reserve_load("g/hungry", item_cost(4), GPU, None);
     let refusal = load().await.err().expect("temporarily refused");

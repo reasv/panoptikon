@@ -557,10 +557,8 @@ otherwise. Cancellation waits for the running tasks to stop and for
 pending output writes before the next job starts. If the job already
 finished, a late cancellation keeps its actual outcome.
 
-When host RAM cannot hold an input for a short while (Auto rechecks over
-about 0.4 s), that input gets a transient refusal instead of risking the
-process: its file stays owed, and Job Errors show the reason. Free memory
-and rerun.
+When host RAM is short, Auto runs one input at a time rather than failing
+them. While another model's batch holds the RAM, it waits up to 0.4 s first.
 
 If an extraction task panics, the job lets other items finish and reports
 failure. Check the server logs and rerun the job for unfinished items.
@@ -736,24 +734,16 @@ Free memory or check the GPU-MPS limit before retrying.
 On Apple Silicon, Auto leaves extra room for Metal's memory pool from
 the first batch. It uses measured memory for repeats and leaves extra
 room again when trying a larger batch, since the driver can reserve
-memory in large steps. When Auto knows how much memory a model needs
-to load, it checks that amount against the current Mac memory budget
-before starting the worker. If there is too little room, close other
-apps or check the GPU-MPS limit and retry. A first load without a
-matching profile still uses an estimate. M3 Macs include measured load
+memory in large steps. Before starting a worker, Auto checks a model's known
+size only against the whole Mac: it refuses one that could never fit, not
+one that other apps leave too little room for now. M3 Macs include measured
+load
 sizes for the 2B and 8B Qwen3-VL embedding models. On Metal, those models
 compute large attention matrices in smaller pieces. This can take more
 time on long texts but keeps the full context. For text alone, the
 worker pads similar token counts to a common size. This reduces the
-memory macOS retains as text lengths vary.
-When Auto can estimate the memory cost of a text or image on Metal,
-it skips an input that would be too large even on its own. Other inputs
-can still run. If a file needs several inputs, a transient refusal leaves
-the whole file eligible for the next run. See **Failed Files → Job Errors**
-for the model, file and reason. Free memory or check the GPU-MPS limit
-before retrying. M3 Macs include initial
-text and image estimates for both sizes. For other models Auto may
-need to run several inputs before it can make this check.
+memory macOS retains as text lengths vary. M3 Macs include initial text and
+image estimates for both sizes.
 
 Host RAM is budgeted more carefully than VRAM, because running out of it
 kills a process instead of failing an allocation. The `CPU` device, and on a
@@ -884,17 +874,15 @@ for that model and device, or 3,072 MiB total without a positive measurement
 or profile. A higher resident memory reading from a previous load in this
 session takes precedence.
 
-These estimates can turn away small models on tight hosts and can miss the
-peak of a large load. If the estimate exceeds available RAM after other
-reservations, Panoptikon reports the estimated need and remaining room.
-Free system memory before retrying.
+These estimates only reserve memory. If less is free, Panoptikon logs a
+warning and loads the model anyway.
 
 If an inference worker crashes, queued requests can run on a fresh set of
 workers. Other workers have up to the configured unload grace period to
 finish their current batches. A possible system memory kill triggers
 immediate teardown instead. Three consecutive fatal predictions for the
-same model and device pause further loads, including for models without
-automatic sizing. The pause lasts for
+same model and device, each within five minutes of the last, pause further
+loads, including for models without automatic sizing. The pause lasts for
 `[inference_local].load_failure_cooldown_max_secs` (five minutes by default).
 Setting this maximum to zero removes that pause.
 
@@ -1044,8 +1032,8 @@ model there.
 
 If another worker holds the space needed for a single item, the dispatcher
 can wait briefly without reserving more memory. It may still attempt that
-item on the GPU. The separate host RAM check can refuse it. After six
-consecutive failures at the minimum batch size under device contention,
+item. After six consecutive failures at the minimum batch size under device
+contention,
 the server temporarily stops trying that model on that device. The pause
 uses `load_failure_cooldown_max_secs`. Once the other workload finishes,
 that contention alone cannot leave the model marked too large. A batch

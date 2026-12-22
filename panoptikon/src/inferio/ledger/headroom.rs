@@ -760,14 +760,16 @@ impl VramLedger {
     }
 
     /// The room a load is refused against, with no margin reserve: what the
-    /// card has left over other processes, or on a unified-memory device its
-    /// whole capacity, since other processes' RAM there is transient. A
+    /// card has left over other processes, or its whole capacity where the
+    /// system can page those out (unified memory, a GPU that spills to RAM). A
     /// device whose memory is host RAM keeps [`cpu::ram_reserve_mb`] of it.
     /// An APU's room is the smaller of its total (carve-out plus GTT) and its
     /// carve-out plus that RAM less the reserve.
     pub(super) fn refusal_room_locked(&self, state: &LedgerState, gpu: &str) -> u64 {
         let device = state.gpus.get(gpu);
-        let external = if device.is_some_and(|gpu| gpu.unified_ram_mb.is_some()) {
+        let external = if device.is_some_and(|gpu| gpu.unified_ram_mb.is_some())
+            || self.budgets.spills_to_ram(gpu)
+        {
             0
         } else {
             self.external_locked(state, gpu).unwrap_or(0)

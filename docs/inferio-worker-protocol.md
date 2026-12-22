@@ -124,11 +124,10 @@ silent.
 | `rss_before_mb` | a measurement map | the resident set at batch start |
 | `"nvml_process"` | `load` `ok`, a `base_method` value | a CTranslate2 engine's verified own-process CUDA footprint |
 
-These behaviour changes ride with them. `max_input_units` is also sent to
-a GPU worker that books host RAM. A worker whose impl has batching off still
-applies it. A worker that runs out of host RAM outside a request handler
-exits with status 4. The ROCm `torch < 2.6` mask check moved from the
-handshake to `load` ("Environment"). On a CUDA GPU that fails a full
+These behaviour changes ride with them. A worker that runs out of host RAM
+outside a request handler exits with status 4. The ROCm `torch < 2.6` mask
+check moved from the handshake to `load` ("Environment"). On a CUDA GPU that
+fails a full
 allocation, `regrow_after = "growth"` can now appear. With per-batch memory
 frames, a granted `predict` sends a sample taken after any release before a
 batch ("Per-batch memory frames"). A discrete CUDA or ROCm worker keeps the C heap
@@ -259,7 +258,6 @@ ignores them per the unknown-key rule and behaves exactly as before.
 
 | key | meaning |
 |---|---|
-| `max_input_units` | optional upper limit for one input, in the same units as `unit_budget`. Sent on Metal for a fitted pixel or token model, and to a GPU worker that books host RAM once its host cost per unit is measured (not for `item` models); the smaller applies. Absent or nil disables the check. Zero means no input fits. |
 | `unit_budget` | how many cost-dimension units one GPU batch may contain. The packing currency; the worker prices its decoded inputs in the declared `unit` and packs greedily up to this number |
 | `mb` | the MB the orchestrator has reserved out of the GPU's headroom for this window. The worker never spends against this directly — it is the reference for the **defensive clamp**: if live free memory *plus the worker's own releasable pool* has fallen below it, the batch is shrunk in proportion (of the part above `fixed_mb`) and rounded to nearest (shrink-only; the grant is never exceeded) |
 | `unit` | `"item"` \| `"pixel"` \| `"token"` \| `"audio-second"` — the model's declared cost dimension |
@@ -296,8 +294,7 @@ aspect ratio `a` and output area `p` before the thumbnail, the score is
 Ties prefer fewer tiles. If `thumbnail` is true, add one tile whenever the
 grid has more than one. Charge the total tile count times `size²`.
 An unreadable header costs the full canvas. For example, a 640×480 image
-can require seven 512×512 tiles, or 1,835,008 pixels. The same charge
-applies when checking `max_input_units` with batching disabled.
+can require seven 512×512 tiles, or 1,835,008 pixels.
 
 The cap is denominated in **decoded pixels**, always, whatever the model's
 declared `unit` — it describes the model's input geometry, not its pricing
@@ -534,10 +531,8 @@ worker that can read one tells it, and the orchestrator folds that figure into
 the model's cost dimension behind any registry declaration — which stays
 authoritative, being the one statement a maintainer can review and correct.
 That fold lets the host apply the same canvas or tile price when it prices a
-window. With `enable_batching = false`, the worker uses that price to check
-any granted `max_input_units`, then sends the eligible items through one
-predict call. The shipped `doctr/easyocr_*` ids have a flat memory cost in
-this mode and declare `none`.
+window. The shipped `doctr/easyocr_*` ids run with `enable_batching = false`,
+have a flat memory cost in this mode and declare `none`.
 
 The registry declaration the orchestrator reads it from:
 
@@ -630,11 +625,7 @@ pack a granted window: the whole window goes to one `instance.predict` call
 and no `units` are reported, as on the grantless path. Such an impl decides
 its own GPU batch shape inside `predict`, so a granted batch's size would not
 describe the allocator peaks that were measured — it is `none`-class for
-calibration purposes until batching is re-enabled. The per-input limit still
-applies: an input above `grant.max_input_units` gets its `transient` slot and
-is left out of the call (below). The shipped batching-off impls are
-`none`-class and receive no limit, so only a custom registry that prices one
-reaches this.
+calibration purposes until batching is re-enabled.
 
 A worker with a `grant` **must** still return exactly one output per input,
 in the original input order: bucketed packing reorders items internally
@@ -643,15 +634,8 @@ orchestrator splits outputs back per request by position.
 
 A single input above `unit_budget` normally runs alone. The server
 reserves for the largest estimated input within the available device
-and host limits. `max_input_units` gives the size one input could take
-in the entire room: on Metal the device room, for a token or pixel model
-with a fit, and for a GPU worker that books host RAM the host room, once
-its host cost is measured. The worker checks each price after applying
-the sequence or canvas cap. An input above this limit receives a
-`transient` error in its output slot, naming Mac memory on a Mac and host
-RAM elsewhere. It never runs and contributes no measurement. A refusal of every
-input returns the aligned errors and an empty measurement list. Older
-workers ignore the field. The estimate can still miss a peak.
+and host room. No estimate refuses an input: its price can be wrong, and only
+the attempt can tell. The estimate can still miss a peak.
 
 The server reserves extra room for a single dense text input
 when the registry specifies a token cap. On every device the worker
@@ -731,11 +715,7 @@ Wire shape — a map with the reserved key `__error__`:
   media. An OOM, a model error or a missing dependency still fails the
   whole worker `predict` with an `error` frame.
 - `class` `"transient"`: this slot failed for a reason that says nothing about
-  the payload. The worker uses it for an input above `grant.max_input_units`;
-  the orchestrator can also generate a transient slot for each input if
-  the window still lacks memory after a bounded wait. For example, the
-  dispatcher can refuse a window that cannot fit a single input in host
-  RAM. This sends no worker frame and supplies no batch measurement.
+  the payload.
   A separate case follows an **attempted** prediction on Metal. If a
   granted window fails even at one input, the gateway checks the retry
   helper's OOM marker and exception type alongside the error frame's

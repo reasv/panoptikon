@@ -25,21 +25,6 @@ struct WindowRequest {
     byte_bound: bool,
 }
 
-#[derive(Clone, Copy)]
-enum WaitFor {
-    HostRam,
-    Device,
-}
-
-impl WaitFor {
-    fn message(self) -> &'static str {
-        match self {
-            Self::HostRam => "Not enough host RAM to run one input. Free some memory and retry.",
-            Self::Device => "Waiting for another batch on this device to finish.",
-        }
-    }
-}
-
 /// The settle line's `clamped` field: `none`, or each clamp reason in
 /// first-seen order joined by `+` (a clamp naming no reason is `memory`).
 pub(super) fn clamp_log_field(clamps: &[Option<String>]) -> String {
@@ -170,7 +155,7 @@ impl VramLedger {
         self: &Arc<Self>,
         worker: WorkerId,
         request: WindowRequest,
-        allow_device_floor: bool,
+        last_try: bool,
     ) -> Option<GrantToken> {
         let WindowRequest {
             window_units,
@@ -288,7 +273,6 @@ impl VramLedger {
             ram_blocked,
             fixed_mb,
             fixed_allocated_mb,
-            max_input_units,
         ) = {
             let entry = state.workers.get(&worker)?;
             let price = Self::grant_price_locked(&state, entry);
@@ -388,30 +372,14 @@ impl VramLedger {
             };
             let ram_mb = ram
                 .as_ref()
-                .filter(|_| !ram_blocked)
                 .and_then(|ram| {
+                    // An input too large for the room still runs, alone.
                     ram.cost
                         .as_ref()
-                        .map(|cost| cost.booking_mb(booked.min(ram.units)))
+                        .map(|cost| cost.booking_mb(booked.min(ram.units.max(1))))
                 })
                 .unwrap_or(0);
-            // A single input bypasses the packing target. Refuse it only
-            // if even the full room cannot cover its measured cost.
-            let host_limit = ram
-                .as_ref()
-                .filter(|ram| ram.cost.is_some() && entry.unit != CostUnit::Item)
-                .map(|ram| ram.units);
             let ram_cost = ram.and_then(|ram| ram.cost);
-            let max_input_units = price
-                .filter(|_| {
-                    state.metal_allocator
-                        && gpu != cpu::DEVICE_KEY
-                        && matches!(entry.unit, CostUnit::Pixel | CostUnit::Token)
-                })
-                .map(|price| price.units(share.room))
-                .into_iter()
-                .chain(host_limit)
-                .min();
             (
                 units,
                 mb,
@@ -429,7 +397,6 @@ impl VramLedger {
                 ram_blocked,
                 price.map_or(0, |price| price.fixed_mb()),
                 price.map_or(0, |price| price.fixed_allocated_mb),
-                max_input_units,
             )
         };
         // At least one unit, or the queue stalls; the MB side has no floor.
@@ -447,22 +414,26 @@ impl VramLedger {
                     .get(&worker)
                     .and_then(|entry| Self::grant_price_locked(&state, entry))
                     .is_some_and(|price| price.units(share.room) == 0));
-        let wait_for = if ram_blocked || cpu_blocked {
-            Some(WaitFor::HostRam)
-        } else if !allow_device_floor
-            && gpu != cpu::DEVICE_KEY
-            && underfunded
-            && state.workers.iter().any(|(id, peer)| {
-                *id != worker && peer.gpu == gpu && peer.grants_mb() > peer.reusable_pool_mb()
-            })
-        {
-            // A neighbour has reserved some of this window's price,
-            // but has not yet taken that much memory. Let it settle
-            // before running an underfunded single item alongside it.
-            Some(WaitFor::Device)
-        } else {
-            None
-        };
+        // One input runs even where its price does not fit: the price can be
+        // wrong, and nothing else would ever run it. If another replica's
+        // window holds the memory, let that settle first.
+        let wait = !last_try
+            && state
+                .workers
+                .iter()
+                .filter(|(id, peer)| **id != worker && !peer.grants.is_empty())
+                .any(|(_, peer)| {
+                    if ram_blocked || cpu_blocked {
+                        peer.has_ram_side() || peer.gpu == cpu::DEVICE_KEY
+                    } else {
+                        // It reserved some of this window's price, but has
+                        // not yet taken that much memory.
+                        gpu != cpu::DEVICE_KEY
+                            && underfunded
+                            && peer.gpu == gpu
+                            && peer.grants_mb() > peer.reusable_pool_mb()
+                    }
+                });
         if squeezed {
             // A nonzero grant may still be too small to run even one
             // unit. Give a busy neighbour a chance to release its excess
@@ -517,7 +488,7 @@ impl VramLedger {
             .saturating_sub(held)
             .min(ram_new_mb);
         let grant_id = state.next_id();
-        if wait_for.is_none() {
+        if !wait {
             state
                 .workers
                 .get_mut(&worker)
@@ -577,20 +548,16 @@ impl VramLedger {
         } else {
             0
         };
-        let issued = state
-            .workers
-            .get(&worker)
-            .filter(|_| wait_for.is_none())
-            .map(|entry| {
-                (
-                    entry.inference_id.clone(),
-                    Self::knee_locked(&state, entry).unwrap_or(0),
-                    entry.deflation,
-                    Self::pricing_fit_locked(&state, entry).is_none(),
-                    Self::pool_margin_locked(&state, entry),
-                    cal_locked(&state, entry).map_or(0, |cal| cal.oom_margin_steps),
-                )
-            });
+        let issued = state.workers.get(&worker).filter(|_| !wait).map(|entry| {
+            (
+                entry.inference_id.clone(),
+                Self::knee_locked(&state, entry).unwrap_or(0),
+                entry.deflation,
+                Self::pricing_fit_locked(&state, entry).is_none(),
+                Self::pool_margin_locked(&state, entry),
+                cal_locked(&state, entry).map_or(0, |cal| cal.oom_margin_steps),
+            )
+        });
         // Once per model, device and pressure episode, when the grant is below
         // what the ramp and the queue ask without the pressure cap.
         let asked = units_asked.min(content);
@@ -656,10 +623,9 @@ impl VramLedger {
             ledger: Arc::clone(self),
             worker,
             grant_id,
-            waiting: wait_for.map(|reason| (request, reason)),
+            waiting: wait.then_some(request),
             grant: Grant {
                 unit_budget,
-                max_input_units,
                 mb,
                 unit,
                 aggregation,
@@ -759,7 +725,7 @@ impl VramLedger {
                 gpu = %verdict.gpu,
                 base_mb = verdict.base_mb,
                 room_mb = verdict.room_mb,
-                temporary = verdict.refusal_duration.is_some(),
+                refused_secs = verdict.refusal_duration.as_secs(),
                 windows = verdict.windows,
                 "this model cannot run a single item on this GPU; failing it \
                  instead of dispatching to it again"
@@ -794,7 +760,7 @@ impl VramLedger {
         if let Some(charge) = charge {
             entry.pending_requests = entry.pending_requests.saturating_sub(charge.requests);
         }
-        // The idle clock starts at settle, even if every input was refused.
+        // The idle clock starts at settle.
         entry.last_grant_settled_at = Some(Instant::now());
         if entry.calibration_retired {
             // Its claim and demand are released. A later load now prices
@@ -802,21 +768,6 @@ impl VramLedger {
             // measurements, outcomes or trial decisions can be applied.
             return Settled::default();
         }
-        let outcome = if outcome == WindowOutcome::AllTransient {
-            // A model can return transient slots after real work. The
-            // worker measures those batches even when they are unpriced.
-            // A refusal before predict releases only the booking and demand.
-            if entry
-                .telemetry
-                .lock()
-                .is_ok_and(|telemetry| telemetry.recorded_measurements() == entry.fit_watermark)
-            {
-                return Settled::default();
-            }
-            WindowOutcome::Responded { oom: None }
-        } else {
-            outcome
-        };
         if let Some(charge) = charge
             && matches!(outcome, WindowOutcome::Responded { .. })
         {
@@ -939,8 +890,8 @@ impl VramLedger {
         {
             self.raise_pool_margin_locked(&mut state, worker, charge);
         }
-        // A one-item OOM or spill to system RAM, with less room than one item
-        // costs; see [`OOM_WINDOWS_AT_FLOOR`].
+        // A one-item OOM with less room than one item costs; see
+        // [`OOM_WINDOWS_AT_FLOOR`]. A spill to system RAM is slow but ran.
         let unrunnable = self.note_floor_oom_locked(
             &mut state,
             worker,
@@ -954,9 +905,7 @@ impl VramLedger {
                 _ if host_oom && attempted.is_some_and(|batch| batch.items == 1) => {
                     oom::FloorEvent::HostSingle
                 }
-                _ if frame_oom.is_some() || ingested.oom || ingested.spill => {
-                    oom::FloorEvent::Device
-                }
+                _ if frame_oom.is_some() || ingested.oom => oom::FloorEvent::Device,
                 _ if host_failure
                     && (ingested.host_oom_items == Some(1)
                         || charge.is_some_and(|grant| grant.item_cap == Some(1))) =>
@@ -983,7 +932,6 @@ impl VramLedger {
             outcome: match outcome {
                 WindowOutcome::Responded { .. } if responded_negative || host_failure => "negative",
                 WindowOutcome::Responded { .. } => "clean",
-                WindowOutcome::AllTransient => unreachable!("checked against measurements above"),
                 WindowOutcome::Aborted => "aborted",
                 WindowOutcome::WorkerDied => "worker_died",
                 WindowOutcome::WorkerCrashed => "worker_crashed",
@@ -1048,9 +996,6 @@ pub(super) fn canvas_log_field(canvas_pixels: Option<u32>) -> String {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grant {
     pub unit_budget: u64,
-    /// Upper bound for an indivisible input on Metal or a worker
-    /// booking host RAM, independent of the packing target.
-    pub max_input_units: Option<u64>,
     pub mb: u64,
     pub unit: CostUnit,
     pub aggregation: CostAggregation,
@@ -1099,7 +1044,7 @@ pub struct GrantToken {
     worker: WorkerId,
     grant_id: u64,
     /// No grant recorded while waiting. The window still signals demand.
-    waiting: Option<(WindowRequest, WaitFor)>,
+    waiting: Option<WindowRequest>,
     grant: Grant,
     settled: bool,
 }
@@ -1110,37 +1055,33 @@ impl GrantToken {
     }
 
     /// Give an already running peer a chance to release its reservation.
-    /// Host RAM remains a hard gate. A device reservation can outlive
-    /// this wait, so the final device retry keeps the ordinary one-item
-    /// floor. Only the worker can tell whether that item really fits.
+    /// The reservation can outlive this wait, so the final retry keeps the
+    /// ordinary one-item floor. Only the worker can tell whether that item
+    /// really fits. `None` when cancelled or the replica is gone.
     pub(in crate::inferio) async fn wait_for_room(
         mut self,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Self, &'static str> {
+    ) -> Option<Self> {
         let mut delays = [10, 25, 50, 100, 200].into_iter();
         while let Some(delay) = delays.next() {
-            let Some((request, reason)) = self.waiting else {
-                return Ok(self);
+            let Some(request) = self.waiting else {
+                return Some(self);
             };
             if cancelled() {
-                return Err(reason.message());
+                return None;
             }
             tokio::time::sleep(Duration::from_millis(delay)).await;
             if cancelled() {
-                return Err(reason.message());
+                return None;
             }
             let next = self
                 .ledger
-                .try_grant(self.worker, request, delays.len() == 0)
-                .ok_or_else(|| reason.message())?;
+                .try_grant(self.worker, request, delays.len() == 0)?;
             // The replacement owns this same pending demand.
             self.settled = true;
             self = next;
         }
-        match &self.waiting {
-            None => Ok(self),
-            Some((_, reason)) => Err(reason.message()),
-        }
+        Some(self)
     }
 
     /// Make the grant `ms` older, as if its window had been out that long.
@@ -1184,9 +1125,9 @@ impl Drop for GrantToken {
         if self.settled {
             return;
         }
-        if let Some((waiting, _)) = &self.waiting {
+        if let Some(waiting) = &self.waiting {
             // No batch ran. Do not train the ramp, advance a retry or
-            // mark a fit as sent on a cancelled or timed-out request.
+            // mark a fit as sent on a cancelled request.
             if let Some(entry) = self.ledger.lock().workers.get_mut(&self.worker) {
                 entry.pending_requests = entry
                     .pending_requests
