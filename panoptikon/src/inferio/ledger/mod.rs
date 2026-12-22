@@ -48,7 +48,7 @@
 //! `load_reservations`, `measurements` (ingest), `ramp` (batch size), `oom`,
 //! `trims`, `calibration_store`, `health`.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -245,6 +245,9 @@ pub const FULL_BATCH_RATIO: f64 = 0.8;
 /// Throughput observations kept per (model, GPU). Runtime-only.
 const KNEE_RING: usize = 128;
 
+/// Compile times kept per (model, GPU) on Metal. Runtime-only.
+const COMPILE_RING: usize = 32;
+
 /// Local clean fit samples that confirm a fit; below this the model's margin
 /// is widened by [`UNCONFIRMED_MARGIN_BONUS`].
 pub const LOCAL_CONFIRMATION_SAMPLES: u32 = 5;
@@ -324,9 +327,8 @@ pub const OOM_MARGIN_STEP: f64 = 1.1;
 /// A later failure can still reflect an underestimated pool ratio.
 pub const OOM_MARGIN_MAX_STEPS: u32 = 3;
 
-/// Allocated MiB above the stored price at which a batch that ran shows the
-/// stored measurements are too low, if it is also over twice the price, or
-/// over [`LOW_PRICE_RATIO`] of it in a batch that spilled or outgrew its room.
+/// A batch that spilled or outgrew its room shows that the stored price is too
+/// low when it allocated this many MiB more, and this many times as much.
 pub const LOW_PRICE_MIN_MB: f64 = 512.0;
 pub const LOW_PRICE_RATIO: f64 = 1.25;
 
@@ -458,7 +460,7 @@ fn with_shipped_gpu_defaults(inventory: &GpuInventory, mut budgets: VramBudgets)
 
 /// One fit sample: batch units against allocated memory above
 /// `allocated_at_load`. The local store persists a bounded ring of these.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FitSample {
     pub units: u64,
     pub delta_mb: u64,
@@ -486,9 +488,10 @@ struct ThroughputSample {
     occupants: u32,
     /// The batch grew the allocator pool; `None` without pool figures.
     grew_pool: Option<bool>,
-    /// On Metal, the replica's first batch of its shape, which compiles a
-    /// graph: the first batches of a larger size look slow beside warm ones.
-    first_of_shape: bool,
+    /// The rate and the milliseconds as measured of a batch that compiled a
+    /// graph, the replica's first of its shape on Metal. `units_per_sec` has
+    /// the median of [`ModelCalibration::compile_ms`] taken off.
+    compiled: Option<(f64, f64)>,
     /// Taken in the replica's first settled window, or within the first
     /// [`KNEE_WARMUP_BATCHES`] it ran.
     warmup: bool,
@@ -501,15 +504,10 @@ impl ThroughputSample {
     }
 
     /// What its rate depends on besides the batch size: whether another
-    /// replica ran beside it, whether the batch grew the pool, and whether
-    /// its shape was new. Only observations with the same conditions are
-    /// compared.
-    fn conditions(&self) -> (bool, bool, bool) {
-        (
-            self.occupants > 0,
-            self.grew_pool == Some(true),
-            self.first_of_shape,
-        )
+    /// replica ran beside it, and whether the batch grew the pool. Only
+    /// observations with the same conditions are compared.
+    fn conditions(&self) -> (bool, bool) {
+        (self.occupants > 0, self.grew_pool == Some(true))
     }
 }
 
@@ -846,8 +844,9 @@ struct WorkerEntry {
     /// Batches run, counted against [`KNEE_WARMUP_BATCHES`].
     ran_batches: u64,
     /// `(items, units)` of the batches run on Metal, which compiles a graph
-    /// at the first batch of a shape.
-    shapes_run: HashSet<(u64, u64)>,
+    /// at the first batch of a shape, and that batch's milliseconds until
+    /// a second one is compared with it.
+    shapes_run: HashMap<(u64, u64), Option<f64>>,
     /// Highest measurement `seq` ingested.
     fit_watermark: u64,
     /// Fit version last forwarded to this worker on a request frame.
@@ -1233,8 +1232,8 @@ struct Ingested {
     negative: bool,
     /// Samples that entered the cost fit.
     fit_samples: usize,
-    /// A batch cost far more than the stored price ([`LOW_PRICE_MIN_MB`]).
-    stored_price_low: bool,
+    /// The largest batch that disproved the stored price ([`LOW_PRICE_RATIO`]).
+    disproved_by: Option<FitSample>,
     /// The window ran at its budget: enough work in hand, no memory
     /// pressure, and a batch reached [`FULL_BATCH_RATIO`] of it or had no
     /// room for the next item. Only such a window counts for the gain rule.
@@ -1342,6 +1341,8 @@ struct ModelCalibration {
     local_samples: u32,
     /// Throughput observations; [`KNEE_RING`]-bounded, runtime-only.
     throughput: VecDeque<ThroughputSample>,
+    /// Milliseconds Metal took to compile a graph; [`COMPILE_RING`]-bounded.
+    compile_ms: VecDeque<f64>,
     /// The working batch size: the smallest whose rate is within
     /// [`KNEE_RATIO`] of the best measured ([`VramLedger::note_gain_locked`]),
     /// or one a profile seeded (a working size can only shrink a grant).

@@ -411,13 +411,18 @@ impl VramLedger {
             .get(&gpu)
             .is_some_and(|device| device.unified_ram_mb.is_none());
         let mut saw_spill = false;
-        let mut spilled: Vec<FitSample> = Vec::new();
+        // Batches of several items that needed more than the window's room.
+        let mut over_room: Vec<FitSample> = Vec::new();
+        let room = window.map_or(0, |charge| charge.room);
+        let several = |measurement: &BatchMeasurement| measurement.items.unwrap_or(0) > 1;
         let mut new_watermark = watermark;
         let mut fit_samples: Vec<FitSample> = Vec::new();
         let mut ram_samples: Vec<FitSample> = Vec::new();
         let mut ram_after: Option<(u64, Instant)> = None;
         let mut margin_samples: Vec<(u64, f64)> = Vec::new();
         let mut throughput: Vec<ThroughputSample> = Vec::new();
+        // What Metal took to compile a shape: its first batch less its second.
+        let mut compile_ms: Vec<f64> = Vec::new();
         let mut anchor = 0u64;
         // "Ran at its budget", for the gain rule and the throughput ring:
         // [`FULL_BATCH_RATIO`] of the admitted (post-squeeze) unit budget, or
@@ -628,13 +633,14 @@ impl VramLedger {
                 saw_spill |= measurement.spilled;
                 // Not for the fit, but it tells whether the stored price is low.
                 if measurement.spilled
+                    && several(measurement)
                     && let (Some(units), Some(peak), Some(at_load)) = (
                         measurement.units,
                         measurement.peak_allocated_mb,
                         allocated_at_load,
                     )
                 {
-                    spilled.push(FitSample {
+                    over_room.push(FitSample {
                         units,
                         delta_mb: peak.saturating_sub(at_load),
                     });
@@ -689,12 +695,27 @@ impl VramLedger {
             ran_batches = ran_batches.saturating_add(1);
             let metal = state.metal_allocator && gpu != cpu::DEVICE_KEY;
             let shape = measurement.items.zip(units).filter(|_| metal);
-            let first_of_shape = shape.is_some_and(|shape| {
-                state
-                    .workers
-                    .get_mut(&worker)
-                    .is_some_and(|entry| entry.shapes_run.insert(shape))
-            });
+            let warmup = warmup_window || ran_batches <= KNEE_WARMUP_BATCHES;
+            let mut first_of_shape = false;
+            if let Some(shape) = shape
+                && let Some(entry) = state.workers.get_mut(&worker)
+            {
+                // Growing the pool or warming up takes time of its own.
+                let alone = measurement.duration_ms.filter(|_| !warmup && !high_water);
+                match entry.shapes_run.entry(shape) {
+                    Entry::Vacant(new) => {
+                        first_of_shape = true;
+                        new.insert(alone);
+                    }
+                    Entry::Occupied(mut seen) => {
+                        if let Some(again) = alone
+                            && let Some(first) = seen.get_mut().take()
+                        {
+                            compile_ms.push((first - again).max(0.0));
+                        }
+                    }
+                }
+            }
             // Throughput samples (units/sec) exclude negatives, unpriced
             // batches, batches below the full-batch floor, and clamped
             // batches. All still feed the fit.
@@ -715,18 +736,19 @@ impl VramLedger {
                 // The rate keeps the units that ran.
                 let at_budget = measurement.next_over_budget
                     && window.is_some_and(|charge| units.saturating_mul(2) > charge.unit_budget);
+                let units_per_sec = units as f64 * 1000.0 / (duration_ms * wall_ratio);
                 throughput.push(ThroughputSample {
                     units: if at_budget {
                         units.max(full_batch)
                     } else {
                         units
                     },
-                    units_per_sec: units as f64 * 1000.0 / (duration_ms * wall_ratio),
+                    units_per_sec,
                     window: None,
                     occupants,
                     grew_pool,
-                    warmup: warmup_window || ran_batches <= KNEE_WARMUP_BATCHES,
-                    first_of_shape,
+                    warmup,
+                    compiled: first_of_shape.then_some((units_per_sec, duration_ms)),
                 });
             }
             // Every clean priced batch is a fit sample of the envelope
@@ -759,6 +781,9 @@ impl VramLedger {
                 }
                 // Metal samples live allocations. A fast batch can finish
                 // between ticks even when it grew the driver pool.
+                if room > 0 && delta_mb > room && several(measurement) {
+                    over_room.push(FitSample { units, delta_mb });
+                }
                 if delta_mb > 0 || !state.metal_allocator || gpu == cpu::DEVICE_KEY {
                     fit_samples.push(FitSample { units, delta_mb });
                 }
@@ -972,24 +997,17 @@ impl VramLedger {
             cal.samples_here.clear();
         }
         cal.startup_worker = first_here.then_some(worker);
-        // One unit is left out: start-up memory can exceed its price.
-        let room = window.map_or(0, |charge| charge.room) as f64;
-        let stored_price_low = cal.price_is_stored
-            && cal.fit.is_some_and(|fit| {
-                let clean = fit_samples.iter().map(|sample| (sample, false));
-                clean
-                    .chain(spilled.iter().map(|sample| (sample, true)))
-                    .any(|(sample, spilled)| {
-                        let price = (fit.intercept_mb
-                            + fit.slope_mb_per_unit * sample.units as f64)
-                            .max(0.0);
-                        let cost = sample.delta_mb as f64;
-                        let over = spilled || (room > 0.0 && cost > room);
-                        sample.units > 1
-                            && cost - price > LOW_PRICE_MIN_MB
-                            && cost > price * if over { LOW_PRICE_RATIO } else { 2.0 }
-                    })
-            });
+        // One item is left out: no price can make its batch smaller.
+        let disproved_by = cal.fit.filter(|_| cal.price_is_stored).and_then(|fit| {
+            over_room
+                .into_iter()
+                .filter(|sample| {
+                    let price = fit.intercept_mb + fit.slope_mb_per_unit * sample.units as f64;
+                    let cost = sample.delta_mb as f64;
+                    cost > price * LOW_PRICE_RATIO && cost > price + LOW_PRICE_MIN_MB
+                })
+                .max_by_key(|sample| sample.delta_mb)
+        });
         for sample in fit_samples {
             push_fit_sample(&mut cal.samples, sample);
             push_fit_sample(&mut cal.samples_here, sample);
@@ -1074,6 +1092,12 @@ impl VramLedger {
         {
             cal.max_units_measured_here = anchor;
         }
+        for ms in compile_ms {
+            cal.compile_ms.push_back(ms);
+            while cal.compile_ms.len() > COMPILE_RING {
+                cal.compile_ms.pop_front();
+            }
+        }
         let measured = grant
             .filter(|_| {
                 clean_window && !negative && ran_full && !queue_bound && !byte_bound && !ram_bound
@@ -1090,6 +1114,13 @@ impl VramLedger {
                 cal.throughput.pop_front();
             }
         }
+        if let Some(compile) = median(&mut cal.compile_ms.iter().copied().collect::<Vec<_>>()) {
+            for sample in &mut cal.throughput {
+                if let Some((rate, ms)) = sample.compiled {
+                    sample.units_per_sec = rate * ms / (ms - compile).max(0.1 * ms);
+                }
+            }
+        }
         // Local samples ingested, not ring entries, for the confirmation gate.
         cal.local_samples = cal
             .local_samples
@@ -1099,7 +1130,7 @@ impl VramLedger {
             filled_item_cap: filled_cap,
             negative,
             fit_samples: fit_sample_count,
-            stored_price_low,
+            disproved_by,
             at_budget: !queue_bound && !pressure && ran_full,
             filled: !queue_bound && !ram_bound && ran_full,
             grew_pool: window_grew_pool,

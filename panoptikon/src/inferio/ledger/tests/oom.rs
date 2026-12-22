@@ -1408,7 +1408,8 @@ fn a_full_step_close_to_the_room_limit_can_raise_the_margin() {
 /// windows each: a run that failed leaves its own measurements in place of the
 /// stored ones, so later runs do not fail again. The same where the system
 /// pages, so that a batch over the room is slow but clean, or is flagged as
-/// spilled, also with measurements 1.8 times too low.
+/// spilled, also with measurements 1.8 times too low: there one window is
+/// over the room, and none after it, also when it measured only one size.
 #[test]
 fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
     #[derive(PartialEq)]
@@ -1418,15 +1419,17 @@ fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
         Spills,
     }
     // The room the queue leaves unused, or a room that sizes the window.
-    for (units, stored, cost, room_mb, over) in [
-        (400, 1, 10, 1_000, Over::Fails),
-        (u64::MAX, 1, 10, 1_000, Over::Fails),
-        (400, 1, 10, 1_000, Over::Pages),
-        (u64::MAX, 1, 10, 1_000, Over::Pages),
-        (700, 10, 18, 10_000, Over::Pages),
-        (u64::MAX, 10, 18, 10_000, Over::Pages),
-        (700, 10, 18, 10_000, Over::Spills),
-        (u64::MAX, 10, 18, 10_000, Over::Spills),
+    for (units, stored, cost, room_mb, over, one_size) in [
+        (400, 1, 10, 1_000, Over::Fails, false),
+        (u64::MAX, 1, 10, 1_000, Over::Fails, false),
+        (400, 1, 10, 1_000, Over::Pages, false),
+        (u64::MAX, 1, 10, 1_000, Over::Pages, false),
+        (u64::MAX, 1, 10, 1_000, Over::Pages, true),
+        (700, 10, 18, 10_000, Over::Pages, false),
+        (u64::MAX, 10, 18, 10_000, Over::Pages, true),
+        (700, 10, 18, 10_000, Over::Spills, false),
+        (u64::MAX, 10, 18, 10_000, Over::Spills, false),
+        (u64::MAX, 10, 18, 10_000, Over::Spills, true),
     ] {
         let root = tempfile::tempdir().unwrap();
         // One run: a batch costs `cost` MiB a unit; `over` is what it does
@@ -1463,7 +1466,8 @@ fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
                         continue;
                     }
                 }
-                let sizes = [size, (size / 2).max(1)];
+                let second = if one_size { size } else { (size / 2).max(1) };
+                let sizes = [size, second];
                 let batches = sizes.map(|units| BatchMeasurement {
                     spilled: over == Over::Spills && units * cost > room_mb,
                     ..measurement(units, 0, cost * units)
@@ -1484,7 +1488,62 @@ fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
         assert!(runs[3..].iter().all(|run| run.0 == 0), "{runs:?}");
         let (_, slope, largest) = runs[5];
         assert!((slope - cost as f64).abs() < 1e-9, "{runs:?}");
-        assert!(over != Over::Fails || largest <= 100, "{runs:?}");
+        if over == Over::Fails {
+            assert!(largest <= 100, "{runs:?}");
+        } else {
+            let failures: u64 = runs.iter().map(|run| run.0).sum();
+            assert_eq!(failures, 1, "{runs:?}");
+        }
+    }
+}
+
+/// A stored price of 10 MiB a unit, and one batch of the stored working size,
+/// 400 units, with 9,000 MiB of room. One above its price that fitted its room
+/// does not disprove it (on Metal the cost of one size varies by more than
+/// twice), nor does one input, which no price could have made smaller. After
+/// one that does, its own cost is the price, here and in the store.
+#[test]
+fn a_stored_price_is_kept_unless_several_items_outgrew_the_room() {
+    for (items, cost, spilled, kept) in [
+        (400, 21, false, true),
+        (1, 30, false, true),
+        (400, 30, false, false),
+        (400, 30, true, false),
+    ] {
+        let profiles = Arc::new(FakeProfiles {
+            seed: Some(seeded_anchor(400, true)),
+            ..FakeProfiles::default()
+        });
+        let ledger = ledger_with(20_000, no_margin(), &profiles);
+        let handle = loaded(Some(1000), Some(0));
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+        let mut window = |items| {
+            room(&ledger, &handle, 10_000);
+            let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+            let units = token.grant().unit_budget;
+            let batch = BatchMeasurement {
+                items: Some(items),
+                spilled: spilled && units * cost > 9_000,
+                ..measurement(units, 0, units * cost)
+            };
+            handle.lock().unwrap().record_measurements(vec![batch]);
+            token.finish(CLEAN);
+            units
+        };
+        let case = format!("{items} items at {cost}, spilled {spilled}");
+        assert_eq!(window(items), 400, "{case}");
+        let key = ("g/a".to_owned(), GPU.to_owned());
+        let stored = ledger.lock().calibration[&key].price_is_stored;
+        assert_eq!(stored, kept, "{case}");
+        let next = window(items);
+        assert_eq!(
+            next * cost <= 9_000,
+            !(kept && items == 1),
+            "{case}: {next}"
+        );
+        let updates = profiles.updates.lock().unwrap();
+        let slope = updates.last().map(|update| update.slope_mb_per_unit);
+        assert!(kept || slope == Some(cost as f64), "{case}: {slope:?}");
     }
 }
 

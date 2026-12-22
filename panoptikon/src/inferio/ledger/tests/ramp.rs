@@ -1662,13 +1662,29 @@ fn a_job_opens_small_after_a_queue_sized_first_window_and_earns_from_there() {
 }
 
 /// Texts of `90..90 + spread` tokens on an M3 Max: a batch takes 7 ms and
-/// 0.4 ms a text, and 26 ms more the first time Metal sees its shape. Beside
-/// warm batches of the working size that made every larger size look slow.
+/// 0.4 ms a text (or `slower` times that), and 26 ms more the first time
+/// Metal sees its shape. Beside warm batches of the working size that would
+/// make every larger size look slow.
 #[test]
 fn compiling_new_shapes_does_not_hold_a_mac_at_a_small_size() {
     // Few shapes, some, and nearly every batch a new one; a queue that is
     // full at once, and one the scanner fills one text at a time.
-    for (spread, small) in [(10, 1), (10, 12), (40, 1), (40, 12), (400, 1), (400, 12)] {
+    // Batches count the longest text's tokens for each, or the tokens of all:
+    // then single texts repeat a shape, and larger batches hardly ever do.
+    for (spread, small, sum, slower) in [
+        (10, 1, false, 1.0),
+        (10, 12, false, 1.0),
+        (40, 1, false, 1.0),
+        (40, 12, false, 1.0),
+        (400, 1, false, 1.0),
+        (400, 12, false, 1.0),
+        (10, 1, true, 1.0),
+        (10, 12, true, 1.0),
+        (40, 12, true, 1.0),
+        (40, 1, false, 100.0),
+        (40, 12, true, 100.0),
+    ] {
+        let case = format!("{spread} {small} {sum} {slower}");
         let ledger = mps_ledger();
         ledger.lock().batch_time_only = true;
         let handle = loaded_mps(Some(110_100));
@@ -1687,19 +1703,26 @@ fn compiling_new_shapes_does_not_hold_a_mac_at_a_small_size() {
             let token = admission.request_grant(work, None, 1, 0).unwrap();
             let budget = token.grant().unit_budget;
             budgets.push(budget);
+            let mut tokens = || {
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                90 + (random >> 33) % spread
+            };
             let ran = (0..batches)
                 .map(|_| {
-                    random = random
-                        .wrapping_mul(6_364_136_223_846_793_005)
-                        .wrapping_add(1_442_695_040_888_963_407);
-                    let tokens = 90 + (random >> 33) % spread;
-                    let texts = (budget / tokens).max(1);
-                    let compile = 26.0 * f64::from(compiled.insert((texts, tokens)));
+                    let first = tokens();
+                    let texts = (budget / first).max(1);
+                    let units = match sum {
+                        true => first + (1..texts).map(|_| tokens()).sum::<u64>(),
+                        false => texts * first,
+                    };
+                    let compile = 26.0 * f64::from(compiled.insert((texts, units)));
                     BatchMeasurement {
                         items: Some(texts),
-                        duration_ms: Some(7.0 + 0.4 * texts as f64 + compile),
+                        duration_ms: Some(slower * (7.0 + 0.4 * texts as f64) + compile),
                         next_over_budget: true,
-                        ..measurement(texts * tokens, 5_000, 5_000)
+                        ..measurement(units, 5_000, 5_000)
                     }
                 })
                 .collect();
@@ -1709,10 +1732,10 @@ fn compiling_new_shapes_does_not_hold_a_mac_at_a_small_size() {
         let reached = budgets.iter().position(|units| *units >= 3_000);
         assert!(
             reached.is_some_and(|window| window < small + 8),
-            "{spread}: {budgets:?}"
+            "{case}: {budgets:?}"
         );
         let size = ledger.health()[0].workers[0].knee_units;
-        assert!(size >= Some(3_000), "{spread}: {size:?}");
+        assert!(size >= Some(3_000), "{case}: {size:?}");
     }
 }
 
@@ -2192,7 +2215,7 @@ fn a_queue_that_runs_dry_inside_a_trial_asks_the_pool_back() {
     assert!(!replica.admission.take_trial_trim());
 }
 
-/// A window of three batches at ten units a second, out for its batches'
+/// A window of three batches at one unit a second, out for its batches'
 /// time and `outside_ms` more. Returns its unit budget.
 fn window_out_for(handle: &TelemetryHandle, admission: &Admission, outside_ms: f64) -> u64 {
     let token = admission
@@ -2200,7 +2223,7 @@ fn window_out_for(handle: &TelemetryHandle, admission: &Admission, outside_ms: f
         .expect("granted");
     let granted = token.grant().unit_budget;
     let pool = 10 * granted + 100;
-    let batch_ms = granted as f64 * 100.0;
+    let batch_ms = granted as f64 * 1000.0;
     let batches = (0..3)
         .map(|index| BatchMeasurement {
             duration_ms: Some(batch_ms),
@@ -2214,13 +2237,13 @@ fn window_out_for(handle: &TelemetryHandle, admission: &Admission, outside_ms: f
 }
 
 /// The rate is units per second of the window, from its grant to its
-/// settle. A model whose batches run ten units a second at every size ends
-/// at one unit when nothing else takes time; when each window takes 100 ms
+/// settle. A model whose batches run one unit a second at every size ends
+/// at one unit when nothing else takes time; when each window takes a second
 /// more, at 8 units, the smallest size whose windows are within 5 % of the
 /// fastest.
 #[test]
 fn the_rate_counts_the_windows_time_outside_its_batches() {
-    for (outside_ms, settled) in [(0.0, 1), (100.0, 8)] {
+    for (outside_ms, settled) in [(0.0, 1), (1000.0, 8)] {
         let (ledger, handle, admission) = ramping_from_seed(64);
         let budgets: Vec<u64> = (0..14)
             .map(|_| window_out_for(&handle, &admission, outside_ms))

@@ -309,12 +309,8 @@ compared with what:
   feed the cost fit and the ratchet.
 - **Like is compared with like.** Every observation carries the conditions
   it was taken in: whether another replica held a window on the device while
-  its own was out, whether the batch grew the allocator pool (one that
-  left it as it was and one that reported no pool count alike), and on Metal
-  whether it was the replica's first of its shape (its items and units). The
-  first compiles a graph: 33 ms against 8 ms for four texts of MiniLM on an
-  M3 Max. A larger size's shapes are all new, so beside warm batches it
-  looked slow and text jobs stayed at a few texts a batch. A batch that
+  its own was out, and whether the batch grew the allocator pool (one that
+  left it as it was and one that reported no pool count alike). A batch that
   grows the pool pays `cudaMalloc`
   for the size it is reaching; one beside a neighbour shares the device. The
   reading is the pool **after** the batch (`reserved_after_mb`) against the
@@ -325,6 +321,14 @@ compared with what:
   that always runs beside another, whose pool grows with every batch, or
   whose windows are one batch deep after a release is still measured, against
   itself.
+- **Compiling is not counted.** Metal compiles a graph at a replica's first
+  batch of a shape (its items and units): 33 ms against 8 ms for four texts
+  of MiniLM on an M3 Max. A larger size's shapes are all new, so beside warm
+  batches it looked slow and text jobs stayed at a few texts a batch. When a
+  shape runs again, its first time less its second is what compiling took;
+  the median of the last 32 is taken off the time of every batch that was
+  its shape's first (which keeps at least a tenth of its time). Batches of
+  the warm-up and ones that grew the pool measure no compile time.
 - **No rate out of scattered evidence.** A size's rate is known only from at
   least two observations whose relative MAD (`MAD / median`) is within
   `KNEE_MAX_BUCKET_DISPERSION`, 0.20: four times the 5 % band, and between the
@@ -2044,13 +2048,14 @@ Worker, per batch within its window:
     and the second drops the price. The ratchet restarts at the largest
     size this process ran, or at most at half the failed one, and the next
     store write replaces the stored ring, fit and anchor instead of merging.
-    A needless drop costs one relearning.
   - **So is one that a batch that ran disproves**, on every device. Windows
     and macOS page instead of failing, and another program's memory can hide
-    a spill. A batch of more than one unit that allocated over twice its
-    stored price, and over 512 MiB more (`LOW_PRICE_MIN_MB`), drops it the
-    same way. In a batch that spilled, or allocated more than its room, 1.25
-    times the price is enough (`LOW_PRICE_RATIO`).
+    a spill. A batch of several items that spilled, or allocated more than
+    its room, drops the stored price if it allocated over 1.25 times that
+    price (`LOW_PRICE_RATIO`) and over 512 MiB more (`LOW_PRICE_MIN_MB`).
+    Until there is a fit again, its own cost per unit is the price. A batch
+    that cost more than its price but fitted its room drops nothing: on
+    Metal the cost of one size varies by more than twice.
   - Known limits. Another process's usage that jumps during a room-sized
     window and is gone again by settle still raises the margin. A stored
     correction applies only to the same GPU identity, generator and torch

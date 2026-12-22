@@ -892,10 +892,8 @@ impl VramLedger {
         }
         // Where the system pages instead of failing, only the measurement
         // tells.
-        if ingested.stored_price_low
-            && let Some(charge) = charge
-        {
-            Self::drop_disproved_price_locked(&mut state, worker, charge);
+        if let (Some(sample), Some(charge)) = (ingested.disproved_by, charge) {
+            Self::drop_disproved_price_locked(&mut state, worker, charge, sample);
         }
         // A one-item OOM with less room than one item costs; see
         // [`OOM_WINDOWS_AT_FLOOR`]. A spill to system RAM is slow but ran.

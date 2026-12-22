@@ -321,11 +321,14 @@ impl VramLedger {
         );
     }
 
-    /// Drop a stored price that a batch that ran showed to be too low.
+    /// Drop a stored price that `sample`, a batch that ran, showed to be too
+    /// low, and price by that batch alone until there is a fit: without a
+    /// price the next window could be twice the one that did not fit.
     pub(super) fn drop_disproved_price_locked(
         state: &mut LedgerState,
         worker: WorkerId,
         charge: GrantCharge,
+        sample: FitSample,
     ) {
         let Some(entry) = state.workers.get(&worker) else {
             return;
@@ -335,6 +338,16 @@ impl VramLedger {
             && cal.price_is_stored
         {
             Self::drop_stored_price_locked(cal, &key, charge);
+            state.next_fit_version += 1;
+            cal.fit = Some(FitSnapshot {
+                slope_mb_per_unit: sample.delta_mb as f64 / sample.units.max(1) as f64,
+                intercept_mb: 0.0,
+                residual_mb: 0.0,
+                samples: 1,
+                version: state.next_fit_version,
+            });
+            // Stored too, so that a restart does not begin without a price.
+            cal.fit_is_local = true;
         }
     }
 
@@ -371,8 +384,8 @@ impl VramLedger {
             unit_budget = charge.unit_budget,
             booked_mb = charge.mb,
             samples_kept = cal.samples.len(),
-            "a batch needed more memory than booked: dropped the stored memory \
-             measurements of this model"
+            "a batch needed more memory than its stored measurements said: \
+             dropped them"
         );
     }
 
