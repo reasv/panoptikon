@@ -1359,6 +1359,8 @@ struct ModelCalibration {
     /// Fatal windows of any size since the last clean one, each within
     /// [`DEATH_VERDICT_LAPSE`] of the one before.
     consecutive_deaths: u32,
+    /// Units of the last batch a memory kill ended, since the last clean one.
+    last_death_units: Option<u64>,
     /// The last death or single-item host failure. Both counts above start
     /// over once it is [`DEATH_VERDICT_LAPSE`] old: one input that crashes
     /// the worker in every daily run is not a crash loop.

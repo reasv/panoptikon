@@ -869,9 +869,10 @@ therefore differs from a GPU in six ways.
   worker, or a kill while inputs were decoding). A single-item attempt caps
   at its own units, since one input can cost many units. The minimum is one
   unit. The unified device also halves its anchor; private VRAM is never
-  deflated by a host kill. A discrete GPU replica with host RAM booked also
-  stores the reduced limit locally (`ram_retry_units`), so a new process
-  that has no host RAM samples yet starts there and retests it.
+  deflated by a host kill. A unified device, and a discrete GPU replica with
+  host RAM booked, also store the reduced limit locally (`ram_retry_units`),
+  so a new process that has no host RAM samples yet starts there and retests
+  it.
   Twelve full clean windows at the limit allow one doubling under normal
   memory checks. A partial grant stays at or below the old limit. Two full
   clean windows at the doubled limit release it. Further kills double the
@@ -880,6 +881,8 @@ therefore differs from a GPU in six ways.
 - **Crash loops.** An ordinary crash changes no memory estimate. Three
   fatal windows on a model and device without a clean response trigger
   a five-minute refusal, even across reloads or different batch sizes. A
+  possible memory kill at no more than half the last killed batch does not
+  count: the halving is still working. A
   death counts for five minutes after the one before it, so an input that
   kills the worker in every daily run never adds up to a crash loop.
   Aborted windows leave the count unchanged. A clean window clears it.
@@ -2665,8 +2668,9 @@ ram_units          = [2, 4]            # optional discrete GPU host RAM history
 ram_delta_mb       = [120, 160]        # paired peaks above the load level
 ram_startup_mb     = 700               # first-batch retained growth
 ram_first_units    = 1                 # largest cold first batch
-ram_retry_units    = 8                 # optional: the limit left by a
-                                       # possible host memory kill
+ram_retry_units    = 8                 # optional, unified devices too: the
+                                       # limit left by a possible host memory
+                                       # kill
 device_margins     = { "GPU-…" = { changed_us = 1766102400000000, failed_units = 96, margin_ppm = 1100000 } }
                                        # optional: a recent room-sized OOM's
                                        # pool margin floor per physical GPU,

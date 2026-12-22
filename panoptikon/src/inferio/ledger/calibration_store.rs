@@ -104,12 +104,15 @@ impl VramLedger {
                     .is_some_and(|floor| floor <= POOL_MARGIN_MAX_CUDA)
             });
         }
+        if confirms
+            && cal.ram_samples.is_empty()
+            && let Some(limit) = seed.ram.retry_units
+        {
+            cal.death_cap_units = Some(limit);
+            cal.death_retest_after = RETEST_WINDOWS;
+            cal.death_retests = 1;
+        }
         if confirms && private_gpu && cal.ram_samples.is_empty() {
-            if let Some(limit) = seed.ram.retry_units {
-                cal.death_cap_units = Some(limit);
-                cal.death_retest_after = RETEST_WINDOWS;
-                cal.death_retests = 1;
-            }
             cal.ram_samples = seed.ram.ring;
             cal.ram_first_units = cal.ram_first_units.max(seed.ram.first_units);
             cal.ram_startup_mb = cal.ram_startup_mb.max(seed.ram.startup_mb);
@@ -219,6 +222,11 @@ impl VramLedger {
                 return None;
             }
         };
+        // A memory kill on a unified device caps the next start too.
+        let unified = state
+            .gpus
+            .get(&key.1)
+            .is_some_and(|device| device.unified_ram_mb.is_some());
         let Some(cal) = state.calibration.get_mut(&key) else {
             Self::note_unpersistable_locked(&mut state.profile_skip_logged, &key, "no_calibration");
             return None;
@@ -236,7 +244,7 @@ impl VramLedger {
         // restart at the last reduced limit even if the fit changed meanwhile.
         let ram_retry_units = cal
             .death_cap_units
-            .filter(|_| entry.has_ram_side())
+            .filter(|_| entry.has_ram_side() || unified)
             .map(|limit| {
                 if cal.death_confirmations > 0 {
                     limit / 2

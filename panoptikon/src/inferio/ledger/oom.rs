@@ -148,6 +148,7 @@ impl VramLedger {
             if let Some(cal) = state.calibration.get_mut(&key) {
                 cal.floor_strikes = 0;
                 cal.consecutive_deaths = 0;
+                cal.last_death_units = None;
             }
             return None;
         }
@@ -159,13 +160,28 @@ impl VramLedger {
                 .is_some_and(|last| last.elapsed() >= DEATH_VERDICT_LAPSE)
             {
                 cal.consecutive_deaths = 0;
+                cal.last_death_units = None;
                 entry.oom_at_floor = 0;
             }
         }
         let mut strikes = 0;
         if fatal {
             let cal = state.calibration.entry(key.clone()).or_default();
-            cal.consecutive_deaths = cal.consecutive_deaths.saturating_add(1);
+            // A kill at no more than half the last killed batch is the halving
+            // still working, not a restart loop.
+            let mut halving = false;
+            if matches!(event, FloorEvent::Death) {
+                let units = attempted
+                    .map(|batch| batch.units)
+                    .or(charge.map(|charge| charge.unit_budget));
+                halving = units
+                    .zip(cal.last_death_units)
+                    .is_some_and(|(units, last)| units.saturating_mul(2) <= last);
+                cal.last_death_units = units;
+            }
+            if !halving {
+                cal.consecutive_deaths = cal.consecutive_deaths.saturating_add(1);
+            }
             strikes = cal.consecutive_deaths;
         }
         if at_floor {

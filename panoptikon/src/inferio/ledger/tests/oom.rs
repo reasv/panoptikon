@@ -494,6 +494,19 @@ fn three_deaths_in_a_row_at_one_unit_condemn_the_model() {
     assert!(cpu.was_condemned("g/a", "CPU"));
 }
 
+/// Kills that each halve the batch are progress towards a size that fits.
+/// Repeats at one unit still condemn.
+#[test]
+fn deaths_that_keep_halving_the_batch_do_not_condemn_the_model() {
+    let cpu = cpu_ledger(no_margin());
+    for units in [64, 32, 16, 8, 4, 2, 1] {
+        assert!(seed_window(&cpu, units, WindowOutcome::WorkerDied).is_none());
+        assert!(!cpu.was_condemned("g/a", "CPU"), "{units}");
+    }
+    assert!(seed_window(&cpu, 1, WindowOutcome::WorkerDied).is_none());
+    assert!(seed_window(&cpu, 1, WindowOutcome::WorkerDied).is_some());
+}
+
 /// Even a model without a reported device footprint must respect the
 /// crash cooldown. It should need no reservation once the cooldown lapses.
 #[tokio::test]
@@ -589,8 +602,8 @@ async fn a_verdict_reached_by_deaths_lapses() {
     }
 }
 
-/// Any fatal window counts toward a crash loop. Ordinary device errors stay local
-/// to a replica. A replica that struck out-of-memory errors and was
+/// Fatal windows count toward a crash loop across batch sizes, except a kill at
+/// half the last killed batch. Ordinary device errors stay local to a replica. A replica that struck out-of-memory errors and was
 /// then replaced leaves none behind.
 #[test]
 fn repeated_deaths_count_across_sizes_but_device_errors_stay_local() {
@@ -602,7 +615,8 @@ fn repeated_deaths_count_across_sizes_but_device_errors_stay_local() {
     );
     let key = ("g/a".to_owned(), "CPU".to_owned());
     assert_eq!(cpu.lock().calibration[&key].death_cap_units, Some(1));
-    assert!(seed_window(&cpu, 2, died).is_none(), "the second");
+    assert!(seed_window(&cpu, 2, died).is_none(), "halved to one unit");
+    assert!(seed_window(&cpu, 2, died).is_none(), "the second to count");
     assert!(seed_window(&cpu, 2, died).is_some(), "the third");
 
     // No room for one item: two out-of-memory strikes on one replica.
