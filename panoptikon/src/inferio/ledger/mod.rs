@@ -324,6 +324,10 @@ pub const OOM_MARGIN_STEP: f64 = 1.1;
 /// A later failure can still reflect an underestimated pool ratio.
 pub const OOM_MARGIN_MAX_STEPS: u32 = 3;
 
+/// Allocated MiB above the stored price, and more than twice that price, at
+/// which a clean batch shows the stored measurements are too low.
+pub const LOW_PRICE_MIN_MB: f64 = 512.0;
+
 /// Allocated delta below which a batch's pool ratio is allocator granularity,
 /// not a margin.
 pub const POOL_MARGIN_MIN_DELTA_MB: u64 = 64;
@@ -1216,6 +1220,8 @@ struct Ingested {
     negative: bool,
     /// Samples that entered the cost fit.
     fit_samples: usize,
+    /// A batch cost far more than the stored price ([`LOW_PRICE_MIN_MB`]).
+    stored_price_low: bool,
     /// The window ran at its budget: enough work in hand, no memory
     /// pressure, and a batch reached [`FULL_BATCH_RATIO`] of it or had no
     /// room for the next item. Only such a window counts for the gain rule.

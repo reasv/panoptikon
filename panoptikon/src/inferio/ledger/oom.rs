@@ -321,6 +321,23 @@ impl VramLedger {
         );
     }
 
+    /// Drop a stored price that a clean batch showed to be far too low.
+    pub(super) fn drop_disproved_price_locked(
+        state: &mut LedgerState,
+        worker: WorkerId,
+        charge: GrantCharge,
+    ) {
+        let Some(entry) = state.workers.get(&worker) else {
+            return;
+        };
+        let key = (entry.inference_id.clone(), entry.gpu.clone());
+        if let Some(cal) = state.calibration.get_mut(&key)
+            && cal.price_is_stored
+        {
+            Self::drop_stored_price_locked(cal, &key, charge);
+        }
+    }
+
     /// Go on from this process's own measurements, and have the store do the
     /// same. Otherwise a stored ring that is too low outvotes the few sizes a
     /// short job measures, and every restart runs out of memory again.
@@ -351,11 +368,11 @@ impl VramLedger {
         tracing::info!(
             model = %key.0,
             gpu = %key.1,
-            failed_at_units = charge.unit_budget,
+            unit_budget = charge.unit_budget,
             booked_mb = charge.mb,
             samples_kept = cal.samples.len(),
-            "a batch ran out of memory with its booked room free: dropped the \
-             stored memory measurements of this model"
+            "a batch needed more memory than booked: dropped the stored memory \
+             measurements of this model"
         );
     }
 

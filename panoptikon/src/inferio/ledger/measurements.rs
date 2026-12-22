@@ -949,6 +949,16 @@ impl VramLedger {
             cal.samples_here.clear();
         }
         cal.startup_worker = first_here.then_some(worker);
+        // One unit is left out: start-up memory can exceed its price.
+        let stored_price_low = cal.price_is_stored
+            && cal.fit.is_some_and(|fit| {
+                fit_samples.iter().any(|sample| {
+                    let price =
+                        (fit.intercept_mb + fit.slope_mb_per_unit * sample.units as f64).max(0.0);
+                    let cost = sample.delta_mb as f64;
+                    sample.units > 1 && cost > 2.0 * price && cost - price > LOW_PRICE_MIN_MB
+                })
+            });
         for sample in fit_samples {
             push_fit_sample(&mut cal.samples, sample);
             push_fit_sample(&mut cal.samples_here, sample);
@@ -1058,6 +1068,7 @@ impl VramLedger {
             filled_item_cap: filled_cap,
             negative,
             fit_samples: fit_sample_count,
+            stored_price_low,
             at_budget: !queue_bound && !pressure && ran_full,
             filled: !queue_bound && !ram_bound && ran_full,
             grew_pool: window_grew_pool,

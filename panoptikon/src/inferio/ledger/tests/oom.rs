@@ -1406,11 +1406,17 @@ fn a_full_step_close_to_the_room_limit_can_raise_the_margin() {
 
 /// A store whose measurements are ten times too low, and runs of three
 /// windows each: a run that failed leaves its own measurements in place of the
-/// stored ones, so later runs do not fail again.
+/// stored ones, so later runs do not fail again. The same where the system
+/// pages, so that a batch over the room is slow but clean.
 #[test]
 fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
     // The room the queue leaves unused, or a room that sizes the window.
-    for units in [400, u64::MAX] {
+    for (units, pages) in [
+        (400, false),
+        (u64::MAX, false),
+        (400, true),
+        (u64::MAX, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         // One run: a batch costs `cost` MiB a unit and fails over 1,000 MiB.
         let run = |cost: u64, room_mb: u64, windows: usize| {
@@ -1440,8 +1446,10 @@ fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
                 let size = token.grant().unit_budget;
                 if size * cost > room_mb {
                     failures += 1;
-                    token.finish(OUT_OF_MEMORY);
-                    continue;
+                    if !pages {
+                        token.finish(OUT_OF_MEMORY);
+                        continue;
+                    }
                 }
                 let sizes = [size, (size / 2).max(1)];
                 let batches = sizes.map(|units| measurement(units, 0, cost * units));
@@ -1460,7 +1468,8 @@ fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
         assert!(runs[0].0 > 0, "{runs:?}");
         assert!(runs[3..].iter().all(|run| run.0 == 0), "{runs:?}");
         let (_, slope, largest) = runs[5];
-        assert!((slope - 10.0).abs() < 1e-9 && largest <= 100, "{runs:?}");
+        assert!((slope - 10.0).abs() < 1e-9, "{runs:?}");
+        assert!(pages || largest <= 100, "{runs:?}");
     }
 }
 
