@@ -3558,3 +3558,65 @@ async fn a_restart_books_the_allowance_plus_the_stored_base() {
     drop(guard);
     assert_eq!(load_claims(&ledger, cpu::DEVICE_KEY), (0, 0));
 }
+
+/// Text batches can use no host RAM the worker can measure, so a price never
+/// comes. The model still sets a working size and grows past its seed.
+#[test]
+fn a_model_without_a_host_ram_cost_still_grows() {
+    const TOKENS_PER_ITEM: u64 = 50;
+    let tokens = CostDimension {
+        unit: CostUnit::Token,
+        aggregation: Some(CostAggregation::MaxTimesCount),
+        ..item_cost(400)
+    };
+    for (cost, units_per_item) in [(item_cost(8), 1), (tokens, TOKENS_PER_ITEM)] {
+        // The growth of every batch, and what stays after each tenth window.
+        for (growth_mb, leak_mb) in [(0, 0), (3, 0), (0, 1)] {
+            let ledger = host(&[GPU], None);
+            ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
+            let (handle, admission) = cold_gpu_replica(&ledger, "g/text", GPU, cost.clone());
+            let seed = u64::from(cost.seed_units.unwrap());
+            let mut largest = 0;
+            for window in 0..60 {
+                admission.note_remaining_items(Some(u64::MAX));
+                let window_units = WindowUnits {
+                    total: u64::MAX,
+                    largest: units_per_item,
+                };
+                let token = admission
+                    .request_grant_byte_bound(window_units, None, 1, 0, false)
+                    .unwrap();
+                let budget = token.grant().unit_budget;
+                let cap = token.grant().user_cap_items.map_or(u64::MAX, u64::from);
+                let items = (budget / units_per_item).clamp(1, cap);
+                let units = items * units_per_item;
+                assert!(
+                    units <= (2 * largest).max(units_per_item),
+                    "{units} after {largest}"
+                );
+                largest = largest.max(units);
+                let level = RSS_AT_LOAD_MB + leak_mb * (window / 10);
+                let batch = |batch: BatchMeasurement| BatchMeasurement {
+                    items: Some(items),
+                    peak_rss_mb: Some(level + growth_mb),
+                    rss_after_mb: Some(level),
+                    ..batch
+                };
+                let rate = ladder_rate(&RISING, units);
+                let mut batches = vec![batch(BatchMeasurement {
+                    duration_ms: Some(units as f64 * 1000.0 / rate),
+                    ..measurement(units, 0, 10 * units + 100)
+                })];
+                batches
+                    .extend((1..WINDOW_DEPTH_MULTIPLIER).map(|_| batch(warm_batch(units, rate))));
+                handle.lock().unwrap().record_measurements(batches);
+                token.finish(WindowOutcome::Responded { oom: None });
+            }
+            let working = row(&ledger, "g/text").knee_units;
+            assert!(
+                largest >= 8 * seed && working.is_some_and(|working| working >= 4 * seed),
+                "growth {growth_mb} leak {leak_mb} seed {seed}: ran {largest}, working {working:?}"
+            );
+        }
+    }
+}

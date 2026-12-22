@@ -532,15 +532,15 @@ impl VramLedger {
         };
         let band = self.budgets.for_gpu(&entry.gpu).knee_dispersion_in_force();
         let deflated = entry.deflation > 0;
-        // Neither the cold item cap nor a step toward a larger opening
-        // target establishes a working size. A shape ceiling or death cap
+        // Neither a cut by the cold item cap nor a step toward a larger
+        // opening target establishes a working size. A shape ceiling or death cap
         // below that target holds the replica, and the size it holds it at
         // is its working size; not a larger one, run before this window
         // set the ceiling.
         let held = Self::batch_ceiling_locked(state, entry)
             .map_or(charge.size_asked, |ceiling| charge.size_asked.min(ceiling));
         let working_up = (entry.has_ram_side() || entry.opening_units > entry.seed_units)
-            && (charge.item_cap.is_some() || charge.unit_budget != held);
+            && charge.unit_budget != held;
         // Unlike the trial cadence, the shape ceiling is not stored.
         let shape_held = shape_ceiling_for(cal_locked(state, entry), entry);
         let key = (entry.inference_id.clone(), entry.gpu.clone());

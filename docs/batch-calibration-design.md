@@ -1094,7 +1094,10 @@ booked centrally on the CPU device. It is never a throughput signal.
   bounds the batch as for any replica. A model only ever sent single items
   stays capped, which changes nothing: its windows are one-item windows.
   No window runs unbooked beyond twice the largest batch
-  already run, and never beyond one seed batch. A request
+  already run, and never beyond one seed batch before a seed batch has
+  run. Text batches can use no measurable host RAM (seen as 0 to 12 KiB a
+  batch), so a price may never come: the batch then keeps growing on the
+  gain rule, a doubling at a time, and nothing is booked. A request
   of several items still runs whole in its window, at the cap per batch; for
   a count-priced model the cap is the unit budget too.
 - **What a capped window changes.** The grant reads `squeezed` for the

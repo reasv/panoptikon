@@ -378,8 +378,8 @@ impl VramLedger {
     /// CPU device's headroom (its cap, reserve and other processes' usage,
     /// net of every booking) plus this replica's own resident growth no
     /// booking claims. Zero units means the dispatcher must wait. A cold
-    /// worker with positive room targets the seed under a separate item cap
-    /// until a measurement supplies a price.
+    /// worker with positive room targets the seed, or twice its largest batch,
+    /// under a separate item cap until a measurement supplies a price.
     pub(super) fn ram_ceiling_locked(
         &self,
         state: &LedgerState,
@@ -394,10 +394,13 @@ impl VramLedger {
         let Some(mut cost) = cal.and_then(|cal| cal.ram_cost.clone()) else {
             // A cold worker has no evidence that one item fits below
             // the reserve. Do not send all such workers out at once.
+            // Text batches can use no measurable host RAM, so a price may
+            // never come: allow a doubling of what ran without one.
+            let ran = entry.ram_ran_units.saturating_mul(RATCHET_FACTOR);
             return Some(RamCeiling {
                 units: if headroom > 0 { u64::MAX } else { 0 },
                 target: if headroom > 0 {
-                    entry.seed_units.max(1)
+                    entry.seed_units.max(ran).max(1)
                 } else {
                     1
                 },
