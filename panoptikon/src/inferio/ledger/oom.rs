@@ -336,9 +336,11 @@ impl VramLedger {
         cal.fit = None;
         cal.fit_is_local = false;
         cal.anchor_measured_here = cal.max_units_measured_here > 0;
-        cal.max_units_measured = match cal.max_units_measured_here {
-            0 => (charge.unit_budget / 2).max(1),
-            measured => measured,
+        cal.max_units_measured = if cal.anchor_measured_here {
+            cal.max_units_measured_here
+        } else {
+            // Zero stays zero: no profile conferred an anchor.
+            cal.max_units_measured.min((charge.unit_budget / 2).max(1))
         };
         if let Some(persisted) = &mut cal.persisted {
             persisted.anchor = 0;

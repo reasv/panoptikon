@@ -2032,9 +2032,9 @@ Worker, per batch within its window:
     still free, the model goes on with the samples this process measured.
     For a window the room sized, the first failure only raises the margin
     and the second drops the price. The ratchet restarts at the largest
-    size this process ran, or at half the failed one, and the next store
-    write replaces the stored ring, fit and anchor instead of merging. A
-    needless drop costs one relearning.
+    size this process ran, or at most at half the failed one, and the next
+    store write replaces the stored ring, fit and anchor instead of merging.
+    A needless drop costs one relearning.
   - Known limits. Another process's usage that jumps during a room-sized
     window and is gone again by settle still raises the margin. A stored
     correction applies only to the same GPU identity, generator and torch
