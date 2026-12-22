@@ -564,15 +564,29 @@ impl CacheState {
     }
 
     /// Evict oldest while over size; `lru_size <= 0` evicts the new entry too.
+    /// Otherwise a model that is loading or answering stays, over size, until
+    /// a later call finds it free or it expires. Two callers of one slot would
+    /// else throw away each other's load again and again.
     fn resize(&mut self, cache_key: &str, lru_size: i64) -> Vec<String> {
         let mut unloads = Vec::new();
         let Some(lru) = self.lru_caches.get_mut(cache_key) else {
             return unloads;
         };
         while lru.len() as i64 > lru_size {
-            let Some((evicted, _)) = lru.pop_front() else {
+            let evictable = if lru_size > 0 {
+                lru.len() - 1
+            } else {
+                lru.len()
+            };
+            let Some(evicted) = lru
+                .keys()
+                .take(evictable)
+                .find(|id| lru_size <= 0 || !self.pins.contains_key(*id))
+                .cloned()
+            else {
                 break;
             };
+            lru.remove(&evicted);
             if let Some(refs) = self.cache_refs.get_mut(&evicted) {
                 refs.remove(cache_key);
                 if refs.is_empty() {
@@ -2167,6 +2181,24 @@ mod tests {
         cache.touch_load("g/b", "k", 2, -1, now);
         let unloads = cache.touch_load("g/d", "k", 2, -1, now);
         assert_eq!(unloads, vec!["g/c".to_string()], "renewal reorders");
+    }
+
+    /// A second model of a full slot does not evict one that is loading or
+    /// answering. The slot is back to size at the first call that finds it free.
+    #[test]
+    fn a_pinned_model_is_not_evicted_by_another_of_its_slot() {
+        let now = Local::now();
+        let mut cache = CacheState::default();
+        cache.touch_load("g/a", "k", 1, -1, now);
+        cache.pin("g/a");
+        assert!(cache.touch_load("g/b", "k", 1, -1, now).is_empty());
+        assert!(cache.refs_non_empty("g/a") && cache.refs_non_empty("g/b"));
+        assert_eq!(cache.touch_load("g/c", "k", 1, -1, now), ["g/b"]);
+        cache.unpin("g/a");
+        assert_eq!(cache.touch_load("g/c", "k", 1, -1, now), ["g/a"]);
+        // A caller that keeps nothing still keeps nothing.
+        cache.pin("g/c");
+        assert_eq!(cache.touch_load("g/c", "k", 0, -1, now), ["g/c"]);
     }
 
     /// A model unloads only when its last cache-key reference goes, whether
