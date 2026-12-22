@@ -487,8 +487,9 @@ data (an unclassified failure leaves the item selectable, so it is reprocessed
 in full next run).
 
 Failures eligible for whole-item re-queue skip isolation. After a worker
-death the re-queued items run one input per batch: the input that killed it
-then dies alone instead of taking its batch with it again. HTTP 429, 502
+death the re-queued items run one input per request, and at most three such
+requests share a batch, so an input that kills the worker again takes at most
+two others with it. HTTP 429, 502
 and ordinary 503 responses use the bounded HTTP backoff and endpoint
 failover. After that, check rate limits, proxy connection limits and
 queue timeouts. A 503 `model_unloaded` identifies an unload or shutdown

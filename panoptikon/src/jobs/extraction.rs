@@ -595,8 +595,8 @@ fn job_ending(
 ) -> DataLogUpdate {
     let unsettled = unsettled_failures(counters.errors, counters.input_errors);
     let (outcome, reason) = if let Some(reason) = abort.reason() {
-        if matches!(abort.0.get(), Some(StopReason::Frozen)) && counters.processed > counters.errors
-        {
+        // A failed job's outputs are deleted in atomic mode; keep any success.
+        if counters.processed > counters.errors {
             (
                 OUTCOME_PARTIAL,
                 Some(format!(
@@ -4394,6 +4394,29 @@ mod tests {
         let abort = JobAbort::default();
         abort.freeze();
         assert!(abort.reason().unwrap().contains("proxy"));
+    }
+
+    /// Atomic mode deletes the outputs of a failed job, so a job stopped
+    /// after some items succeeded is partial, whatever stopped it.
+    #[test]
+    fn a_job_stopped_after_a_success_keeps_its_outputs() {
+        let stops: [fn(&JobAbort); 2] = [|abort| abort.set("cooldown".into()), JobAbort::freeze];
+        for stop in stops {
+            for (errors, outcome) in [(1, OUTCOME_PARTIAL), (100, OUTCOME_FAILED)] {
+                let abort = JobAbort::default();
+                stop(&abort);
+                let counters = JobCounters {
+                    total: 101,
+                    processed: 100,
+                    errors,
+                    ..Default::default()
+                };
+                let failure = classify_extraction_job_failure(100, errors, 0);
+                let update = job_ending(&counters, failure, &abort, 1);
+                assert_eq!(update.outcome, outcome);
+                assert!(update.failure_reason.is_some());
+            }
+        }
     }
 
     #[test]
