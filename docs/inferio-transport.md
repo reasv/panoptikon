@@ -68,7 +68,10 @@ environment — today's only mechanism.
 The transport is resolved by a one-time probe (`GET /cache`, the cheapest
 thing the surface serves) sent with prior knowledge. *Any* answer proves the
 peer speaks h2c — a 404 or a 500 is as good as a 200, because reading a status
-at all means the frames parsed.
+at all means the frames parsed. A 403 is checked over HTTP/1.1 too: servers
+up to v0.1.10 find no host in an HTTP/2 request, so a policy that matches on
+`hosts` refuses it. If HTTP/1.1 is not refused, it is used for a minute, then
+the probe repeats, so an upgraded server gets HTTP/2 back.
 
 **A downgrade is only ever recorded on positive evidence.** It is recorded
 once and only a predict-time connection error clears it, so one wrong memo

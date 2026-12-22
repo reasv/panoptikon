@@ -407,7 +407,8 @@ impl Remembered {
 enum Memo {
     /// Protocol evidence: remembered for the life of the process.
     Settled,
-    /// The probe timed out: HTTP/1.1 for [`PROVISIONAL_MEMO_TTL`].
+    /// The probe timed out, or only HTTP/1.1 got past a 403: HTTP/1.1 for
+    /// [`PROVISIONAL_MEMO_TTL`].
     Provisional,
     /// No evidence at all; the next call probes again.
     Unrecorded,
@@ -1045,7 +1046,7 @@ const PREDICT_MAX_DELAY: Duration = Duration::from_secs(5);
 /// Transport probe deadline: the clients have no request timeout and every
 /// caller waits behind the prober.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long HTTP/1.1 stands after a probe timed out, before re-probing.
+/// How long a provisional HTTP/1.1 stands before re-probing.
 const PROVISIONAL_MEMO_TTL: Duration = Duration::from_secs(60);
 /// An h2 lane with a request open pings its peer after this long without a
 /// frame from it.
@@ -1179,12 +1180,26 @@ impl InferenceApiClient {
             None => self.probe_h2c().await,
         };
         match first {
-            Ok(version) if self.endpoint.tls => {
-                if version == reqwest::Version::HTTP_2 {
+            Ok(response) if self.endpoint.tls => {
+                if response.version() == reqwest::Version::HTTP_2 {
                     (Transport::H2c, Memo::Settled, "ALPN selected h2")
                 } else {
                     (Transport::Http11, Memo::Settled, "ALPN selected HTTP/1.1")
                 }
+            }
+            // Panoptikon v0.1.10 and older find no host in an HTTP/2 request,
+            // so a policy that matches on the host refuses every one.
+            Ok(response)
+                if response.status() == reqwest::StatusCode::FORBIDDEN
+                    && self.probe_http11().await.is_ok_and(|response| {
+                        response.status() != reqwest::StatusCode::FORBIDDEN
+                    }) =>
+            {
+                (
+                    Transport::Http11,
+                    Memo::Provisional,
+                    "the peer refused HTTP/2 with a 403 but not HTTP/1.1; provisional",
+                )
             }
             Ok(_) => (
                 Transport::H2c,
@@ -1224,7 +1239,7 @@ impl InferenceApiClient {
                     Memo::Settled,
                     "the peer answered HTTP/2 with prior knowledge",
                 ),
-                Err(second) if self.peer_answers_http11().await => {
+                Err(second) if self.probe_http11().await.is_ok() => {
                     warn!(
                         endpoint = %self.api_url,
                         error = %second,
@@ -1255,23 +1270,21 @@ impl InferenceApiClient {
     }
 
     /// One `GET /cache` probe; any status proves the frames parsed.
-    async fn probe_cache(&self, client: &reqwest::Client) -> reqwest::Result<reqwest::Version> {
+    async fn probe_cache(&self, client: &reqwest::Client) -> reqwest::Result<reqwest::Response> {
         client
             .get(format!("{}/cache", self.api_url))
             .timeout(PROBE_TIMEOUT)
             .send()
             .await
-            .map(|response| response.version())
     }
 
-    async fn probe_h2c(&self) -> reqwest::Result<reqwest::Version> {
+    async fn probe_h2c(&self) -> reqwest::Result<reqwest::Response> {
         self.probe_cache(&self.endpoint.h2_seed.raw).await
     }
 
-    /// Whether the peer answers over HTTP/1.1, proving an h2 failure was about
-    /// the protocol.
-    async fn peer_answers_http11(&self) -> bool {
-        self.probe_cache(&self.endpoint.h1.raw).await.is_ok()
+    /// An answer proves an h2 failure was about the protocol.
+    async fn probe_http11(&self) -> reqwest::Result<reqwest::Response> {
+        self.probe_cache(&self.endpoint.h1.raw).await
     }
 
     /// Whether a failed probe could be the peer refusing HTTP/2: neither a
@@ -4311,6 +4324,32 @@ pub(crate) mod tests {
             .expect_err("the port is closed");
         assert!(err.is_connect());
         assert!(!InferenceApiClient::could_be_an_http2_refusal(&err));
+    }
+
+    /// Servers up to v0.1.10 refuse every HTTP/2 request under a policy that
+    /// matches on the host. HTTP/1.1 is used until they are upgraded; a policy
+    /// that refuses both says nothing about the protocol.
+    #[tokio::test]
+    async fn a_peer_that_forbids_only_http2_is_used_over_http11() {
+        for (http11, transport) in [
+            (axum::http::StatusCode::OK, Transport::Http11),
+            (axum::http::StatusCode::FORBIDDEN, Transport::H2c),
+        ] {
+            let router =
+                Router::new().fallback(move |request: axum::extract::Request| async move {
+                    match request.version() {
+                        axum::http::Version::HTTP_2 => axum::http::StatusCode::FORBIDDEN,
+                        _ => http11,
+                    }
+                });
+            let listener = loopback_listener().await;
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let client = InferenceApiClient::new_with_metadata_cache(base, false).unwrap();
+            assert_eq!(client.transport().await, transport);
+            let memo = client.endpoint.transport.read().await.unwrap();
+            assert_eq!(memo.expires.is_some(), transport == Transport::Http11);
+        }
     }
 
     /// Every phase of a transport failure is classified by where the request
