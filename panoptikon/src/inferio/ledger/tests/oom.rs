@@ -1314,7 +1314,7 @@ fn out_of_memory_windows_raise_the_pool_margin_three_times_at_most() {
     for _ in 0..6 {
         budgets.push(room_window(&handle, &admission, OUT_OF_MEMORY).0);
         // Repay the deflation, so the room is what sizes the next window.
-        for _ in 0..CLEAN_WINDOWS_TO_RESTORE {
+        while ledger.health()[0].workers[0].deflation > 0 {
             room_window(&handle, &admission, CLEAN);
         }
     }

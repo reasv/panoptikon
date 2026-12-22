@@ -2176,6 +2176,11 @@ Worker, per batch within its window:
   seed, down to a single unit: the seed is where the ramp *starts*, not a promise
   to a worker that just OOMed; the real floor is at pack time (a batch is never
   smaller than one item).
+- **A size that fails again right after it was restored waits longer.** N is 3,
+  and doubles with each such relapse up to 48. Without that, a limit admission
+  cannot see (measured with a capped allocator on Windows) made Florence-2 fail
+  once in every four windows for a whole job. N clean windows at the restored
+  size set it back to 3.
 - **Deflation is bounded and repaid by time as well as by windows.** The
   counter was measured as an uncapped debt register: 108 levels on a shipped
   model in one phase, **8 074 levels in

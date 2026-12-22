@@ -834,6 +834,8 @@ impl VramLedger {
                 deflation: 0,
                 deflation_repaid_at: None,
                 clean_windows: 0,
+                restored: false,
+                relapses: 0,
                 settled_windows: 0,
                 ran_batches: 0,
                 fit_watermark: 0,

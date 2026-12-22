@@ -172,6 +172,47 @@ fn deflation_halves_and_clean_windows_restore() {
     assert_eq!(token.grant().unit_budget, 1, "one unit, and no lower");
 }
 
+/// A size that fails again each time it is given back is tried ever less
+/// often: a limit the ledger cannot see must not cost a batch in every four.
+/// Once it holds, the short wait is back.
+#[test]
+fn a_size_that_keeps_failing_is_given_back_ever_later() {
+    let ledger = ledger(100_000, no_margin());
+    let handle = loaded(Some(1000), Some(0));
+    let admission = ledger
+        .register_worker("g/a", item_cost(4), &handle, None)
+        .unwrap();
+    push_memory(&handle, 90_000, 0);
+    for expected in [4, 8, 16, 32] {
+        measured_window(&handle, &admission, expected);
+    }
+    let deflation = || ledger.health()[0].workers[0].deflation;
+    let fail = || {
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        token.finish(WindowOutcome::Responded {
+            oom: Some(ErrorFrameOom::Prose),
+        });
+    };
+    let windows_until_restored = || {
+        (1..)
+            .find(|_| {
+                clean_window(&admission);
+                deflation() == 0
+            })
+            .unwrap()
+    };
+    for wait in [3, 6, 12, 24, 48, 48] {
+        fail();
+        assert_eq!(deflation(), 1);
+        assert_eq!(windows_until_restored(), wait);
+    }
+    for _ in 0..48 {
+        clean_window(&admission);
+    }
+    fail();
+    assert_eq!(windows_until_restored(), 3, "the size held for as long");
+}
+
 /// The counter stops at `ceil(log2(budget)) + 1`, one level past what
 /// takes the budget to a single unit.
 #[test]

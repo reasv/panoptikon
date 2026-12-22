@@ -143,8 +143,12 @@ const PRE_FIT_ONE_UNIT_BASE_DIVISOR: u64 = 8;
 /// Age at which a free reading is refreshed by a live driver query.
 pub const EXTERNAL_SAMPLE_MAX_AGE: Duration = Duration::from_secs(10);
 
-/// Consecutive clean windows that repay one level of deflation.
+/// Consecutive clean windows that repay one level of deflation. The wait
+/// doubles each time the size it gives back fails again.
 pub const CLEAN_WINDOWS_TO_RESTORE: u32 = 3;
+
+/// Doublings of [`CLEAN_WINDOWS_TO_RESTORE`]: at most 48 windows.
+const RESTORE_MAX_DOUBLINGS: u32 = 4;
 
 /// Consecutive one-item windows that ran out of memory or spilled to system
 /// RAM, with less room than one item, after which a replica is declared
@@ -816,6 +820,10 @@ struct WorkerEntry {
     deflation_repaid_at: Option<Instant>,
     /// Consecutive clean windows since the last negative sample.
     clean_windows: u32,
+    /// Clean windows gave a larger size back, not yet proven by as many more.
+    restored: bool,
+    /// Times in a row that a size given back failed again.
+    relapses: u32,
     /// Windows settled; the first one's batches are warm-up.
     settled_windows: u64,
     /// Batches run, counted against [`KNEE_WARMUP_BATCHES`].
@@ -1024,18 +1032,28 @@ impl WorkerEntry {
         self.reusable_pool_mb().saturating_sub(self.grants_mb())
     }
 
-    /// Account a clean window: [`CLEAN_WINDOWS_TO_RESTORE`] of them repay one
-    /// level of deflation.
+    /// Account a clean window: [`CLEAN_WINDOWS_TO_RESTORE`] of them, doubled
+    /// per relapse, repay one level of deflation.
     fn note_clean_window(&mut self) {
         self.clean_windows = self.clean_windows.saturating_add(1);
-        if self.deflation > 0 && self.clean_windows >= CLEAN_WINDOWS_TO_RESTORE {
+        if self.clean_windows < CLEAN_WINDOWS_TO_RESTORE << self.relapses {
+            return;
+        }
+        if self.deflation > 0 {
             self.deflation -= 1;
             self.clean_windows = 0;
+            self.restored = true;
+        } else if self.restored {
+            self.restored = false;
+            self.relapses = 0;
         }
     }
 
     /// An OOM or spill: one more halving, capped at [`deflation_cap`].
     fn note_negative_sample(&mut self, anchor: u64) {
+        if std::mem::take(&mut self.restored) {
+            self.relapses = (self.relapses + 1).min(RESTORE_MAX_DOUBLINGS);
+        }
         self.deflation = self
             .deflation
             .saturating_add(1)
