@@ -589,6 +589,17 @@ impl VramLedger {
             }
             return;
         };
+        // The first window at a doubled size ran out of memory or paged.
+        if let Some(before) = cal
+            .doubled_from
+            .filter(|_| charge.unit_budget > working / 2)
+        {
+            if failed || charge.pressure.paging() {
+                cal.knee_units = Some(before);
+                cal.doubling_failed = true;
+            }
+            cal.doubled_from = None;
+        }
         if failed || charge.pressure != mps::MemoryPressure::Normal {
             // The trial is over, or put off under memory pressure, where
             // nothing is measured. The working size keeps what the climb
@@ -608,15 +619,21 @@ impl VramLedger {
             return;
         }
         let mut samples = comparable(&cal.throughput);
-        if metal
+        let short_grow = metal && !cal.doubling_failed;
+        if short_grow
             && cal.trial.is_none()
             && !deflated
             && !charge.squeezed
             && !charge.ram_bound
             && is_short(&rates_at(&samples, working, working / 2), working)
         {
+            // The next trial opens like one from a size nothing measured yet.
             cal.knee_units = Some(working.saturating_mul(2));
-            cal.knee_is_local = true;
+            cal.knee_is_local = false;
+            cal.doubled_from = Some(working);
+            cal.failed_trials = 0;
+            cal.shape_held_trials = 0;
+            cal.retest_after = 0;
             tracing::debug!(
                 model = %key.0,
                 gpu = %key.1,
@@ -682,7 +699,7 @@ impl VramLedger {
             // Room or a ceiling took away a side of the comparison.
             Step::Over
         } else {
-            Self::trial_step(cal, &key, &mut trial, &samples, asked_up, band, metal)
+            Self::trial_step(cal, &key, &mut trial, &samples, asked_up, band, short_grow)
         };
         cal.trial = Some(trial);
         match step {
@@ -847,6 +864,9 @@ impl VramLedger {
     /// moves there while that is clearly within the band of the fastest
     /// ([`HOLD_ERRORS`]).
     ///
+    /// With `short_grow`, no size is tried whose batches are too short
+    /// ([`SHORT_BATCH_MS`]).
+    ///
     /// A comparison the observations cannot decide sends the next window to
     /// the side with fewer of them; on [`TRIAL_SAMPLES`] a side, or after
     /// [`TRIAL_WINDOWS`] windows without a verdict, it counts as not shown.
@@ -857,7 +877,7 @@ impl VramLedger {
         samples: &[(u64, f64)],
         mut asked_up: bool,
         band: f64,
-        metal: bool,
+        short_grow: bool,
     ) -> Step {
         let Some(mut working) = cal.knee_units else {
             return Step::Over;
@@ -962,7 +982,7 @@ impl VramLedger {
             if smaller == 0 {
                 return Step::Over;
             }
-            if metal && is_short(&rates_at(samples, working, smaller), smaller) {
+            if short_grow && is_short(&rates_at(samples, working, smaller), smaller) {
                 return Step::Over;
             }
             let smaller_rates = rates_at(samples, smaller, smaller / 2);

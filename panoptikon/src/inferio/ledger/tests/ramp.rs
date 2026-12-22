@@ -1719,6 +1719,58 @@ fn a_mac_batch_without_a_gain_grows_only_until_it_is_long_enough() {
     }
 }
 
+/// 40 ms and 5 ms an input: at 100 ms a batch is still a third slower than
+/// the fastest. A size stored here before, with a long wait for the next
+/// trial, is doubled, and the trial after that opens at once and is quick.
+#[test]
+fn a_mac_batch_goes_on_growing_by_trial_after_the_short_ones() {
+    let ledger = mps_ledger();
+    ledger.lock().batch_time_only = true;
+    let handle = loaded_mps(Some(110_100));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    push_ram(&handle, 110_100, 90_000, 0, 0);
+    {
+        let mut state = ledger.lock();
+        let key = ("g/a".to_owned(), MPS_GPU.to_owned());
+        let cal = state.calibration.entry(key).or_default();
+        (cal.knee_units, cal.knee_is_local) = (Some(4), true);
+        (cal.failed_trials, cal.retest_after) = (6, 384);
+    }
+    let rate = |units: u64| units as f64 * 1000.0 / (40.0 + 5.0 * units as f64);
+    let budgets: Vec<u64> = (0..12)
+        .map(|_| window_at_the_rate(&handle, &admission, rate))
+        .collect();
+    assert_eq!(budgets[..4], [4, 4, 8, 16]);
+    let size = ledger.health()[0].workers[0].knee_units;
+    assert!(size >= Some(64), "{size:?} {budgets:?}");
+}
+
+/// A short batch doubled to a size that fails: the size before is kept, and
+/// not doubled again.
+#[test]
+fn a_mac_batch_doubled_past_the_memory_goes_back() {
+    let ledger = mps_ledger();
+    ledger.lock().batch_time_only = true;
+    let handle = loaded_mps(Some(110_100));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    push_ram(&handle, 110_100, 90_000, 0, 0);
+    let size = || ledger.health()[0].workers[0].knee_units;
+    for _ in 0..4 {
+        window_at_the_rate(&handle, &admission, |_| 1000.0);
+    }
+    assert_eq!(size(), Some(32));
+    let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(token.grant().unit_budget, 32);
+    token.finish(WindowOutcome::Responded {
+        oom: Some(ErrorFrameOom::Marker),
+    });
+    assert_eq!(size(), Some(16));
+    for _ in 0..4 {
+        window_at_the_rate(&handle, &admission, |_| 1000.0);
+        assert_eq!(size(), Some(16));
+    }
+}
+
 /// The unit budgets of 100 windows of texts of `90..90 + spread` tokens, of
 /// one text each before window `small`, and the working size they end at.
 /// `time` is what a batch of so many texts takes; `compile`, from two random

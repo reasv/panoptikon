@@ -1344,6 +1344,11 @@ struct ModelCalibration {
     /// A trial on this machine moved to it or left it in place; only then
     /// is it persisted.
     knee_is_local: bool,
+    /// The size a short one was doubled from ([`SHORT_BATCH_MS`]), until the
+    /// larger one ran.
+    doubled_from: Option<u64>,
+    /// Such a doubling ran out of memory or paged: only trials move the size.
+    doubling_failed: bool,
     /// The trial in progress. Runtime-only.
     trial: Option<Trial>,
     /// Windows at the working size still to run before the next trial.

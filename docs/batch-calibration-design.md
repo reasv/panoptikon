@@ -323,7 +323,9 @@ compared with what:
   itself.
 - **Short batches on Metal are not compared.** A working size whose batches
   take under 100 ms (`SHORT_BATCH_MS`) doubles after each full window, as
-  far as memory allows, and no trial goes below such a size. Metal compiles
+  far as memory allows, and no trial goes below such a size. If the first
+  window at a doubled size runs out of memory or pages, the size before is
+  kept and from then on only trials move it. Metal compiles
   a graph at a replica's first batch of a shape: 33 ms against 8 ms for four
   texts of MiniLM on an M3 Max. Larger sizes are all new shapes, so they
   looked slow beside warm batches and text jobs stayed at a few texts a
