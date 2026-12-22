@@ -321,7 +321,7 @@ impl VramLedger {
         );
     }
 
-    /// Drop a stored price that a clean batch showed to be far too low.
+    /// Drop a stored price that a batch that ran showed to be too low.
     pub(super) fn drop_disproved_price_locked(
         state: &mut LedgerState,
         worker: WorkerId,

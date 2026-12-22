@@ -411,6 +411,7 @@ impl VramLedger {
             .get(&gpu)
             .is_some_and(|device| device.unified_ram_mb.is_none());
         let mut saw_spill = false;
+        let mut spilled: Vec<FitSample> = Vec::new();
         let mut new_watermark = watermark;
         let mut fit_samples: Vec<FitSample> = Vec::new();
         let mut ram_samples: Vec<FitSample> = Vec::new();
@@ -625,6 +626,19 @@ impl VramLedger {
                 negative = true;
                 saw_oom |= oom;
                 saw_spill |= measurement.spilled;
+                // Not for the fit, but it tells whether the stored price is low.
+                if measurement.spilled
+                    && let (Some(units), Some(peak), Some(at_load)) = (
+                        measurement.units,
+                        measurement.peak_allocated_mb,
+                        allocated_at_load,
+                    )
+                {
+                    spilled.push(FitSample {
+                        units,
+                        delta_mb: peak.saturating_sub(at_load),
+                    });
+                }
                 continue;
             }
             // Pool growth compares the post-batch pool (the peak only from an
@@ -959,14 +973,22 @@ impl VramLedger {
         }
         cal.startup_worker = first_here.then_some(worker);
         // One unit is left out: start-up memory can exceed its price.
+        let room = window.map_or(0, |charge| charge.room) as f64;
         let stored_price_low = cal.price_is_stored
             && cal.fit.is_some_and(|fit| {
-                fit_samples.iter().any(|sample| {
-                    let price =
-                        (fit.intercept_mb + fit.slope_mb_per_unit * sample.units as f64).max(0.0);
-                    let cost = sample.delta_mb as f64;
-                    sample.units > 1 && cost > 2.0 * price && cost - price > LOW_PRICE_MIN_MB
-                })
+                let clean = fit_samples.iter().map(|sample| (sample, false));
+                clean
+                    .chain(spilled.iter().map(|sample| (sample, true)))
+                    .any(|(sample, spilled)| {
+                        let price = (fit.intercept_mb
+                            + fit.slope_mb_per_unit * sample.units as f64)
+                            .max(0.0);
+                        let cost = sample.delta_mb as f64;
+                        let over = spilled || (room > 0.0 && cost > room);
+                        sample.units > 1
+                            && cost - price > LOW_PRICE_MIN_MB
+                            && cost > price * if over { LOW_PRICE_RATIO } else { 2.0 }
+                    })
             });
         for sample in fit_samples {
             push_fit_sample(&mut cal.samples, sample);

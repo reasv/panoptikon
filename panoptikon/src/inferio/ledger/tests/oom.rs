@@ -1407,18 +1407,30 @@ fn a_full_step_close_to_the_room_limit_can_raise_the_margin() {
 /// A store whose measurements are ten times too low, and runs of three
 /// windows each: a run that failed leaves its own measurements in place of the
 /// stored ones, so later runs do not fail again. The same where the system
-/// pages, so that a batch over the room is slow but clean.
+/// pages, so that a batch over the room is slow but clean, or is flagged as
+/// spilled, also with measurements 1.8 times too low.
 #[test]
 fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
+    #[derive(PartialEq)]
+    enum Over {
+        Fails,
+        Pages,
+        Spills,
+    }
     // The room the queue leaves unused, or a room that sizes the window.
-    for (units, pages) in [
-        (400, false),
-        (u64::MAX, false),
-        (400, true),
-        (u64::MAX, true),
+    for (units, stored, cost, room_mb, over) in [
+        (400, 1, 10, 1_000, Over::Fails),
+        (u64::MAX, 1, 10, 1_000, Over::Fails),
+        (400, 1, 10, 1_000, Over::Pages),
+        (u64::MAX, 1, 10, 1_000, Over::Pages),
+        (700, 10, 18, 10_000, Over::Pages),
+        (u64::MAX, 10, 18, 10_000, Over::Pages),
+        (700, 10, 18, 10_000, Over::Spills),
+        (u64::MAX, 10, 18, 10_000, Over::Spills),
     ] {
         let root = tempfile::tempdir().unwrap();
-        // One run: a batch costs `cost` MiB a unit and fails over 1,000 MiB.
+        // One run: a batch costs `cost` MiB a unit; `over` is what it does
+        // beyond the room.
         let run = |cost: u64, room_mb: u64, windows: usize| {
             let store = CalibrationStore::with_debounce(
                 StorePaths {
@@ -1446,13 +1458,16 @@ fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
                 let size = token.grant().unit_budget;
                 if size * cost > room_mb {
                     failures += 1;
-                    if !pages {
+                    if over == Over::Fails {
                         token.finish(OUT_OF_MEMORY);
                         continue;
                     }
                 }
                 let sizes = [size, (size / 2).max(1)];
-                let batches = sizes.map(|units| measurement(units, 0, cost * units));
+                let batches = sizes.map(|units| BatchMeasurement {
+                    spilled: over == Over::Spills && units * cost > room_mb,
+                    ..measurement(units, 0, cost * units)
+                });
                 handle.lock().unwrap().record_measurements(batches.to_vec());
                 token.finish(CLEAN);
                 admission.earn_next_size();
@@ -1461,15 +1476,15 @@ fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
             let seed = store.lookup(&item_query("g/a")).unwrap();
             (failures, seed.slope_mb_per_unit, seed.max_units_measured)
         };
-        let (failures, slope, _) = run(1, 100_000, 12);
-        assert_eq!((failures, slope), (0, 1.0));
+        let (failures, slope, _) = run(stored, 100_000, 12);
+        assert_eq!((failures, slope), (0, stored as f64));
 
-        let runs: Vec<_> = (0..6).map(|_| run(10, 1_000, 3)).collect();
+        let runs: Vec<_> = (0..6).map(|_| run(cost, room_mb, 3)).collect();
         assert!(runs[0].0 > 0, "{runs:?}");
         assert!(runs[3..].iter().all(|run| run.0 == 0), "{runs:?}");
         let (_, slope, largest) = runs[5];
-        assert!((slope - 10.0).abs() < 1e-9, "{runs:?}");
-        assert!(pages || largest <= 100, "{runs:?}");
+        assert!((slope - cost as f64).abs() < 1e-9, "{runs:?}");
+        assert!(over != Over::Fails || largest <= 100, "{runs:?}");
     }
 }
 

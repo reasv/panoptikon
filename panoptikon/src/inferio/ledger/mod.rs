@@ -324,9 +324,11 @@ pub const OOM_MARGIN_STEP: f64 = 1.1;
 /// A later failure can still reflect an underestimated pool ratio.
 pub const OOM_MARGIN_MAX_STEPS: u32 = 3;
 
-/// Allocated MiB above the stored price, and more than twice that price, at
-/// which a clean batch shows the stored measurements are too low.
+/// Allocated MiB above the stored price at which a batch that ran shows the
+/// stored measurements are too low, if it is also over twice the price, or
+/// over [`LOW_PRICE_RATIO`] of it in a batch that spilled or outgrew its room.
 pub const LOW_PRICE_MIN_MB: f64 = 512.0;
+pub const LOW_PRICE_RATIO: f64 = 1.25;
 
 /// Allocated delta below which a batch's pool ratio is allocator granularity,
 /// not a margin.

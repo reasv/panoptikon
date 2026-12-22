@@ -2045,10 +2045,12 @@ Worker, per batch within its window:
     size this process ran, or at most at half the failed one, and the next
     store write replaces the stored ring, fit and anchor instead of merging.
     A needless drop costs one relearning.
-  - **So is one that a clean batch disproves**, on every device. Windows and
-    macOS page instead of failing, and another program's memory can hide a
-    spill. A batch of more than one unit that allocated over twice its stored
-    price, and over 512 MiB more (`LOW_PRICE_MIN_MB`), drops it the same way.
+  - **So is one that a batch that ran disproves**, on every device. Windows
+    and macOS page instead of failing, and another program's memory can hide
+    a spill. A batch of more than one unit that allocated over twice its
+    stored price, and over 512 MiB more (`LOW_PRICE_MIN_MB`), drops it the
+    same way. In a batch that spilled, or allocated more than its room, 1.25
+    times the price is enough (`LOW_PRICE_RATIO`).
   - Known limits. Another process's usage that jumps during a room-sized
     window and is gone again by settle still raises the margin. A stored
     correction applies only to the same GPU identity, generator and torch
