@@ -563,14 +563,12 @@ fn guard_managed_venv(venv: &Path) -> Result<()> {
             managed.display()
         );
     }
-    if let Some(parent) = venv.parent() {
-        guard_venv_directory(parent)?;
-    }
     guard_venv_directory(venv)
 }
 
 /// A symlink at the managed path could redirect a reinstall into an
-/// unrelated environment. The interpreter *inside* a venv can be a link.
+/// unrelated environment. The interpreter *inside* a venv can be a link, and
+/// so can the folder that holds the venv: `runtime/` moved to another disk.
 fn guard_venv_directory(venv: &Path) -> Result<()> {
     match std::fs::symlink_metadata(venv) {
         Ok(metadata) if metadata.is_dir() => {
@@ -600,9 +598,6 @@ fn guard_venv_directory(venv: &Path) -> Result<()> {
 /// itself, its layout directories and each .dist-info directory must be
 /// real directories. Files inside them can be uv's links into its cache.
 fn recovery_site_packages(venv: &Path) -> Result<PathBuf> {
-    if let Some(parent) = venv.parent() {
-        guard_venv_directory(parent)?;
-    }
     guard_venv_directory(venv)?;
     let relative = if cfg!(windows) {
         "Lib/site-packages".to_owned()
@@ -1903,6 +1898,20 @@ mod tests {
                 "path {bad:?} produced: {err}"
             );
         }
+    }
+
+    /// A `runtime/` moved to another disk and linked back keeps working; a
+    /// link at the venv itself is refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_holding_the_venv_can_be_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("disk/venv")).unwrap();
+        let runtime = root.path().join("runtime");
+        std::os::unix::fs::symlink(root.path().join("disk"), &runtime).unwrap();
+        recovery_site_packages(&runtime.join("venv")).unwrap();
+        std::os::unix::fs::symlink("venv", runtime.join("linked")).unwrap();
+        assert!(recovery_site_packages(&runtime.join("linked")).is_err());
     }
 
     /// `uv --version` output parsing and the PATH-uv minimum floor.
