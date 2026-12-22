@@ -69,6 +69,27 @@ def test_text_embeddings_halve_and_keep_input_order():
     assert [int(o[0][0]) for o in outputs] == [1 + i % 30 for i in range(32)]
 
 
+def test_a_search_and_documents_in_one_batch_keep_their_own_prompt():
+    model = _text_model()
+    model.query_prompt_name = {"s2s": "query"}
+    seen = {}
+
+    def encode(texts, normalize_embeddings, batch_size, prompt_name=None):
+        seen.update(dict.fromkeys(texts, prompt_name))
+        return np.array([[len(text)] for text in texts], dtype=np.float32)
+
+    model.model.encode = encode
+    texts = [
+        {"text": "7777", "task": "s2s"},
+        {"text": "1"},
+        {"text": "333", "args": {}},
+        {"text": "22", "task": "s2s"},
+    ]
+    outputs = model.predict([PredictionInput(data=d, file=None) for d in texts])
+    assert [int(deserialize_array(o)[0][0]) for o in outputs] == [4, 1, 3, 2]
+    assert seen == {"7777": "query", "1": None, "333": None, "22": "query"}
+
+
 def test_text_embeddings_report_the_length_the_model_pads_to():
     model = _text_model()
     inputs = [

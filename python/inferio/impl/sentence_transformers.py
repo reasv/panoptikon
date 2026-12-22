@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import Dict, List, Sequence, Type
 
@@ -59,6 +60,27 @@ class SentenceTransformersModel(InferenceModel):
         self._model_loaded = True
 
     def predict(self, inputs: Sequence[PredictionInput]) -> List[bytes]:
+        # One batch can hold a search (`task`, so a prompt) and a job's texts.
+        groups: dict[str, List[int]] = {}
+        for idx, inp in enumerate(inputs):
+            assert isinstance(
+                inp.data, dict
+            ), f"Input must be dict, got {inp.data}"
+            settings = [inp.data.get("task"), inp.data.get("args", {})]
+            groups.setdefault(
+                json.dumps(settings, sort_keys=True, default=repr), []
+            ).append(idx)
+        if len(groups) <= 1:
+            return self._predict_group(inputs)
+        outputs: List[bytes] = [b""] * len(inputs)
+        for members in groups.values():
+            results = self._predict_group([inputs[idx] for idx in members])
+            for idx, result in zip(members, results):
+                outputs[idx] = result
+        return outputs
+
+    def _predict_group(self, inputs: Sequence[PredictionInput]) -> List[bytes]:
+        """Embed inputs that share their `task` and `args`."""
         import numpy as np
 
         # Ensure the model is loaded
@@ -81,6 +103,7 @@ class SentenceTransformersModel(InferenceModel):
 
         batch_args = batch_config.get("args", {})
         assert isinstance(batch_args, dict), "Batch args must be dict"
+        batch_args = dict(batch_args)
 
         if batch_config.get("task") in self.query_prompt_name:
             task = batch_config.get("task")
