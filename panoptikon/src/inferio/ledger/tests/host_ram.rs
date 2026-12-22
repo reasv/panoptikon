@@ -3574,7 +3574,7 @@ fn a_model_without_a_host_ram_cost_still_grows() {
         for (growth_mb, leak_mb) in [(0, 0), (3, 0), (0, 1)] {
             let ledger = host(&[GPU], None);
             ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
-            let (handle, admission) = cold_gpu_replica(&ledger, "g/text", GPU, cost.clone());
+            let (handle, admission) = cold_gpu_replica(&ledger, "g/text", GPU, cost);
             let seed = u64::from(cost.seed_units.unwrap());
             let mut largest = 0;
             for window in 0..60 {
