@@ -1944,7 +1944,8 @@ struct ItemInference {
 
 /// One item's inference. Two failures that are not about the item are handled
 /// first: work left undone (per `InferenceFailure::warrants_resubmission`) is
-/// re-submitted once, and a load-failure cooldown aborts the job (`Ok(None)`).
+/// re-submitted once, one input per batch if a worker died holding it, and a
+/// load-failure cooldown aborts the job (`Ok(None)`).
 /// See docs/failed-media-retry-design.md, "The other half: failures with no
 /// verdict".
 #[allow(clippy::too_many_arguments)]
@@ -1960,6 +1961,7 @@ async fn run_item_inference(
     // Set when the item was re-submitted, for the failure audit.
     requeued_out: &mut bool,
 ) -> anyhow::Result<Option<ItemInference>> {
+    let mut batch_cap = batch_cap;
     let mut requeued = false;
     loop {
         if abort.is_set() {
@@ -1997,6 +1999,11 @@ async fn run_item_inference(
                 *requeued_out = true;
                 counters.lock().await.requeued_items += 1;
                 let failure = inference_failure(&err);
+                if failure.is_some_and(|failure| failure.is_worker_death()) {
+                    // One input of the batch may have caused it. Batched
+                    // together again they would all fail with it.
+                    batch_cap = Some(ISOLATION_MAX_BATCH);
+                }
                 let kind = failure
                     .and_then(|failure| failure.kind.as_deref())
                     .unwrap_or("?");
@@ -5129,6 +5136,8 @@ mod tests {
         let health = Arc::clone(&recovered);
         let ready = Arc::clone(&recovered);
         let seen = Arc::clone(&calls);
+        let one_by_one = Arc::new(AtomicUsize::new(0));
+        let single = Arc::clone(&one_by_one);
         let app = Router::new()
             .route(
                 "/api/inference/health",
@@ -5145,8 +5154,14 @@ mod tests {
             )
             .route(
                 "/api/inference/predict/test/clip",
-                post(move |body: axum::body::Bytes| {
+                post(move |uri: axum::http::Uri, body: axum::body::Bytes| {
                     let attempt = seen.fetch_add(1, SeqCst);
+                    if uri
+                        .query()
+                        .is_some_and(|query| query.contains("max_batch=1"))
+                    {
+                        single.fetch_add(1, SeqCst);
+                    }
                     let ready = ready.load(SeqCst);
                     async move {
                         let text = String::from_utf8_lossy(&body);
@@ -5274,6 +5289,7 @@ mod tests {
                         (5, 4, 2)
                     );
                     assert_eq!(calls.load(SeqCst), 7, "only worker deaths are requeued");
+                    assert_eq!(one_by_one.load(SeqCst), 2, "each one input at a time");
                     assert_eq!(guard.failures.len(), 4);
                     assert!(
                         guard

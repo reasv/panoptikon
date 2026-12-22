@@ -486,7 +486,9 @@ still fails alone fails the whole item transiently rather than writing partial
 data (an unclassified failure leaves the item selectable, so it is reprocessed
 in full next run).
 
-Failures eligible for whole-item re-queue skip isolation. HTTP 429, 502
+Failures eligible for whole-item re-queue skip isolation. After a worker
+death the re-queued items run one input per batch: the input that killed it
+then dies alone instead of taking its batch with it again. HTTP 429, 502
 and ordinary 503 responses use the bounded HTTP backoff and endpoint
 failover. After that, check rate limits, proxy connection limits and
 queue timeouts. A 503 `model_unloaded` identifies an unload or shutdown
