@@ -2961,6 +2961,8 @@ bytes per token, so a fit learned on them can still underestimate the
 memory needed for dense text. Off Metal, Qwen3-VL retries a failed
 allocation with a smaller batch down to a single input. Changing the
 epoch would discard the Metal fits already made at these prices.
+`sentence_transformers` is priced by its token counts for the same
+reason, and keeps its epoch on the same argument.
 
 An ID that changes its group's `unit` stops inheriting `seed_units`,
 `opening_units`, `canvas_pixels`, `tile_grid` and `max_tokens`. A changed

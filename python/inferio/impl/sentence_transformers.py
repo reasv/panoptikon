@@ -28,6 +28,8 @@ class SentenceTransformersModel(InferenceModel):
         self.query_prompt_name = query_prompt_name_map
         self.combine_threshold = combine_threshold
         self._model_loaded: bool = False
+        # Token counts of the window being priced, reused by `predict`.
+        self._token_counts: Dict[str, int] = {}
 
     @classmethod
     def name(cls) -> str:
@@ -97,9 +99,9 @@ class SentenceTransformersModel(InferenceModel):
         )  # Keeps track of which original text each chunk belongs to
 
         # Split texts that exceed the max_seq_length into chunks
+        token_counts = self._count_tokens(input_strings)
         for idx, text in enumerate(input_strings):
-            tokens = tokenizer.encode(text, truncation=False)
-            if len(tokens) <= max_seq_length:
+            if token_counts[idx] <= max_seq_length:
                 all_chunks.append(text)
                 chunk_map.append(idx)
             else:
@@ -190,12 +192,22 @@ class SentenceTransformersModel(InferenceModel):
         }
         if not texts:
             return lengths
-        encoded = self.model.tokenizer(
-            list(texts.values()), truncation=False, verbose=False
-        )["input_ids"]
-        for idx, ids in zip(texts, encoded):
-            lengths[idx] = min(len(ids), self.model.max_seq_length)
+        self._token_counts = {}
+        counts = self._count_tokens(list(texts.values()))
+        self._token_counts = dict(zip(texts.values(), counts))
+        for idx, count in zip(texts, counts):
+            lengths[idx] = min(count, self.model.max_seq_length)
         return lengths
+
+    def _count_tokens(self, texts: List[str]) -> List[int]:
+        known = self._token_counts
+        new = [text for text in dict.fromkeys(texts) if text not in known]
+        if new:
+            encoded = self.model.tokenizer(
+                new, truncation=False, verbose=False
+            )["input_ids"]
+            known = {**known, **dict(zip(new, map(len, encoded)))}
+        return [known[text] for text in texts]
 
     def unload(self) -> None:
         if self._model_loaded:

@@ -670,9 +670,10 @@ the right in steps of 64 when the context size permits it; elsewhere
 the count is the unpadded length and the batch pads to its longest
 member, as `max-times-count` prices it. The padding mask keeps padded
 positions out of the embedding. Mixed image and text inputs keep the
-original price. Implementations without the method, such as
-`sentence_transformers`, keep the byte estimate and pay no tokenizer
-pass.
+original price. `sentence_transformers` counts each text up to the
+model's window and reuses the counts in `predict`, so pricing adds no
+tokenizer pass. Implementations without the method keep the byte
+estimate.
 
 The server sizes the window by bytes. For the largest single input
 it allows one token per byte plus 32 tokens for the prompt and rounding,

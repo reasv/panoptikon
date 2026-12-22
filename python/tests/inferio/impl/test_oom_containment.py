@@ -157,3 +157,16 @@ def test_every_model_with_a_memory_price_shrinks_on_oom():
     for name in sorted(priced):
         source = inspect.getsource(implementations[name])
         assert "run_with_oom_retry(" in source, name
+
+
+def test_pricing_a_window_spares_predict_the_token_count():
+    model = _text_model()
+    counted: list[list[str]] = []
+    tokenizer = model.model.tokenizer
+    model.model.tokenizer = lambda texts, **kw: (
+        counted.append(list(texts)) or tokenizer(texts, **kw)
+    )
+    inputs = _texts(4)
+    model.processed_tokens(inputs)
+    model.predict(inputs)
+    assert len(counted) == 1

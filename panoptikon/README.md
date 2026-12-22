@@ -702,10 +702,9 @@ even if processed alone.
 Token-priced text models are sized by one token per 4 bytes of text.
 Digits, OCR noise and markup can use up to one token per byte, and a
 batch pads every text to its longest one. On every device the worker
-counts the actual tokens of each Qwen3-VL text, including its prompt,
-and uses the larger of the two numbers when building batches. Other
-text models use the byte estimate. Where the model specifies a token
-limit, Auto reserves extra room for a single dense text up to that
+counts the actual tokens of each text for Qwen3-VL (including its prompt)
+and for the Sentence Transformers models, and uses the larger of the two
+numbers when building batches. Where the model specifies a token limit, Auto reserves extra room for a single dense text up to that
 limit without increasing the batch size.
 
 If another application needs memory on a discrete GPU, Auto can ask a
