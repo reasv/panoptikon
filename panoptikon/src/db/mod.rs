@@ -31,6 +31,7 @@ pub(crate) mod system_config;
 pub(crate) mod tags;
 pub(crate) mod vector_quants;
 pub(crate) mod visual_attempts;
+pub(crate) mod worker_deaths;
 // TEMPORARY VERIFICATION HARNESS (int8 remap review) — remove with the file.
 #[cfg(test)]
 pub(crate) mod vq_int8_verify_harness;

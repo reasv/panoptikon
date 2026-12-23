@@ -353,7 +353,7 @@ reason here never puts the file on the skip list.
 ### The other half: failures with no verdict
 
 Everything above is about failures that *are* a verdict on the media, and the
-rule that only those may be persisted is unchanged and load-bearing: a row in
+rule that only those may be persisted there is unchanged and load-bearing: a row in
 `item_extraction_errors` makes the work query skip an item, so writing one for
 a transient failure would suppress a perfectly good file.
 
@@ -425,6 +425,23 @@ A **load-failure cooldown** (`detail.kind = "load_cooldown"`, HTTP 503 with
 last error. If every inference endpoint stops answering its health checks,
 the job stops preparing more items. It reports `partial` if any item
 succeeded and `failed` otherwise. Rerunning the job selects unfinished work.
+
+#### Files that crash the worker
+
+A file that crashes the model on every try kills the worker twice, once in its
+batch and once alone. Two such files in a row reach the cooldown, and the job
+stops. In the same order the next job would stop at the same place.
+
+So the job notes each item the worker died on that did not finish, in
+`worker_deaths` (index.db, `db/worker_deaths.rs`): item, setter and count. The
+note survives the removal of the failed job. The next job for that model runs
+the noted items after all others, fewest deaths first, and those with two or
+more deaths one at a time. At most 10 000 work rows are kept back. The note
+changes only the order: nothing is skipped, and the item stays selected until
+it succeeds or gets a verdict.
+
+When the cooldown stops the job, an item the worker already died on is listed
+in the job's failures with that death. An item that was not tried is not.
 
 The failures endpoint serves all three: the ledger's verdicts, the per-job
 failures, and the jobs behind them — see "Audit surface" below.

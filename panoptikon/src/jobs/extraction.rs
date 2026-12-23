@@ -457,6 +457,9 @@ impl JobCounters {
     }
 }
 
+/// Cap on the work rows a job keeps back for its end; more run in their turn.
+const MAX_HELD_BACK_ROWS: usize = 10_000;
+
 /// Cap on individually recorded unexplained failures per job. The `data_log`
 /// count stays exact; this bounds only the listing.
 const MAX_RECORDED_JOB_FAILURES: usize = 10_000;
@@ -1031,6 +1034,51 @@ async fn run_extraction_job_inner(
         // differ between chunks and some models never drop processed rows, so
         // this set keeps each work unit to one dispatch per job.
         let mut dispatched: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let start_item = async |item: JobInputData| {
+            let loader_permit = loader_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("Extraction job semaphore closed"))?;
+            let model = model.clone();
+            let pool = context.pool.clone();
+            let counters = Arc::clone(&counters);
+            let index_db = job.index_db.clone();
+            let threshold = defaults.threshold;
+            let unit_slots = Arc::clone(&unit_slots);
+            let budget_slots = Arc::clone(&budget_slots);
+            let ledger_shas = Arc::clone(&ledger_shas);
+            let abort = Arc::clone(&abort);
+            Ok::<_, ApiError>(async move {
+                // process_item records and logs its own failures by stage.
+                let _ = process_item(
+                    &index_db,
+                    &model,
+                    job_id,
+                    item,
+                    threshold,
+                    &pool,
+                    loader_permit,
+                    &budget_slots,
+                    budget_capacity,
+                    &unit_slots,
+                    unit_capacity,
+                    batch_cap,
+                    counters,
+                    total_remaining,
+                    &ledger_shas,
+                    detect_outros,
+                    &abort,
+                )
+                .await;
+            })
+        };
+        // Items the worker died on in an earlier job run after all others.
+        let deaths = {
+            let mut conn = open_index_db_read_no_user_data(&job.index_db).await?;
+            crate::db::worker_deaths::for_setter(&mut conn, &model.setter_name).await?
+        };
+        let mut held_back: Vec<(i64, JobInputData)> = Vec::new();
         loop {
             if abort.is_set() {
                 break;
@@ -1063,43 +1111,14 @@ async fn run_extraction_job_inner(
                 let Some(item) = map_job_input(&job.index_db, &job.user_data_db, row).await? else {
                     continue;
                 };
-                let loader_permit = loader_slots
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| ApiError::internal("Extraction job semaphore closed"))?;
-                let model = model.clone();
-                let pool = context.pool.clone();
-                let counters = Arc::clone(&counters);
-                let index_db = job.index_db.clone();
-                let threshold = defaults.threshold;
-                let unit_slots = Arc::clone(&unit_slots);
-                let budget_slots = Arc::clone(&budget_slots);
-                let ledger_shas = Arc::clone(&ledger_shas);
-                let abort = Arc::clone(&abort);
-                tasks.spawn(async move {
-                    // process_item records and logs its own failures by stage.
-                    let _ = process_item(
-                        &index_db,
-                        &model,
-                        job_id,
-                        item,
-                        threshold,
-                        &pool,
-                        loader_permit,
-                        &budget_slots,
-                        budget_capacity,
-                        &unit_slots,
-                        unit_capacity,
-                        batch_cap,
-                        counters,
-                        total_remaining,
-                        &ledger_shas,
-                        detect_outros,
-                        &abort,
-                    )
-                    .await;
-                });
+                if let Some(count) = deaths.get(&item.item_id)
+                    && held_back.len() < MAX_HELD_BACK_ROWS
+                {
+                    held_back.push((*count, item));
+                    continue;
+                }
+                let task = start_item(item).await?;
+                tasks.spawn(task);
             }
             if fetched < WORK_CHUNK_ROWS {
                 break;
@@ -1107,6 +1126,27 @@ async fn run_extraction_job_inner(
         }
         drop(dispatched);
 
+        if !held_back.is_empty() && !abort.is_set() {
+            tasks.finish().await?;
+            tracing::info!(
+                setter = %model.setter_name,
+                rows = held_back.len(),
+                "running the items an inference worker died on in an earlier job"
+            );
+            // Fewest deaths first. An item it happened to twice runs with no
+            // other, so a healthy one gets its turn however many crash.
+            held_back.sort_by_key(|(count, _)| *count);
+            for (count, item) in held_back {
+                if count > 1 {
+                    tasks.finish().await?;
+                }
+                if abort.is_set() {
+                    break;
+                }
+                let task = start_item(item).await?;
+                tasks.spawn(task);
+            }
+        }
         tasks.finish().await?;
         drop(tasks);
 
@@ -1465,6 +1505,7 @@ async fn process_item(
         return Ok(());
     }
     let mut requeued = false;
+    let mut worker_died = false;
     let inference_result = run_item_inference(
         &model.setter_name,
         pool,
@@ -1475,8 +1516,12 @@ async fn process_item(
         &counters,
         abort,
         &mut requeued,
+        &mut worker_died,
     )
     .await;
+    if worker_died && !matches!(inference_result, Ok(Some(_))) {
+        note_worker_death(index_db, model, prepared.item.item_id).await;
+    }
     // The last retry is over. Still-image permits follow any remaining
     // transport clones, independently of the database writer.
     drop(inference_inputs);
@@ -1526,7 +1571,7 @@ async fn process_item(
 
     let inference = match inference_result {
         Ok(Some(inference)) => inference,
-        // This item's request raised the abort: nothing counted.
+        // The job stopped before this item was tried: nothing counted.
         Ok(None) => return Ok(()),
         Err(err) => {
             // Too large to send even alone: a `resource` limit of this host.
@@ -1848,6 +1893,25 @@ async fn clear_ledger_row(
     }
 }
 
+/// Sends the item to the end of the next job for this model. Losing the note
+/// costs only that order.
+async fn note_worker_death(index_db: &str, model: &ModelMetadata, item_id: i64) {
+    let result = call_index_db_writer(index_db, |reply| IndexDbWriterMessage::NoteWorkerDeath {
+        item_id,
+        setter_name: model.setter_name.clone(),
+        reply,
+    })
+    .await;
+    if let Err(err) = result {
+        tracing::warn!(
+            item_id,
+            setter = %model.setter_name,
+            error = ?err,
+            "failed to record that the inference worker died on an item"
+        );
+    }
+}
+
 /// One item's claim on the job's byte budget. All loaders take a loader
 /// slot first, and no loader can wait for more bytes while holding a claim.
 struct ItemBudget<'a> {
@@ -1945,7 +2009,8 @@ struct ItemInference {
 /// One item's inference. Two failures that are not about the item are handled
 /// first: work left undone (per `InferenceFailure::warrants_resubmission`) is
 /// re-submitted once, one input per batch if a worker died holding it, and a
-/// load-failure cooldown aborts the job (`Ok(None)`).
+/// load-failure cooldown aborts the job. An item the worker died holding then
+/// fails with that death; any other was not tried (`Ok(None)`).
 /// See docs/failed-media-retry-design.md, "The other half: failures with no
 /// verdict".
 #[allow(clippy::too_many_arguments)]
@@ -1960,12 +2025,15 @@ async fn run_item_inference(
     abort: &JobAbort,
     // Set when the item was re-submitted, for the failure audit.
     requeued_out: &mut bool,
+    // Set when the worker died holding the item.
+    worker_died_out: &mut bool,
 ) -> anyhow::Result<Option<ItemInference>> {
     let mut batch_cap = batch_cap;
     let mut requeued = false;
+    let mut death: Option<anyhow::Error> = None;
     loop {
         if abort.is_set() {
-            return Ok(None);
+            return death.map_or(Ok(None), Err);
         }
         let err = match run_chunked_inference(
             setter_name,
@@ -1980,18 +2048,22 @@ async fn run_item_inference(
         .await
         {
             Ok(inference) => return Ok(Some(inference)),
-            Err(err) if err.is::<StoppedBeforeSend>() => return Ok(None),
+            Err(err) if err.is::<StoppedBeforeSend>() => {
+                return death.map_or(Ok(None), Err);
+            }
             Err(err) if err.is::<crate::inferio_client::PeerFrozen>() => {
                 abort.freeze();
                 return Err(err);
             }
             Err(err) => err,
         };
+        let died = inference_failure(&err).is_some_and(|failure| failure.is_worker_death());
+        *worker_died_out |= died;
         match classify_item_failure(&err, requeued) {
             InferenceRecovery::Fail => return Err(err),
             InferenceRecovery::Abort(reason) => {
                 abort.set(reason);
-                return Ok(None);
+                return death.map_or(Ok(None), Err);
             }
             InferenceRecovery::Requeue if abort.is_set() => return Err(err),
             InferenceRecovery::Requeue => {
@@ -1999,7 +2071,7 @@ async fn run_item_inference(
                 *requeued_out = true;
                 counters.lock().await.requeued_items += 1;
                 let failure = inference_failure(&err);
-                if failure.is_some_and(|failure| failure.is_worker_death()) {
+                if died {
                     // One input of the batch may have caused it. Batched
                     // together again they would all fail with it.
                     batch_cap = Some(ISOLATION_MAX_BATCH);
@@ -2023,6 +2095,9 @@ async fn run_item_inference(
                          reached this end; re-queueing its work once instead of \
                          recording it as an error"
                     );
+                }
+                if died {
+                    death = Some(err);
                 }
             }
         }
@@ -5361,6 +5436,108 @@ mod tests {
                 "no duplicate output for {id}"
             );
         }
+    }
+
+    /// The cooldown that repeated crashes start stops the job. An item the
+    /// worker died on is listed and noted for the next job's order. One that
+    /// was not tried is neither, nor is one that succeeded on its second try.
+    #[tokio::test]
+    async fn items_the_worker_died_on_are_noted_even_when_the_job_stops() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        const DIED: &str = r#"{"detail":{"kind":"worker_died","message":"gone"}}"#;
+        const COOLDOWN: &str = r#"{"detail":{"kind":"load_cooldown","message":"wait"}}"#;
+        let _test_env = test_data_dir();
+        let files = [
+            (1, "recovers", "C:/data/1.png"),
+            (2, "crashes", "C:/data/2.png"),
+            (3, "crashed_last", "C:/data/3.png"),
+            (4, "untried", "C:/data/4.png"),
+        ];
+        let db = ledger_test_db("extraction_worker_deaths", &files).await;
+        let mut model = image_model();
+        model.input_handler = "md5".into();
+        model.output_type = "clip".into();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/api/inference/predict/test/clip",
+            post(move || {
+                let (status, body) = match calls.fetch_add(1, SeqCst) {
+                    0 | 2 | 3 | 4 => (StatusCode::INTERNAL_SERVER_ERROR, DIED),
+                    1 => (StatusCode::OK, r#"{"outputs":[[1.0]]}"#),
+                    _ => (StatusCode::SERVICE_UNAVAILABLE, COOLDOWN),
+                };
+                let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
+                async move { (status, json, body) }
+            }),
+        );
+        let listener = crate::inferio_client::tests::loopback_listener().await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pool = InferencePool::new(vec![crate::config::InferenceEndpointConfig {
+            base_url: url,
+            weight: 1.0,
+            use_for_jobs: true,
+        }])
+        .unwrap();
+        for run in 1..=2 {
+            let job_id = data_log_job(db, &model).await;
+            let counters = Arc::new(Mutex::new(JobCounters::default()));
+            let abort = JobAbort::default();
+            // The second job meets only the cooldown: nothing was tried.
+            for (id, sha, path) in files {
+                let _ = process_item(
+                    db,
+                    &model,
+                    job_id,
+                    image_item(id, sha, path),
+                    None,
+                    &pool,
+                    Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+                    &Arc::new(Semaphore::new(1024)),
+                    1024,
+                    &Arc::new(UnitBudget::new(64)),
+                    64,
+                    None,
+                    Arc::clone(&counters),
+                    4,
+                    &Default::default(),
+                    false,
+                    &abort,
+                )
+                .await;
+            }
+            assert!(abort.is_set());
+            let listed: Vec<String> = counters
+                .lock()
+                .await
+                .failures
+                .iter()
+                .map(|failure| failure.item_sha256.clone())
+                .collect();
+            let expected: &[&str] = if run == 1 {
+                &["crashes", "crashed_last"]
+            } else {
+                &[]
+            };
+            assert_eq!(listed, expected, "run {run}");
+            let mut conn = crate::db::open_index_db_read_no_user_data(db)
+                .await
+                .unwrap();
+            let noted = crate::db::worker_deaths::for_setter(&mut conn, &model.setter_name)
+                .await
+                .unwrap();
+            assert_eq!(noted, [(2, 1), (3, 1)].into());
+        }
+        note_worker_death(db, &model, 3).await;
+        let mut conn = crate::db::open_index_db_read_no_user_data(db)
+            .await
+            .unwrap();
+        let noted = crate::db::worker_deaths::for_setter(&mut conn, &model.setter_name)
+            .await
+            .unwrap();
+        assert_eq!(noted[&3], 2);
     }
 
     // End to end for a confirmed verdict: an unparseable header is `input`,

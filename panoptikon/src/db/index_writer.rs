@@ -353,6 +353,12 @@ pub(crate) enum IndexDbWriterMessage {
         setter_name: String,
         reply: Reply<i64>,
     },
+    /// The worker died holding this item, which the job did not finish.
+    NoteWorkerDeath {
+        item_id: i64,
+        setter_name: String,
+        reply: Reply<()>,
+    },
     /// Records one non-transient extraction failure
     /// (docs/failed-media-retry-design.md). The reply is what makes a failed
     /// ledger write systemic rather than input-side: the item task returns
@@ -1199,6 +1205,20 @@ impl Actor for IndexDbWriter {
                     .with_transaction(move |conn| {
                         Box::pin(async move {
                             crate::db::extraction_write::finalize_cancelled_job(conn, job_id).await
+                        })
+                    })
+                    .await;
+                let _ = reply.send(result);
+            }
+            IndexDbWriterMessage::NoteWorkerDeath {
+                item_id,
+                setter_name,
+                reply,
+            } => {
+                let result = state
+                    .with_transaction(move |conn| {
+                        Box::pin(async move {
+                            crate::db::worker_deaths::note(conn, item_id, &setter_name).await
                         })
                     })
                     .await;

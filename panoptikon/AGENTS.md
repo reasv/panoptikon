@@ -441,6 +441,8 @@ Behavior (important)
     leaves that item eligible for retry. Keep the specific reason in
     `job_failures`. The UI shows those rows under Failed Files → Job Errors,
     separately from media verdicts. A class filter omits that history.
+    An item the worker died on and did not finish is counted in
+    `worker_deaths`. The next job for the model runs those items last.
     Keep the model ID, required memory and available memory in the HTTP
     load error. The manager's classification context belongs in the log.
   - Before a positive cost fit exists, price repeat batches after all unit
