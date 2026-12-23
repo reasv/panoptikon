@@ -68,10 +68,10 @@ HOST_RAM_MESSAGE_PAIRS = (("defaultcpuallocator", "allocate memory"),)
 OOM_DEVICE_TOKENS = re.compile(r"\b(cuda|hip|rocm|nvml|xpu|sycl)\b")
 OOM_DEVICE_PHRASE = "out of memory"
 
-# Our pool may exceed NVML's device-used memory, or a batch grow it past the
-# memory that was free, by this much before the batch counts as spilled to
-# system RAM. See docs/batch-calibration-design.md,
-# "Windows display driver: the pool outgrows the card".
+# A batch that cannot be made smaller may move this much to system RAM before
+# it counts as spilled, any other batch nothing. A spill leaves at most as much
+# free on the GPU. See docs/batch-calibration-design.md, "Windows display
+# driver: the pool outgrows the card".
 SPILL_TOLERANCE_MB = 512
 
 # Least fraction of the grant's unit budget a batch must carry to report
@@ -1615,14 +1615,15 @@ def _off_device_mb(
     return max((mb for mb in readings if mb is not None), default=None)
 
 
-def _spilled(off_device_mb: int | None) -> bool:
-    """Whether a batch's `_off_device_mb` is above `SPILL_TOLERANCE_MB`. A
-    batch that is not clears `_spill_persists`; one with no NVML reading
-    leaves it."""
+def _spilled(off_device_mb: int | None, divisible: bool = False) -> bool:
+    """Whether a batch's `_off_device_mb` counts as a spill: any at all if the
+    batch is `divisible`, since a few dozen MiB can halve the speed of whole
+    jobs, else above `SPILL_TOLERANCE_MB`. A batch that is not clears
+    `_spill_persists`; one with no NVML reading leaves it."""
     global _spill_persists
     if off_device_mb is None:
         return False
-    spilled = off_device_mb > SPILL_TOLERANCE_MB
+    spilled = off_device_mb > (0 if divisible else SPILL_TOLERANCE_MB)
     _spill_persists = _spill_persists and spilled
     return spilled
 
@@ -2084,7 +2085,7 @@ def run_window(
                 if spill_host
                 else None
             )
-            if _spilled(off_device_mb):
+            if _spilled(off_device_mb, divisible=len(batch) > 1):
                 # A negative for this size; its outputs stand.
                 measurement["spilled"] = True
             elif ran:

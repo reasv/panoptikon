@@ -1283,29 +1283,62 @@ fn an_out_of_memory_window_the_room_did_not_size_leaves_the_pool_margin() {
     assert_eq!(steps(), 1, "two units the room sized");
 }
 
-/// A spill in a window the room sized deflates, as any negative does, and leaves the pool margin: only running out of memory
-/// says the price was too low.
+/// Batches the room sized that need 5 % or 22 % more than their price spill.
+/// Deflation is repaid after three clean windows, so the pool margin has to
+/// keep the size from spilling again.
 #[test]
-fn a_spill_at_the_rooms_limit_leaves_the_pool_margin() {
-    let (ledger, handle, admission) = at_the_rooms_limit();
-    for deflation in 1..=2 {
-        let token = admission
-            .request_grant(u64::MAX, None, 1, 0)
-            .expect("granted");
-        assert_eq!(
-            (token.grant().unit_budget, token.grant().squeezed),
-            (100, true)
-        );
+fn a_spill_at_the_rooms_limit_raises_the_pool_margin() {
+    for (permille, most) in [(1_050, 1), (1_220, 3)] {
+        let (ledger, handle, admission) = at_the_rooms_limit();
+        let mut spills = 0;
+        for window in 0..60 {
+            let token = admission
+                .request_grant(u64::MAX, None, 1, 0)
+                .expect("granted");
+            let units = token.grant().unit_budget;
+            let needed = units * 10 * permille / 1_000;
+            let spilled = needed > 1_000;
+            spills += u32::from(spilled);
+            handle
+                .lock()
+                .unwrap()
+                .record_measurements(vec![BatchMeasurement {
+                    spilled,
+                    ..measurement(units, 0, needed)
+                }]);
+            token.finish(CLEAN);
+            if window == 0 {
+                assert!(spilled, "{units} units fill the room");
+                assert_eq!(ledger.health()[0].workers[0].deflation, 1);
+                assert_eq!(margin_steps(&ledger, "g/a", GPU), 1);
+            }
+        }
+        assert!(spills <= most, "{permille}: {spills} spills");
+        assert_eq!(ledger.health()[0].workers[0].deflation, 0, "repaid");
+    }
+}
+
+/// A spill raises nothing if the queue sized the window, or if another program
+/// has taken the room by the time it settles.
+#[test]
+fn a_spill_the_room_did_not_cause_leaves_the_pool_margin() {
+    for (requested, taken) in [(60, false), (u64::MAX, true)] {
+        let (ledger, handle, admission) = at_the_rooms_limit();
+        let token = admission.request_grant(requested, None, 1, 0).unwrap();
+        let units = token.grant().unit_budget;
+        if taken {
+            push_memory(&handle, 400, 0);
+        }
         handle
             .lock()
             .unwrap()
             .record_measurements(vec![BatchMeasurement {
                 spilled: true,
-                ..measurement(100, 0, 1_000)
+                ..measurement(units, 0, 10 * units)
             }]);
         token.finish(CLEAN);
-        assert_eq!(ledger.health()[0].workers[0].deflation, deflation);
-        assert_eq!(margin_steps(&ledger, "g/a", GPU), 0);
+        assert_eq!(ledger.health()[0].workers[0].deflation, 1);
+        assert_eq!(margin_steps(&ledger, "g/a", GPU), 0, "{requested} {taken}");
     }
 }
 

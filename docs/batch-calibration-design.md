@@ -2008,7 +2008,9 @@ Worker, per batch within its window:
   reproduce across runs — clamped, it is a bounded safety multiplier,
   not a property of the model. One correction to it is kept (below).
   `/health` reports it as `pool_margin`.
-  **An out-of-memory window at the room's limit can raise it.** The ratio is
+  **An out-of-memory window at the room's limit can raise it, and so can one
+  that spilled** ("Windows display driver: the pool outgrows the card").
+  The ratio is
   one observation, and the same batch needs more pool when the pool was
   last shaped by another batch size (wd-vit: 1.056 in an emptied pool,
   1.067–1.085 in a reused one). So when a window whose batch the fitted
@@ -2038,7 +2040,7 @@ Worker, per batch within its window:
     window; one the queue, the ramp, host RAM or an item cap sized; a share
     of the room beside another replica that is asking; a one-unit window;
     a window while macOS is paging (the pressure cap holds the batch
-    there); an aborted window; a worker death; a spill; a
+    there); an aborted window; a worker death; a
     failure where, read again at settle, a new external allocation or a
     neighbour's overrun had taken the room the grant booked.
     Deflation alone answers those. A Mac at warning with nothing paged out
@@ -2317,15 +2319,24 @@ startup.
   - The pool's growth during the batch, minus the memory free before it. The
     excess moved to system RAM: ours, or another program's. It does not
     count when more than 512 MiB are free after the batch. Real spills on an
-    RTX 5090 left 45 to 282 MiB free. More means that another program freed
+    RTX 5090 left 40 to 282 MiB free. More means that another program freed
     memory while the batch ran.
   - Our pool P (`memory_reserved`) minus NVML's used memory U (total − free),
     from one sample after the batch. This also sees a pool that no longer
     grows, but memory used by other programs hides it.
-  - If either is above 512 MiB (`SPILL_TOLERANCE_MB`), the batch's
-    measurement carries `spilled`.
+  - If either is above zero, the batch's measurement carries `spilled`. The
+    size of the excess does not tell how slow it is: on an RTX 5090 a tagger's
+    jobs took 25 to 35 ms an image instead of 12 to 14 after batches 34 to
+    592 MiB over, for several jobs in a row, while six batches 163 to 391 MiB
+    over ran at normal speed. With a correct price about 1 GiB stayed free.
+  - A batch of one item, or a grantless window, cannot be made smaller. It
+    counts above 512 MiB (`SPILL_TOLERANCE_MB`): on a card another program
+    fills, it would otherwise release and regrow the pool every time.
   - The host counts it as a negative for that size (settle reason `spill`)
-    and deflates. It needs no other corroboration: U includes all of our
+    and deflates. For a window the room sized it also raises the pool margin
+    or drops the stored price, as after running out of memory. Deflation is
+    repaid, so it alone would let the same size spill again. The flag
+    needs no other corroboration: U includes all of our
     pool that is on the card, and a batch that evicted another program also
     took more than was free. The batch's outputs are kept.
   - The worker also releases the pool and runs the rest of the window at
@@ -2356,7 +2367,8 @@ startup.
   failed one can have grown it past the card, and a later batch that reuses
   the pool shows no growth.
 - **Blind spot.** Not flagged when P − U does not show it: spills up to
-  512 MiB per batch, weights that spilled while loading, and a spill caused
+  512 MiB of a batch of one item, weights that spilled while loading, and
+  a spill caused
   by another program or replica that takes memory during the batch.
 
 ### Linux CUDA and growing batches

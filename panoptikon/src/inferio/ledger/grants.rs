@@ -910,10 +910,14 @@ impl VramLedger {
         if death.is_none() && (frame_oom.is_some() || ingested.oom) {
             Self::lower_seeded_anchor_locked(&mut state, worker);
         }
-        // The batch may have been priced too low.
-        if let Some(charge) =
-            charge.filter(|_| responded_negative && (frame_oom.is_some() || ingested.oom))
-        {
+        // The batch may have been priced too low. A spill that disproved the
+        // price outright is handled below.
+        if let Some(charge) = charge.filter(|charge| {
+            responded_negative
+                && (frame_oom.is_some()
+                    || ingested.oom
+                    || (ingested.spill && charge.room_bound && ingested.disproved_by.is_none()))
+        }) {
             self.correct_low_price_locked(&mut state, worker, charge);
         }
         // Where the system pages instead of failing, only the measurement

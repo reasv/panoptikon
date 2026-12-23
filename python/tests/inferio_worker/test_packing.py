@@ -3352,12 +3352,20 @@ def test_any_release_restarts_the_largest_batch_record(spill_host):
     assert spill_host.empty_cache_calls == 1, "the trim only"
 
 
+@pytest.mark.parametrize("over_mb, spilled", [(0, False), (1, True)])
+def test_a_batch_of_several_items_may_not_spill_at_all(spill_host, over_mb, spilled):
+    """On an RTX 5090 a tagger's jobs ran at under half speed after a batch
+    that needed 34 MiB too much."""
+    impl = caching_impl(spill_host, [(8192 - 1000 + over_mb) / 2])
+    payload = run_items(impl, 2)
+    assert payload["measurements"][0].get("spilled", False) is spilled
+
+
 @pytest.mark.parametrize("over_mb, spilled", [(512, False), (513, True)])
-def test_the_spill_backstop_fires_above_the_tolerance_only(
+def test_one_item_and_a_grantless_window_may_spill_a_little(
     spill_host, over_mb, spilled
 ):
-    """At most 512 MiB more than was free is not a spill. The 1000 MiB another
-    program holds keep the pool below NVML's used memory."""
+    """Nothing can make them smaller. The 1000 MiB another program holds keep the pool below NVML's used memory."""
     impl = caching_impl(spill_host, [8192 - 1000 + over_mb])
     payload = run_items(impl, 1)
     grantless = packing.run_grantless_window(impl, items(1))

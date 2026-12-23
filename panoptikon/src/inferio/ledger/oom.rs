@@ -237,7 +237,8 @@ impl VramLedger {
         );
     }
 
-    /// A window of more than one unit ran out of memory. If the room its price
+    /// A window of more than one unit ran out of memory, or one the room sized
+    /// spilled to system RAM. If the room its price
     /// counted on is still there, the batch needed more than its price. On a
     /// discrete GPU a stored price is then dropped
     /// ([`Self::drop_stored_price_locked`]), but for a window the device's
@@ -320,7 +321,7 @@ impl VramLedger {
             room_mb = charge.room,
             pool_margin_before = before,
             pool_margin = after,
-            "a window sized by this device's room ran out of memory; raised \
+            "a window sized by this device's room did not fit it; raised \
              this model's pool margin on this device"
         );
     }

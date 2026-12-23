@@ -150,9 +150,8 @@ pub const CLEAN_WINDOWS_TO_RESTORE: u32 = 3;
 /// Doublings of [`CLEAN_WINDOWS_TO_RESTORE`]: at most 48 windows.
 const RESTORE_MAX_DOUBLINGS: u32 = 4;
 
-/// Consecutive one-item windows that ran out of memory or spilled to system
-/// RAM, with less room than one item, after which a replica is declared
-/// unable to run on this GPU.
+/// Consecutive one-item windows that ran out of memory with less room than
+/// one item, after which a replica is declared unable to run on this GPU.
 pub const OOM_WINDOWS_AT_FLOOR: u32 = CLEAN_WINDOWS_TO_RESTORE;
 
 /// The same limit for crashes of a model that has already answered, unless
