@@ -232,7 +232,9 @@ impl VramLedger {
             Self::note_unpersistable_locked(&mut state.profile_skip_logged, &key, "no_calibration");
             return None;
         };
-        if cal.local_samples == 0 {
+        // A dropped price is cleared in the store even with nothing measured to
+        // replace it.
+        if cal.local_samples == 0 && !cal.replace_stored {
             Self::note_unpersistable_locked(
                 &mut state.profile_skip_logged,
                 &key,

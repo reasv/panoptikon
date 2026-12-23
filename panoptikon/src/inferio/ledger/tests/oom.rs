@@ -1557,6 +1557,35 @@ fn a_stored_price_that_is_too_low_is_replaced_after_it_fails() {
     }
 }
 
+/// The first batch after a start fails, so nothing was measured to replace the
+/// stored price. The store drops it all the same: a server that dies now must
+/// not start with it again.
+#[test]
+fn a_disproved_price_leaves_the_store_with_nothing_measured_yet() {
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(ProfileSeed {
+            ring: Vec::new(),
+            local_samples: 0,
+            ..seeded_anchor(400, true)
+        }),
+        ..FakeProfiles::default()
+    });
+    let ledger = ledger_with(20_000, no_margin(), &profiles);
+    let handle = loaded(Some(1000), Some(0));
+    let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+    room(&ledger, &handle, 10_000);
+    let token = admission.request_grant(400, None, 1, 0).unwrap();
+    token.finish(OUT_OF_MEMORY);
+    let updates = profiles.updates.lock().unwrap();
+    let update = updates.last().expect("the store hears of it");
+    assert!(update.replace_stored);
+    assert_eq!(
+        (update.slope_mb_per_unit, update.max_units_measured),
+        (0.0, 0)
+    );
+    assert!(update.ring.is_empty());
+}
+
 /// A stored price of 10 MiB a unit, and one batch of the stored working size,
 /// 400 units, with 9,000 MiB of room. One above its price that fitted its room
 /// does not disprove it (on Metal the cost of one size varies by more than
