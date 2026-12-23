@@ -3077,6 +3077,7 @@ def nvml_card(cuda, monkeypatch, total_mb=8192, others_mb=1000):
 def spill_host(fake_torch, monkeypatch):
     monkeypatch.setattr(memory, "spill_capable", lambda: True)
     monkeypatch.setattr(packing, "_spill_persists", False)
+    monkeypatch.setattr(packing, "_most_room_mb", None)
     nvml_card(fake_torch, monkeypatch)
     return fake_torch
 
@@ -3525,6 +3526,113 @@ def test_a_spill_that_outlives_its_release_releases_nothing_until_one_fits(
     )
 
 
+def full_card_window(cuda, monkeypatch, others_mb, *, count=8, budget=4, **wire):
+    """Batches of 100 MiB an item on an 8 GiB card, where `others_mb(done)` is
+    what other programs hold after `done` batches."""
+    seen = []
+    monkeypatch.setattr(
+        memory,
+        "_nvml_memory",
+        lambda: (max(0, 8192 - others_mb(len(seen)) - cuda.reserved // MIB), 8192),
+    )
+    inner = caching_impl(cuda, [100])
+
+    def predict(inputs):
+        seen.append(len(inputs))
+        return inner.predict(inputs)
+
+    impl = SimpleNamespace(predict=predict)
+    wire = {"mb": 100 * budget, "device_reserve_mb": 1_024, **wire}
+    payload = run_items(impl, count, unit_budget=budget, **wire)
+    return seen, payload
+
+
+def test_a_card_another_program_fills_releases_the_pool_and_sizes_again(
+    spill_host, monkeypatch
+):
+    """After the first batch of 4 another program leaves 92 MiB free beside our
+    400 MiB pool. The release makes that 492: under the 1024 reserve, so the
+    next batch is one item. The rest fits beside it: no second release."""
+    seen, payload = full_card_window(
+        spill_host, monkeypatch, lambda done: 7_700 if done else 1_000
+    )
+    assert seen[:2] == [4, 1]
+    assert spill_host.empty_cache_calls == 1
+    second = payload["measurements"][1]
+    assert second["regrow_after"] == memory.SHRINK_RELEASE
+    assert second["free_mb"] == 492, "read after the release"
+    assert second["clamped"]["to_units"] == 1
+
+
+def test_a_full_card_releases_the_pool_at_a_windows_start(spill_host, monkeypatch):
+    others = [1_000]
+    full_card_window(spill_host, monkeypatch, lambda done: others[0], count=4)
+    others[0] = 7_700
+    seen, _ = full_card_window(spill_host, monkeypatch, lambda done: others[0], count=4)
+    assert (seen[0], spill_host.empty_cache_calls) == (1, 1)
+    others[0] = 1_000
+    seen, _ = full_card_window(spill_host, monkeypatch, lambda done: others[0], count=4)
+    assert seen == [4], "full size once the memory is back"
+
+
+def test_each_time_another_program_fills_the_card_the_pool_is_released(
+    spill_host, monkeypatch
+):
+    """Taken, given back and taken again, once per window of one batch."""
+    others = [1_000]
+    first = []
+    for held in (1_000, 7_700, 1_000, 7_700, 7_700):
+        others[0] = held
+        seen, payload = full_card_window(
+            spill_host, monkeypatch, lambda done: others[0], count=4
+        )
+        first.append((seen[0], payload["measurements"][0].get("regrow_after")))
+    taken = (1, memory.SHRINK_RELEASE)
+    assert first == [(4, None), taken, (4, memory.GROWTH_RELEASE), taken, (1, None)]
+
+
+@pytest.mark.parametrize(
+    "case, before, others_mb, mb",
+    [
+        ("released", 1_000, 7_700, 400),
+        ("512 MiB free", 1_000, 7_280, 400),
+        ("no price", 1_000, 7_700, 0),
+        ("a spill persists", 1_000, 7_700, 400),
+        ("our own pool filled it", 7_700, 7_700, 400),
+        ("Linux", 1_000, 7_700, 400),
+    ],
+)
+def test_the_full_card_release_needs_a_card_filled_by_another_program(
+    spill_host, monkeypatch, case, before, others_mb, mb
+):
+    """400 MiB of pool; `before` is what others held at the first reading."""
+    monkeypatch.setattr(memory, "spill_capable", lambda: case != "Linux")
+    others = [before]
+    full_card_window(
+        spill_host, monkeypatch, lambda done: others[0], count=4, budget=4, mb=400
+    )
+    spill_host.reserved = 400 * MIB
+    monkeypatch.setattr(packing, "_spill_persists", case == "a spill persists")
+    released = spill_host.empty_cache_calls
+    others[0] = others_mb
+    full_card_window(
+        spill_host, monkeypatch, lambda done: others[0], count=1, budget=4, mb=mb
+    )
+    assert spill_host.empty_cache_calls - released == (case == "released")
+
+
+def test_a_spill_restarts_the_record_of_free_memory(spill_host, monkeypatch):
+    """A pool of 800 with 600 on the card reads 200 more than there is. Counted
+    as memory another program took, that and a drift of 60 would release."""
+    monkeypatch.setattr(packing, "_most_room_mb", 800)
+    monkeypatch.setattr(memory, "releasable_pool_mb", lambda: 400)
+    assert packing._spilled(200, divisible=True)
+    spill_host.reserved = 400 * MIB
+    for free_mb in (200, 140):
+        live = packing.LiveBudget(4, free_mb, "nvml", None, None)
+        assert not packing.release_full_card(live, 400)
+
+
 def test_a_small_spill_that_outlives_its_release_warns_once(spill_host, caplog):
     """Live memory 100 MiB past the card, in batches of two."""
 
@@ -3795,7 +3903,7 @@ def test_a_window_returns_its_idle_pool_when_another_program_takes_the_reserve(
      "small excess", "blind"],
 )
 def test_the_pressure_release_needs_a_crossing_an_excess_and_a_second_batch(
-    fake_torch, monkeypatch, case
+    linux_cuda, monkeypatch, case
 ):
     """Without the field (an older orchestrator) or with 0, nothing changes.
     Free at the reserve is no pressure. Free already below it when the window
@@ -3819,32 +3927,32 @@ def test_the_pressure_release_needs_a_crossing_an_excess_and_a_second_batch(
     elif case == "blind":
         wire["mb"] = 0
     model, payload = pressure_window(
-        fake_torch, monkeypatch, count=count, take_mb=take_mb, free_mb=free_mb,
+        linux_cuda, monkeypatch, count=count, take_mb=take_mb, free_mb=free_mb,
         **wire,
     )
-    assert fake_torch.empty_cache_calls == 0
+    assert linux_cuda.empty_cache_calls == 0
     assert all("regrow_after" not in m for m in payload["measurements"])
 
 
-def test_a_window_releases_for_another_program_once(fake_torch, monkeypatch):
+def test_a_window_releases_for_another_program_once(linux_cuda, monkeypatch):
     """Free crosses below the reserve, the pool is released; free recovers,
     the pool grows 4000 past the next batch's need, and free crosses below
     again, 500 MiB deeper than the first time (past the cross-window hold):
     the window does not release twice."""
-    fake_torch.allocated = 2_000 * MIB
-    fake_torch.reserved = 12_000 * MIB
-    fake_torch.free = 6_000 * MIB
+    linux_cuda.allocated = 2_000 * MIB
+    linux_cuda.reserved = 12_000 * MIB
+    linux_cuda.free = 6_000 * MIB
     steps = iter([1_000, 9_000, 500, 500])
 
     def batch(n):
-        fake_torch.reserved = max(fake_torch.reserved, fake_torch.allocated + 2_000 * MIB)
+        linux_cuda.reserved = max(linux_cuda.reserved, linux_cuda.allocated + 2_000 * MIB)
         free = next(steps)
         if free == 500:
-            fake_torch.reserved = fake_torch.allocated + 6_000 * MIB
-        fake_torch.free = free * MIB
+            linux_cuda.reserved = linux_cuda.allocated + 6_000 * MIB
+        linux_cuda.free = free * MIB
 
     run_items(Recorder(on_batch=batch), 4, unit_budget=1, mb=2_000, device_reserve_mb=2_000)
-    assert fake_torch.empty_cache_calls == 1
+    assert linux_cuda.empty_cache_calls == 1
 
 
 @pytest.mark.parametrize("second_source, releases", [("nvml", True), ("torch", False)])

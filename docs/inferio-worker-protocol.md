@@ -1679,6 +1679,14 @@ residents"):
   not again unless free falls 256 MiB below the reading before it. The unit
   budget does not change. Pressure already present when a window starts is
   the orchestrator's (trim and debounce).
+- **Full-card release**, on a host whose driver spills to system memory. When
+  less than 512 MiB is free before any batch, the first of a window included,
+  and other programs have taken 256 MiB or more since the last such release
+  (free memory plus our pool fell by that much from its maximum), the worker
+  releases its pool (`regrow_after = "shrink"`), reads free memory again and
+  sizes the batch from that. A card our own batches fill releases nothing.
+  Nor does a pool with under 256 MiB to give back, or a spill that outlives
+  its release.
 - **Trim** is the orchestrator's, for a resident that is receiving none. An
   idle worker's retained pool squeezes its neighbours indefinitely and it will
   never notice, so the orchestrator sends it a `trim` request. It is a message

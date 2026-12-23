@@ -15,6 +15,7 @@ import logging
 import re
 import sys
 import time
+from functools import partial
 from typing import Any, Callable, Iterable, NamedTuple, Sequence
 
 from inferio_worker import memory
@@ -166,6 +167,10 @@ DISCRETE_FREE_SOURCES = ("nvml", "amdgpu-sysfs", "torch")
 # `SHRINK_RESIDUAL_HOLD_S` no other runs unless free falls `MIN_RELEASE_MB`
 # below that figure.
 _pressure_release: tuple[int, float] | None = None
+
+# The most free memory plus own pool read since the last full-card release or
+# spill.
+_most_room_mb: int | None = None
 
 
 class WindowFailure(Exception):
@@ -1238,6 +1243,54 @@ def release_before_growth(
     return True
 
 
+def _room_lost_mb(free_mb: int) -> int:
+    """How much other programs have taken since the last full-card release:
+    free memory plus our own pool, against the most it has been since."""
+    global _most_room_mb
+    room_mb = free_mb + (memory.pool_stats_mb()[0] or 0)
+    _most_room_mb = max(_most_room_mb or 0, room_mb)
+    return _most_room_mb - room_mb
+
+
+def release_full_card(live: LiveBudget, grant_mb: int | None) -> bool:
+    """On a host whose driver spills, release the pool before a batch when
+    less than `SPILL_TOLERANCE_MB` of the GPU is free and other programs have
+    taken at least `MIN_RELEASE_MB` of it; returns whether it ran.
+
+    Part of the pool may be in system RAM then, and a batch that only reuses
+    the pool would run at a fraction of its speed without being flagged. The
+    caller sizes the batch again from the memory that is free afterwards.
+    """
+    global _most_room_mb, _under_grant_windows
+    if live.free_mb is None or live.free_source not in DISCRETE_FREE_SOURCES:
+        return False
+    lost_mb = _room_lost_mb(live.free_mb)
+    if (
+        not grant_mb
+        or grant_mb <= 0
+        or live.free_mb >= SPILL_TOLERANCE_MB
+        or lost_mb < MIN_RELEASE_MB
+        or _spill_persists
+    ):
+        return False
+    pool_mb = memory.releasable_pool_mb() or 0
+    if pool_mb - (memory.unreturnable_split_mb() or 0) < MIN_RELEASE_MB:
+        return False
+    if not memory.empty_cache(memory.SHRINK_RELEASE):
+        return False
+    _most_room_mb = None
+    _under_grant_windows = 0
+    logger.info(
+        "other programs took %d MiB of GPU memory and left %d MiB free, so "
+        "part of this worker's %d MiB of releasable pool may be in system "
+        "memory; released the pool (empty_cache) before the next batch",
+        lost_mb,
+        live.free_mb,
+        pool_mb,
+    )
+    return True
+
+
 def release_under_pressure(
     live: LiveBudget,
     previous_free_mb: int | None,
@@ -1619,12 +1672,15 @@ def _spilled(off_device_mb: int | None, divisible: bool = False) -> bool:
     """Whether a batch's `_off_device_mb` counts as a spill: any at all if the
     batch is `divisible`, since a few dozen MiB can halve the speed of whole
     jobs, else above `SPILL_TOLERANCE_MB`. A batch that is not clears
-    `_spill_persists`; one with no NVML reading leaves it."""
-    global _spill_persists
+    `_spill_persists`; one with no NVML reading leaves it. A spill restarts
+    `_most_room_mb`, which counted the part of the pool in system RAM."""
+    global _spill_persists, _most_room_mb
     if off_device_mb is None:
         return False
     spilled = off_device_mb > (0 if divisible else SPILL_TOLERANCE_MB)
     _spill_persists = _spill_persists and spilled
+    if spilled:
+        _most_room_mb = None
     return spilled
 
 
@@ -1783,13 +1839,22 @@ def run_window(
             if rss_now is not None:
                 ram_held_mb = max(0, min(rss_after, rss_now) - rss_start)
         rss_after = None
-        live = clamp_to_live_memory(
+        read_live = partial(
+            clamp_to_live_memory,
             budget, grant_mb, ram_reserve_mb, ram_grant_mb, fixed_mb, keep_pool,
             ram_held_mb=ram_held_mb, ram_fixed_mb=ram_fixed_mb,
             fixed_allocated_mb=fixed_allocated_mb,
             device_reserve_mb=device_reserve_mb or 0,
             ram_shortfall_mb=ram_shortfall_mb,
         )
+        live = read_live()
+        spill_host = memory.spill_capable()
+        released = spill_host and release_full_card(live, grant_mb)
+        if released:
+            pressure_released = True
+            live = read_live()
+            if live.free_mb is not None:
+                _room_lost_mb(live.free_mb)
         # A dense sequence can fit on its own and still overrun the grant
         # when every neighbour is padded to the same length.
         remaining_units = [units[index] for index in pending]
@@ -1828,8 +1893,7 @@ def run_window(
         # allocator never frees its cache to retry, so release always.
         # Elsewhere the retry saves this worker, not the reserve kept for
         # other programs: release only when free memory cannot cover that.
-        spill_host = memory.spill_capable()
-        released = memory.outgrows_pool(priced) and (
+        released = released or memory.outgrows_pool(priced) and (
             memory.empty_cache(memory.GROWTH_RELEASE)
             if spill_host
             else release_before_growth(

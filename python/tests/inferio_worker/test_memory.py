@@ -4014,6 +4014,6 @@ def test_the_ram_basis_read_is_one_call_and_outside_the_batchs_timing() -> None:
             40 * 1024, 128 * 1024, 40 * 1024,
         )
     source = inspect.getsource(packing.run_window)
-    clamp = source.index("live = clamp_to_live_memory(")
+    clamp = source.rindex("live = read_live()")
     begin = source.index("state = memory.begin_batch()")
     assert clamp < begin, "the counter read is outside the timed section"

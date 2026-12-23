@@ -2116,6 +2116,12 @@ Worker, per batch within its window:
   reading falls below the grant's device reserve also releases, once, when
   its slack exceeds the next batch's need by 256 MiB (protocol doc,
   "Reactive shrink and trim").
+  Windows needs more: when another program takes memory on a full card, the
+  driver moves part of a pool to system RAM, and batches that only reuse the
+  pool are slow without exceeding the free memory. On an RTX 5090 a tagger ran
+  at 20–50 ms an image instead of 12, for up to six batches. So when
+  others have taken memory and left under 512 MiB free, the worker releases
+  its pool before any batch and sizes the batch from the new reading.
 - **Trim for idle residents**: the reactive-shrink path only runs in
   workers that are receiving windows — an idle resident gets no frames,
   so its retained pool would squeeze its neighbours indefinitely. When
