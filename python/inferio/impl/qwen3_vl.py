@@ -78,6 +78,10 @@ class Qwen3VLEmbeddingModel(InferenceModel):
     - text + image: combine both in the same input
     """
 
+    # Every input's tokens are padded to the longest of the batch. Padded to
+    # twice its tokens, a batch peaks up to 15 % above its price.
+    max_padding = 2.0
+
     def __init__(
         self,
         model_name_or_path: str,

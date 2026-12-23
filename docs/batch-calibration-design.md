@@ -481,9 +481,9 @@ never a crash.
 | `jina-clip-api` (textembed, clip, tclip) | `none` | remote API | verified in config |
 | `faster_whisper` (whisper) | `none` | CT2 processes 30 s windows sequentially; VRAM ≈ constant per model, no torch allocator to measure. Excluded from calibration v1 (as it is from `run_with_oom_retry`) | verified in code |
 | `openclip` (clip, tclip) | `item` / `count` | fixed preprocess resolution per model (224/378/384px) | verified in code |
-| `qwen3-vl-embedding` (clip) | `pixel` / `sum` | qwen-vl-utils variable-resolution path, capped at `MAX_PIXELS = 1800 × 32² = 1.84 MP` per image (≤1800 merged vision tokens); the vision tower packs variable-length patches rather than padding them, which is what makes `sum` right | verified in code (step 5) |
+| `qwen3-vl-embedding` (clip) | `pixel` / `sum` | qwen-vl-utils variable-resolution path, capped at `MAX_PIXELS = 1800 × 32² = 1.84 MP` per image (≤1800 merged vision tokens); the vision tower packs variable-length patches rather than padding them, which is what makes `sum` right. The text side pads, so `max_padding` bounds how far a batch mixes sizes | verified in code (step 5) |
 | `qwen3-vl-embedding` (tclip) | `token` / `max-times-count` | the *text* tower: the processor truncates at `MAX_LENGTH = 8192` and pads each batch to its longest member (`padding=True`, `padding_side='right'`), exactly like `sentence_transformers` | verified in code (step 5; was `item`/`count`) |
-| `nemotron-embed-vl` (clip) | `pixel` / `sum` | epoch 3 charges the selected 512×512 tiles, up to six plus a thumbnail (~1.84 MP per input). Batches run through `run_with_oom_retry`. | verified against processor grid selection. Epoch 2 measurements are ineligible |
+| `nemotron-embed-vl` (clip) | `pixel` / `sum` | epoch 3 charges the selected 512×512 tiles, up to six plus a thumbnail (~1.84 MP per input). Batches run through `run_with_oom_retry`, and `max_padding` bounds how far one mixes lengths. | verified against processor grid selection. Epoch 2 measurements are ineligible |
 | `clap` | `item` / `count` | ClapProcessor truncates/pads every clip to a fixed 10 s window at 48 kHz (480 000 samples → one 1000×64 mel tensor), in every shipped checkpoint's `preprocessor_config.json` | verified in code (step 5) |
 
 Notes:
@@ -2315,7 +2315,9 @@ startup.
 - **Backstop: the batch needed more than the card had.** The worker checks
   two figures after each batch:
   - The pool's growth during the batch, minus the memory free before it. The
-    excess moved to system RAM: ours, or another program's.
+    excess moved to system RAM: ours, or another program's. Memory still free
+    after the batch is subtracted, because a real spill leaves the card full
+    and another program can free memory while the batch runs.
   - Our pool P (`memory_reserved`) minus NVML's used memory U (total − free),
     from one sample after the batch. This also sees a pool that no longer
     grows, but memory used by other programs hides it.
@@ -2349,9 +2351,12 @@ startup.
   processes' resident memory. With 3.5 GB held by another program, a batch
   spilled 4.3 GB, ran at 0.14× the normal rate and read P − U = −352 MiB; the
   next job did the same. Its pool had grown 4,368 MiB past the free memory.
-- **Blind spot.** Not flagged: spills up to 512 MiB, and a spill caused by
-  another program or replica that takes memory during the batch, when P − U
-  does not show it.
+- **After a batch that failed**, the next batch releases the pool first. The
+  failed one can have grown it past the card, and a later batch that reuses
+  the pool shows no growth.
+- **Blind spot.** Not flagged when P − U does not show it: spills up to
+  512 MiB per batch, weights that spilled while loading, and a spill caused
+  by another program or replica that takes memory during the batch.
 
 ### Linux CUDA and growing batches
 

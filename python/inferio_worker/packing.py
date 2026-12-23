@@ -109,6 +109,11 @@ PADS_TO_COMMON_SIZE_ATTR = "pads_to_common_size"
 # Area ratio within one padded batch above which a log line is written.
 MIXED_SIZE_LOG_RATIO = 2.0
 
+# Set by an impl whose `sum` price misses padding, because its text side pads
+# every input of a batch to the longest: how many times a batch's units its
+# padded units may be.
+MAX_PADDING_ATTR = "max_padding"
+
 # Optional impl method: the most of these inputs one call can execute (a shape
 # ceiling, not a memory limit). Takes the batch's `(width, height)` readings;
 # returns a positive item count or None.
@@ -905,17 +910,23 @@ def plan_batches(
     unit_budget: int,
     cap_items: int | None = None,
     tiebreak: Sequence[int] | None = None,
+    max_padding: float | None = None,
 ) -> list[list[int]]:
     """Split input indices into GPU batches within `unit_budget`.
 
     `count` spends the budget as an item count, `sum` as a greedy running total
     in FIFO order, and `max-times-count` visits indices largest-first (ties by
     descending `tiebreak`) so each batch's first member sets its price.
+    With `max_padding`, `sum` also visits them largest-first and ends a batch
+    before padding would grow it past that many times its units.
     A batch is never smaller than one item; `cap_items` bounds the item count.
     """
     budget = max(1, int(unit_budget))
     cap = cap_items if cap_items and cap_items > 0 else None
     order = list(range(len(units)))
+    bound_padding = max_padding is not None and aggregation == "sum"
+    if bound_padding:
+        order.sort(key=lambda index: units[index], reverse=True)
     if aggregation == "max-times-count":
         # Stable descending sort; among equals the largest raw item is first.
         if tiebreak is not None and len(tiebreak) == len(units):
@@ -938,7 +949,12 @@ def plan_batches(
             batches.append(current)
             current = [index]
             continue
-        if batch_units(current + [index], units, aggregation) > budget:
+        grown = current + [index]
+        total = batch_units(grown, units, aggregation)
+        if total > budget or (
+            bound_padding
+            and units[grown[0]] * len(grown) > max_padding * total
+        ):
             batches.append(current)
             current = [index]
             continue
@@ -1702,6 +1718,7 @@ def run_window(
     prices = price_window(inputs, unit, canvas, max_tokens, grant.get("tile_grid"))
     units, raw_units = prices.units, prices.raw
     watch_mixing = canvas is not None and _pads_without_a_canvas(instance)
+    max_padding = getattr(instance, MAX_PADDING_ATTR, None)
     # A non-`pixel` window read none of the headers the shape ceiling needs.
     shapes = prices.shapes
     if shapes is None and callable(getattr(instance, MAX_BATCH_ATTR, None)):
@@ -1784,6 +1801,7 @@ def run_window(
             target,
             cap_items,
             tiebreak=remaining_raw,
+            max_padding=max_padding,
         )
         batch = [pending[position] for position in plan[0]]
         # The impl's shape ceiling, asked before running.

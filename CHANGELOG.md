@@ -81,6 +81,9 @@ problems.
   times over.
 - On Apple Silicon, Qwen3-VL embeddings could come out wrong while another
   program used the GPU.
+- Qwen3-VL and Nemotron image embeddings no longer need several times the
+  usual memory when large and very small images are processed together.
+  Such batches are also up to four times faster.
 - `dots_ocr` loads again. It needs FlashAttention 2, which Panoptikon does
   not install.
 - Video processing works with ffmpeg 9, and animated image previews with

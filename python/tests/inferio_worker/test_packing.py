@@ -9,6 +9,7 @@ dependency), so the pixel pricer is exercised against genuine image headers.
 
 from __future__ import annotations
 
+import importlib
 import io
 import logging
 import re
@@ -3487,6 +3488,47 @@ def test_metal_packs_dense_text_at_the_padded_length():
     # Each input fits. Padding a neighbour to the longest one would cost 800.
     assert model.batches == [[inputs[1]], [inputs[0], inputs[2]]]
     assert [m["units"] for m in payload["measurements"]] == [400, 360]
+
+
+@pytest.mark.parametrize(
+    "max_padding, batches",
+    [
+        (None, [[384] * 20 + [1024] + [384] * 20 + [1024]]),
+        (2.0, [[1024, 1024, 384, 384], [384] * 38]),
+        (1.2, [[1024, 1024], [384] * 40]),
+    ],
+)
+def test_an_impl_that_pads_its_text_side_bounds_the_mix_of_image_sizes(
+    fake_torch, max_padding, batches
+):
+    """Two 1024 px images among forty of 384 px pad every image to 1,024
+    tokens: 5.5 times the summed pixels the batch is priced at."""
+    side = [384] * 20 + [1024] + [384] * 20 + [1024]
+    inputs = [PredictionInput(data=i, file=png_bytes(n, n)) for i, n in enumerate(side)]
+    model = Recorder()
+    if max_padding is not None:
+        model.max_padding = max_padding
+    payload = packing.run_window(
+        model, inputs,
+        grant(unit_budget=20_000_000, unit="pixel", aggregation="sum"),
+    )
+    ran = [[side[entry.data] for entry in batch] for batch in model.batches]
+    assert ran == batches
+    assert payload["outputs"] == list(range(42))
+    assert [m["units"] for m in payload["measurements"]] == [
+        sum(n * n for n in batch) for batch in batches
+    ]
+
+
+@pytest.mark.parametrize(
+    "module, impl", [
+        ("qwen3_vl", "Qwen3VLEmbeddingModel"),
+        ("nemotron_embed_vl", "NemotronEmbedVLModel"),
+    ],
+)
+def test_the_impls_measured_to_overrun_their_price_bound_padding(module, impl):
+    cls = getattr(importlib.import_module(f"inferio.impl.{module}"), impl)
+    assert 1 < getattr(cls, packing.MAX_PADDING_ATTR) <= 2
 
 
 def test_a_cuda_worker_packs_dense_text_at_the_processed_length(fake_torch):
