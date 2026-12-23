@@ -79,7 +79,8 @@ impl VramLedger {
     ///
     /// A memory kill while running one item counts whatever room the ledger
     /// saw, even when paging. A separate count of consecutive fatal exits
-    /// bounds restart loops at any size. Both survive a worker reload.
+    /// bounds restart loops at any size, [`CRASHES_AFTER_WORK`] of them for
+    /// `crashed` exits of a model that has worked. Both survive a reload.
     ///
     /// Confirmed host failures at one item also count regardless of VRAM.
     /// The refusal is always temporary: other programs may have caused it.
@@ -89,6 +90,7 @@ impl VramLedger {
         worker: WorkerId,
         charge: Option<GrantCharge>,
         attempted: Option<BatchAttempt>,
+        crashed: bool,
         event: FloorEvent,
     ) -> Option<UnrunnableReplica> {
         let entry = state.workers.get(&worker)?;
@@ -106,11 +108,7 @@ impl VramLedger {
         let temporary = fatal || matches!(event, FloorEvent::HostSingle);
         let at_floor = matches!(event, FloorEvent::HostSingle)
             || charge.is_some_and(|charge| {
-                let one_item = attempted.map_or(
-                    charge.item_cap == Some(1) || charge.unit_budget <= 1,
-                    |batch| batch.items == 1,
-                );
-                one_item
+                super::grants::ran_one_item(&charge, attempted)
                     && (matches!(event, FloorEvent::Death)
                         || (matches!(event, FloorEvent::Device)
                             && !charge.pressure.paging()
@@ -134,11 +132,11 @@ impl VramLedger {
         if matches!(event, FloorEvent::Clean) {
             entry.oom_at_floor = 0;
             state.death_verdicts.remove(&key);
-            if let Some(cal) = state.calibration.get_mut(&key) {
-                cal.floor_strikes = 0;
-                cal.consecutive_deaths = 0;
-                cal.last_death_units = None;
-            }
+            let cal = state.calibration.entry(key).or_default();
+            cal.has_worked = true;
+            cal.floor_strikes = 0;
+            cal.consecutive_deaths = 0;
+            cal.last_death_units = None;
             return None;
         }
         if temporary || at_floor {
@@ -154,6 +152,10 @@ impl VramLedger {
             }
         }
         let mut strikes = 0;
+        let has_worked = state
+            .calibration
+            .get(&key)
+            .is_some_and(|cal| cal.has_worked);
         if fatal {
             let cal = state.calibration.entry(key.clone()).or_default();
             // A kill at no more than half the last killed batch is the halving
@@ -182,6 +184,8 @@ impl VramLedger {
         }
         let threshold = if contended {
             2 * OOM_WINDOWS_AT_FLOOR
+        } else if crashed && has_worked {
+            CRASHES_AFTER_WORK
         } else {
             OOM_WINDOWS_AT_FLOOR
         };

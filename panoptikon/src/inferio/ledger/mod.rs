@@ -155,6 +155,10 @@ const RESTORE_MAX_DOUBLINGS: u32 = 4;
 /// unable to run on this GPU.
 pub const OOM_WINDOWS_AT_FLOOR: u32 = CLEAN_WINDOWS_TO_RESTORE;
 
+/// The same limit for crashes of a model that has already answered, unless
+/// the OS killed it: a few inputs in a row may each crash it.
+pub const CRASHES_AFTER_WORK: u32 = 10;
+
 /// How long failures count toward a verdict against a model
 /// ([`OOM_WINDOWS_AT_FLOOR`]). Also the default ceiling of the load-failure
 /// cooldown, which is how long the verdict refuses its loads.
@@ -586,6 +590,8 @@ pub enum WindowOutcome {
     WorkerCrashed,
     /// External SIGKILL or a Windows memory exhaustion status.
     WorkerDied,
+    /// A native crash: out of memory, or a bug an input set off.
+    WorkerFaulted,
 }
 
 /// Opaque worker identity inside the ledger.
@@ -1390,6 +1396,8 @@ struct ModelCalibration {
     /// Fatal windows of any size since the last clean one, each within
     /// [`DEATH_VERDICT_LAPSE`] of the one before.
     consecutive_deaths: u32,
+    /// It has answered a window since the server started.
+    has_worked: bool,
     /// Units of the last batch a memory kill ended, since the last clean one.
     last_death_units: Option<u64>,
     /// The last death or single-item host failure. Both counts above start

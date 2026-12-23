@@ -884,7 +884,9 @@ workers. Other workers have up to the configured unload grace period to
 finish their current batches. A possible system memory kill triggers
 immediate teardown instead. Three consecutive fatal predictions for the
 same model and device, each within five minutes of the last, pause further
-loads, including for models without automatic sizing. The pause lasts for
+loads, including for models without automatic sizing. For crashes that are
+not a system memory kill the limit is ten once the model has answered a
+request, since a few damaged files may each crash it. The pause lasts for
 `[inference_local].load_failure_cooldown_max_secs` (five minutes by default).
 Setting this maximum to zero removes that pause.
 

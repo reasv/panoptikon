@@ -634,6 +634,17 @@ impl WorkerDeath {
                     }))
     }
 
+    /// A [`Self::possible_memory_kill`] that a bug in native code, set off by
+    /// one input, explains as well.
+    pub(super) fn native_fault(&self) -> bool {
+        self.possible_memory_kill()
+            && (matches!(self.signal, Some(6 | 7 | 10 | 11))
+                || self
+                    .status
+                    .and_then(|status| status.code())
+                    .is_some_and(|code| matches!(code as u32, 0xC000_0005 | 0xC000_0409)))
+    }
+
     fn status_text(&self) -> String {
         match self.status {
             Some(status) if status.code() == Some(4) => format!("{status} (host RAM exhausted)"),
@@ -3303,6 +3314,7 @@ os.close(fd)
         for signal in [libc::SIGABRT, libc::SIGBUS, libc::SIGKILL, libc::SIGSEGV] {
             assert!(death(signal, own).possible_memory_kill(), "{signal}");
             assert!(!death(signal, DeathAttribution::StillRunning).possible_memory_kill());
+            assert_eq!(death(signal, own).native_fault(), signal != libc::SIGKILL);
         }
         assert!(!death(libc::SIGTERM, own).possible_memory_kill());
         // An ordinary Python exit.

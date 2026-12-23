@@ -1872,8 +1872,9 @@ metadata.description = "echo fixture"
         state.manager.shutdown().await;
     }
 
-    /// The count reaches the dispatcher over HTTP and survives a retry
-    /// when the dispatcher returns the inputs unsent.
+    /// The count reaches the dispatcher over HTTP and survives the retries
+    /// when dispatchers return the inputs unsent. Twenty such returns do not
+    /// fail the request: it never ran.
     #[tokio::test]
     async fn predict_hands_the_dispatcher_the_callers_count_of_items_left() {
         use super::super::dispatch::{DispatchMsg, Unsent};
@@ -1886,7 +1887,7 @@ metadata.description = "echo fixture"
         let inputs = [InferenceInput::new(json!({"text": "hi"}), None)];
         let predict = client.predict("echo/test", "k", 10, -1, None, None, Some(7), &inputs);
         let dispatcher = async {
-            for retry in [false, true] {
+            for returned in 0..=20 {
                 let request = loop {
                     // The sweeper's liveness check may come first.
                     if let DispatchMsg::Predict(request) = rx.recv().await.expect("mailbox open") {
@@ -1894,7 +1895,7 @@ metadata.description = "echo fixture"
                     }
                 };
                 assert_eq!(request.remaining_items, Some(7));
-                let result = if retry {
+                let result = if returned == 20 {
                     Ok(Vec::new())
                 } else {
                     Err(anyhow::Error::new(Unsent(request.inputs)))

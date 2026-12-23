@@ -358,9 +358,11 @@ fn unpriced_item_bound(cap: Option<u32>, fixed: u32) -> usize {
 }
 
 /// Item bound for the priced path: unbounded, or [`WINDOW_DEPTH_MULTIPLIER`]
-/// batches of the user cap.
+/// batches of the user cap. A cap of one is one item, so an input that
+/// crashes the worker takes no other with it.
 fn priced_item_bound(cap: Option<u32>) -> usize {
     match effective_cap(cap) {
+        Some(1) => 1,
         Some(cap) => usize::try_from(u64::from(cap).saturating_mul(WINDOW_DEPTH_MULTIPLIER))
             .unwrap_or(usize::MAX),
         None => usize::MAX,
@@ -460,6 +462,8 @@ pub(super) struct Death {
     pub(super) unpriced_predict: bool,
     unsent: Vec<DispatchRequest>,
     possible_memory_kill: bool,
+    /// An unpriced predict ended in a crash that is no kill by the OS.
+    pub(super) crashed: bool,
 }
 
 impl From<String> for Death {
@@ -470,6 +474,7 @@ impl From<String> for Death {
             unsent: Vec::new(),
             possible_memory_kill: false,
             unpriced_predict: false,
+            crashed: false,
         }
     }
 }
@@ -1037,6 +1042,7 @@ async fn reap_idle_replicas(ctx: &DispatcherContext, free: &mut [Replica]) -> Op
             unsent: Vec::new(),
             possible_memory_kill: death.possible_memory_kill(),
             unpriced_predict: false,
+            crashed: false,
         });
     }
     None
@@ -1180,9 +1186,12 @@ async fn run_batch(
         match (&mut outcome, ledger) {
             (
                 BatchOutcome::Fatal(death),
-                WindowOutcome::WorkerCrashed | WindowOutcome::WorkerDied,
+                WindowOutcome::WorkerCrashed
+                | WindowOutcome::WorkerFaulted
+                | WindowOutcome::WorkerDied,
             ) => {
                 death.unpriced_predict = true;
+                death.crashed = !matches!(ledger, WindowOutcome::WorkerDied);
             }
             (BatchOutcome::Continue, WindowOutcome::Responded { oom: None }) => {
                 if let Some(manager) = ctx.manager.upgrade() {
@@ -1218,6 +1227,7 @@ async fn run_batch(
             unsent: Vec::new(),
             possible_memory_kill: false,
             unpriced_predict: false,
+            crashed: false,
         }),
         _ => outcome,
     };
@@ -1427,6 +1437,11 @@ fn error_reports_oom(err: &anyhow::Error) -> Option<ErrorFrameOom> {
 fn fatal_settlement(worker: &mut Worker) -> WindowOutcome {
     if !worker.take_death() {
         WindowOutcome::Aborted
+    } else if worker
+        .last_death()
+        .is_some_and(|death| death.native_fault())
+    {
+        WindowOutcome::WorkerFaulted
     } else if worker
         .last_death()
         .is_some_and(|death| death.possible_memory_kill())
@@ -1981,8 +1996,7 @@ mod tests {
 
     /// Item bounds by path: the unpriced path bounds every frame itself; the
     /// priced path has no item bound unless a cap is pinned, and then only to
-    /// the depth the unit budget uses (a cap of 1 must not turn one window
-    /// into thousands of one-item batches).
+    /// the depth the unit budget uses, or to one item under a cap of 1.
     #[test]
     fn item_bounds_differ_by_path() {
         for (cap, fixed, want, label) in [
@@ -1999,17 +2013,18 @@ mod tests {
         for (cap, want, label) in [
             (None, usize::MAX, "no cap, no item bound"),
             (Some(0), usize::MAX, "0 is not an opinion"),
-            (Some(1), depth, "a cap of 1 keeps a few batches"),
+            (Some(1), 1, "a cap of 1 runs every item alone"),
+            (Some(2), 2 * depth, "a larger cap keeps a few batches"),
             (Some(8), 8 * depth, "the cap scaled by the window depth"),
             (Some(u32::MAX), max, "no overflow at the extreme"),
         ] {
             assert_eq!(priced_item_bound(cap), want, "{label}");
         }
-        // 500 requests capped at 1 under a unit bound that would swallow them
+        // 500 requests capped at 2 under a unit bound that would swallow them
         // all: the item bound is what ends the window.
-        let queued: Vec<WindowItem> = (0..500).map(|_| shape(1, 1, Some(1))).collect();
-        let limit = bounds(100_000, priced_item_bound(Some(1)), usize::MAX);
-        assert_eq!(window_take_count(&queued, limit), depth);
+        let queued: Vec<WindowItem> = (0..500).map(|_| shape(1, 1, Some(2))).collect();
+        let limit = bounds(100_000, priced_item_bound(Some(2)), usize::MAX);
+        assert_eq!(window_take_count(&queued, limit), 2 * depth);
     }
 
     /// Per-input unit estimates by cost unit, how they aggregate into a
@@ -2986,11 +3001,11 @@ mod tests {
                 "batchsize_test",
                 vec![
                     (json!(0), Some(8), false),
-                    (json!(1), Some(1), true),
-                    (json!(2), Some(1), true),
+                    (json!(1), Some(2), true),
+                    (json!(2), Some(2), true),
                 ],
                 false,
-                vec![json!({"batch": 1}); 2],
+                vec![json!({"batch": 2}); 2],
             ),
         ];
         for (fixture, queued, late, replies) in rows {

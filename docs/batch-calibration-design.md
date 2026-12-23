@@ -888,9 +888,13 @@ therefore differs from a GPU in six ways.
   the retry's size release the limit. Further kills double the wait up to 384
   windows.
   The shape ceiling and Mac pressure cap remain independent bounds.
-- **Crash loops.** Any other exit changes no memory estimate. Three
-  fatal windows on a model and device without a clean response trigger
-  a five-minute refusal, even across reloads or different batch sizes. A
+- **Crash loops.** Any other exit changes no memory estimate. Neither does a
+  native crash (SIGSEGV, SIGABRT, SIGBUS or the Windows equivalent) on one
+  item of a model that has answered since the server started: the item is the
+  likelier cause. Three fatal windows on a model and device without a clean
+  response trigger a five-minute refusal, even across reloads or different
+  batch sizes. A model that has answered gets ten, unless the OS killed it: a
+  few bad files may be neighbours. A
   possible memory kill at no more than half the last killed batch does not
   count: the halving is still working. A
   death counts for five minutes after the one before it, so an input that

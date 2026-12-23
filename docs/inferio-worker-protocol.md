@@ -1748,13 +1748,15 @@ either way, so a trim never races a batch.
   windows filling the cap, sizing can retry at twice the cap. Two full clean
   windows there release the cap. A repeated kill doubles the wait up to 384
   windows. Only on a unified-memory device is the death also a memory
-  negative. Three consecutive fatal windows pause loads for five minutes.
+  negative. Three consecutive fatal windows pause loads for five minutes, or
+  ten for crashes other than an OS kill once the model has answered. A native
+  crash on one item of such a model is treated as an ordinary crash.
 - **Repeated crashes of a worker without a grant pause its reloads.** A
   grantless engine, or a worker without a reliable device identity, never
   settles a grant, so the ledger cannot count its deaths. The manager
   counts deaths during its predicts instead, per model and device. A replica
   set lost together counts once per device. Aborts, idle exits and trims
-  count nothing. At three in a row, reloads of that model pause for the
+  count nothing. At three in a row (ten as above), reloads pause for the
   load-failure cooldown ceiling (`load_failure_cooldown_max_secs`,
   default 300 s), with an error naming the count. A completed window
   without an OOM on that device clears the count; a successful load does
@@ -1865,7 +1867,7 @@ either way, so a trim never races a batch.
 - An unexpected exit fails the requests running on that worker. Other
   workers may finish within the unload grace unless the exit suggests an OS
   memory kill. Queued work returns to the manager after teardown, with at
-  most three internal reloads per request. This is internal to the gateway.
+  most 100 internal reloads per request. This is internal to the gateway.
   It adds no worker frames.
 - Every fatal path — whichever request was on the wire — reaps the child and
   records one **death report** before the error is returned: the worker

@@ -801,6 +801,8 @@ struct ManagerState {
     /// ledger grants. Only failing models need an entry. An unknown device
     /// gets one streak, regardless of replica count.
     unpriced_deaths: HashMap<String, HashMap<Option<String>, u32>>,
+    /// Models that answered an accepted predict without a ledger grant.
+    unpriced_worked: HashSet<String>,
 }
 
 /// RAII handle for a pin refcount in [`CacheState`], so cancellation still
@@ -992,7 +994,8 @@ impl ModelManager {
         // A closed channel the model still maps to cannot take the request.
         let mut closed: Option<mpsc::UnboundedSender<DispatchMsg>> = None;
         // Bound hand-backs even for models without a ledger or a cooldown.
-        const MAX_UNSENT_RELOADS: usize = 3;
+        // The request did not run in any of them, so it is not to blame.
+        const MAX_UNSENT_RELOADS: usize = 100;
         for _ in 0..=MAX_UNSENT_RELOADS {
             let (tx, pin) = self
                 .ensure_loaded(
@@ -1286,9 +1289,14 @@ impl ModelManager {
         if state
             .models
             .get(inference_id)
-            .is_some_and(|handle| handle.generation == generation)
-            && let Some(devices) = state.unpriced_deaths.get_mut(inference_id)
+            .is_none_or(|handle| handle.generation != generation)
         {
+            return;
+        }
+        if !state.unpriced_worked.contains(inference_id) {
+            state.unpriced_worked.insert(inference_id.to_owned());
+        }
+        if let Some(devices) = state.unpriced_deaths.get_mut(inference_id) {
             devices.remove(&gpu);
             if devices.is_empty() {
                 state.unpriced_deaths.remove(inference_id);
@@ -1358,7 +1366,12 @@ impl ModelManager {
                 .or_default();
             *strikes = strikes.saturating_add(1);
             let failures = *strikes;
-            if failures >= super::ledger::OOM_WINDOWS_AT_FLOOR {
+            let allowed = if death.crashed && state.unpriced_worked.contains(inference_id) {
+                super::ledger::CRASHES_AFTER_WORK
+            } else {
+                super::ledger::OOM_WINDOWS_AT_FLOOR
+            };
+            if failures >= allowed {
                 let last_error = format!(
                     "Worker exited during {failures} consecutive predictions. Check the worker logs and available memory. Reloads are paused for {} s.",
                     limit.as_secs()
@@ -4240,48 +4253,61 @@ metadata.cost.seed_units = 1000000
         }
     }
 
+    /// A model that never answered is refused after three crashes in a row.
+    /// One that has is refused after ten: a few bad inputs may be neighbours.
+    /// A request queued behind them runs, however often it is handed back.
     #[tokio::test]
-    async fn repeated_crashes_refuse_a_fourth_load_for_the_configured_ceiling() {
+    async fn repeated_crashes_refuse_the_next_load_for_the_configured_ceiling() {
+        use crate::inferio::ledger::{CRASHES_AFTER_WORK, OOM_WINDOWS_AT_FLOOR};
         use crate::inferio::{cpu, gpu::MemoryQuery};
 
-        // Keep host reservations for GPU loads, but do not let a live RAM
-        // probe refuse a load before the crash fixture can run.
-        let mut devices = test_gpus().gpus().unwrap().to_vec();
-        devices.push(cpu::gpu(16 * 1024));
-        let gpus = GpuInventory::known(devices);
-        assert!(matches!(gpus.cpu_memory_query(), MemoryQuery::Unavailable));
-        let setup = test_manager_with(ManagerOpts {
-            gpus,
-            loads: LoadPolicy {
-                // Leave the separate exponential load cooldown out of the way.
-                cooldown_base: Duration::ZERO,
-                cooldown_max: Duration::from_secs(60),
+        let cases = [
+            ("diecpu/test", false),
+            ("diecpu/test", true),
+            ("dieledger/test", false),
+            ("dieledger/test", true),
+        ];
+        let run = async |(id, works): (&str, bool)| {
+            // Keep host reservations for GPU loads, but do not let a live RAM
+            // probe refuse a load before the crash fixture can run.
+            let mut devices = test_gpus().gpus().unwrap().to_vec();
+            devices.push(cpu::gpu(16 * 1024));
+            let gpus = GpuInventory::known(devices);
+            assert!(matches!(gpus.cpu_memory_query(), MemoryQuery::Unavailable));
+            let setup = test_manager_with(ManagerOpts {
+                gpus,
+                loads: LoadPolicy {
+                    // Leave the separate exponential load cooldown out of the way.
+                    cooldown_base: Duration::ZERO,
+                    cooldown_max: Duration::from_secs(60),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        });
-        let manager = &setup.manager;
-        for id in ["diecpu/test", "dieledger/test"] {
-            // Replace any prior CPU worker's reading between the two cases.
+            });
+            let manager = &setup.manager;
             manager
                 .ledger
                 .record_free_for_test(cpu::DEVICE_KEY, 12 * 1024);
-            // The first two deaths are the same item and its sole requeue.
-            // A successful neighbour must clear that streak. Only the next
-            // three consecutive deaths warrant refusing the model.
-            for attempt in 1..=5 {
-                if attempt == 3 {
-                    let outputs = predict_one(manager, id, "k", -1, Some(1), json!("neighbour"))
-                        .await
-                        .expect("one bad item has not condemned the model");
-                    assert_eq!(
-                        outputs,
-                        vec![WorkerOutput::Json(json!({"echo":"neighbour"}))]
-                    );
-                }
-                let err = predict_one(manager, id, "k", -1, Some(1), json!({"die": true}))
-                    .await
-                    .expect_err("the fixture exits with status 7");
+            let good = |text| predict_one(manager, id, "k", -1, Some(1), json!(text));
+            let bad = || predict_one(manager, id, "k", -1, Some(1), json!({"die": true}));
+            let crashes = if works {
+                good("first").await.expect("a working model");
+                let (crashed, neighbour) = tokio::join!(
+                    futures_util::future::join_all((0..OOM_WINDOWS_AT_FLOOR + 3).map(|_| bad())),
+                    good("neighbour")
+                );
+                assert!(crashed.iter().all(Result::is_err));
+                assert_eq!(
+                    neighbour.expect("it never ran beside a crash"),
+                    vec![WorkerOutput::Json(json!({"echo": "neighbour"}))]
+                );
+                good("again").await.expect("the count starts again");
+                CRASHES_AFTER_WORK
+            } else {
+                OOM_WINDOWS_AT_FLOOR
+            };
+            for attempt in 1..=crashes {
+                let err = bad().await.expect_err("the fixture exits with status 7");
                 assert!(
                     format!("{err:#}").contains("failed fatally"),
                     "{id}, attempt {attempt}: {err:#}"
@@ -4294,9 +4320,7 @@ metadata.cost.seed_units = 1000000
                 .await
                 .expect("death cleanup");
             }
-            let err = load(manager, id, "k", -1)
-                .await
-                .expect_err("fourth consecutive load refused");
+            let err = load(manager, id, "k", -1).await.expect_err("refused");
             if id == "diecpu/test" {
                 assert!(format!("{err:#}").contains("until 60 s"), "{err:#}");
             } else {
@@ -4305,12 +4329,14 @@ metadata.cost.seed_units = 1000000
                 let refused = err
                     .downcast_ref::<LoadCooldownError>()
                     .expect("typed refusal");
-                assert_eq!(refused.failures, 3);
-                assert!(refused.last_error.contains("3 consecutive predictions"));
+                assert_eq!(refused.failures, crashes);
+                let text = format!("{crashes} consecutive predictions");
+                assert!(refused.last_error.contains(&text));
                 assert_eq!(manager.health().load_cooldowns[0].window_secs, 60);
             }
-        }
-        manager.shutdown().await;
+            manager.shutdown().await;
+        };
+        futures_util::future::join_all(cases.map(run)).await;
     }
 
     /// The sentence belongs to the card that passed it. A condemnation

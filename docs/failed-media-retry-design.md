@@ -429,8 +429,13 @@ succeeded and `failed` otherwise. Rerunning the job selects unfinished work.
 #### Files that crash the worker
 
 A file that crashes the model on every try kills the worker twice, once in its
-batch and once alone. Two such files in a row reach the cooldown, and the job
-stops. In the same order the next job would stop at the same place.
+batch and once alone. Requests still queued at that moment did not run: they
+go to the next worker and use up no retry. A batch maximum of 1 runs every
+item alone, so a crash takes no other item with it.
+
+Several such files in a row reach the crash limit
+(docs/batch-calibration-design.md, "Crash loops"), and the job stops. In the
+same order the next job would stop at the same place.
 
 So the job notes each item the worker died on that did not finish, in
 `worker_deaths` (index.db, `db/worker_deaths.rs`): item, setter and count. The

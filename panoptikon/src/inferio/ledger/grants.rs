@@ -791,6 +791,7 @@ impl VramLedger {
         let window_failed = matches!(
             outcome,
             WindowOutcome::WorkerDied
+                | WindowOutcome::WorkerFaulted
                 | WindowOutcome::WorkerCrashed
                 | WindowOutcome::Responded { oom: Some(_) }
         );
@@ -805,7 +806,11 @@ impl VramLedger {
             _ => None,
         };
         let entry = &state.workers[&worker];
-        let attempted = if matches!(outcome, WindowOutcome::WorkerDied) || frame_oom.is_some() {
+        let attempted = if matches!(
+            outcome,
+            WindowOutcome::WorkerDied | WindowOutcome::WorkerFaulted
+        ) || frame_oom.is_some()
+        {
             entry
                 .telemetry
                 .lock()
@@ -866,6 +871,23 @@ impl VramLedger {
                 );
             }
         }
+        let crashed = matches!(
+            outcome,
+            WindowOutcome::WorkerCrashed | WindowOutcome::WorkerFaulted
+        );
+        // A model that works and faults on one item alone says nothing about
+        // memory. Any other fault is taken for a kill.
+        let outcome = match outcome {
+            WindowOutcome::WorkerFaulted
+                if charge.is_some_and(|charge| ran_one_item(&charge, attempted))
+                    && cal_locked(&state, &state.workers[&worker])
+                        .is_some_and(|cal| cal.has_worked) =>
+            {
+                WindowOutcome::WorkerCrashed
+            }
+            WindowOutcome::WorkerFaulted => WindowOutcome::WorkerDied,
+            outcome => outcome,
+        };
         let died = matches!(outcome, WindowOutcome::WorkerDied);
         let exhausted_mps = frame_oom == Some(ErrorFrameOom::ExhaustedMps);
         if exhausted_mps {
@@ -906,9 +928,12 @@ impl VramLedger {
             worker,
             charge,
             attempted,
+            crashed,
             match outcome {
                 WindowOutcome::WorkerDied => oom::FloorEvent::Death,
-                WindowOutcome::WorkerCrashed => oom::FloorEvent::Crash,
+                WindowOutcome::WorkerCrashed | WindowOutcome::WorkerFaulted => {
+                    oom::FloorEvent::Crash
+                }
                 _ if exhausted_mps => oom::FloorEvent::ExhaustedMps,
                 WindowOutcome::Aborted => oom::FloorEvent::Other,
                 _ if host_oom && attempted.is_some_and(|batch| batch.items == 1) => {
@@ -943,7 +968,7 @@ impl VramLedger {
                 WindowOutcome::Responded { .. } => "clean",
                 WindowOutcome::Aborted => "aborted",
                 WindowOutcome::WorkerDied => "worker_died",
-                WindowOutcome::WorkerCrashed => "worker_crashed",
+                WindowOutcome::WorkerCrashed | WindowOutcome::WorkerFaulted => "worker_crashed",
             },
             negative_reason: if responded_negative {
                 if frame_oom.is_some() || ingested.oom {
@@ -1160,4 +1185,16 @@ impl Drop for GrantToken {
                 .settle(self.worker, self.grant_id, WindowOutcome::Aborted);
         }
     }
+}
+
+/// Whether the batch that failed held one item, by the worker's own report
+/// where it made one.
+pub(super) fn ran_one_item(
+    charge: &GrantCharge,
+    attempted: Option<super::super::worker::BatchAttempt>,
+) -> bool {
+    attempted.map_or(
+        charge.item_cap == Some(1) || charge.unit_budget <= 1,
+        |batch| batch.items == 1,
+    )
 }

@@ -538,6 +538,35 @@ fn deaths_that_keep_halving_the_batch_do_not_condemn_the_model() {
     assert!(seed_window(&cpu, 1, WindowOutcome::WorkerDied).is_some());
 }
 
+/// A native crash on one item is put down to the item once the model has
+/// worked: no smaller batches, and ten in a row before the refusal. Until
+/// then, or in a larger batch, it may be memory. A kill by the OS always is.
+#[test]
+fn a_native_crash_on_one_item_of_a_working_model_is_no_memory_kill() {
+    use WindowOutcome::{WorkerDied, WorkerFaulted};
+    for (outcome, works, limit, cap) in [
+        (WorkerFaulted, true, CRASHES_AFTER_WORK, None),
+        (WorkerFaulted, false, OOM_WINDOWS_AT_FLOOR, Some(1)),
+        (WorkerDied, true, OOM_WINDOWS_AT_FLOOR, Some(1)),
+    ] {
+        let cpu = cpu_ledger(no_margin());
+        if works {
+            seed_window(&cpu, 1, WindowOutcome::Responded { oom: None });
+        }
+        for strike in 1..=limit {
+            let verdict = seed_window(&cpu, 1, outcome);
+            assert_eq!(verdict.is_some(), strike == limit, "{outcome:?} {strike}");
+        }
+        let _next = cpu_replica(&cpu);
+        assert_eq!(death_cap(&cpu), cap, "{outcome:?} {works}");
+    }
+    let cpu = cpu_ledger(no_margin());
+    seed_window(&cpu, 8, WindowOutcome::Responded { oom: None });
+    seed_window(&cpu, 8, WorkerFaulted);
+    let _next = cpu_replica(&cpu);
+    assert_eq!(death_cap(&cpu), Some(4));
+}
+
 /// Even a model without a reported device footprint must respect the
 /// crash cooldown. It should need no reservation once the cooldown lapses.
 #[tokio::test]

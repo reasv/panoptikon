@@ -467,7 +467,8 @@ Behavior (important)
       so the manager can reload. Skip cancelled callers. Never replay a
       possibly executed window on this path. Three consecutive fatal
       predictions on one model and device trigger a temporary refusal,
-      including on the unpriced path. The manager counts unpriced deaths
+      including on the unpriced path. A model that has answered gets ten
+      (`CRASHES_AFTER_WORK`) unless the OS killed it. The manager counts unpriced deaths
       once per device per lost replica set. A clean prediction clears the
       count. An idle exit or a queued request supplies no strike.
     - The optional v2 `request_receipts` handshake distinguishes a worker
