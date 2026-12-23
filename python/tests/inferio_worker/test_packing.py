@@ -70,9 +70,12 @@ class FakeCuda(MemoryCuda):
 
 @pytest.fixture(autouse=True)
 def clean_state():
-    """Every test starts with no accumulated reactive-shrink hysteresis."""
+    """Every test starts with no accumulated reactive-shrink hysteresis and no
+    pool-release record: on a spill-capable host a failed batch leaves one."""
     packing.reset_shrink_state()
-    yield
+    unset = dict.fromkeys(("largest_units", "grantless_size"))
+    with mock.patch.dict(memory._release_state, unset):
+        yield
     packing.reset_shrink_state()
 
 
