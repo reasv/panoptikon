@@ -2134,6 +2134,42 @@ def test_absorbed_oom_limits_only_the_rest_of_this_window(fake_torch, failure):
     assert [m["units"] for m in recovered["measurements"]] == [8, 4]
 
 
+@pytest.mark.parametrize(
+    "max_padding, small_batches", [(2.0, [8, 8]), (None, [2] * 8)]
+)
+def test_an_absorbed_oom_of_large_images_does_not_cap_the_count_of_small_ones(
+    fake_torch, max_padding, small_batches
+):
+    """Room for 4,000 px. The four 2,000 px images run first and halve to
+    two. The 500 px ones are then bound by the proven 4,000 px, not by two."""
+
+    class Model:
+        def chunk(self, inputs):
+            if sum(area[item.data] for item in inputs) > 4_000:
+                raise RuntimeError("allocation failed")
+            return [item.data for item in inputs]
+
+        def predict(self, inputs):
+            return impl_utils.run_with_oom_retry(
+                self.chunk, inputs, oom_exceptions=RuntimeError
+            )
+
+    area = [2_000] * 4 + [500] * 16
+    inputs = [
+        PredictionInput(data=i, file=png_bytes(n // 10, 10))
+        for i, n in enumerate(area)
+    ]
+    model = Model()
+    model.max_padding = max_padding
+    payload = packing.run_window(
+        model, inputs, grant(unit_budget=8_000, unit="pixel", aggregation="sum")
+    )
+    first, *rest = payload["measurements"]
+    assert (first["items"], first["oom"]) == (4, True)
+    assert [m["items"] for m in rest] == small_batches
+    assert payload["outputs"] == list(range(20))
+
+
 def test_a_stale_retry_record_does_not_unprice_the_next_batch(
     fake_torch, fake_oom_retry
 ):
@@ -3327,12 +3363,17 @@ def test_the_spill_backstop_fires_above_the_tolerance_only(
     assert payload["outputs"] == [0], "the batch's outputs stand"
 
 
-@pytest.mark.parametrize("freed_mb, spilled", [(0, True), (6_000, False)])
+@pytest.mark.parametrize(
+    "freed_mb, spilled",
+    # 1308 MiB do not fit. A freed 1820 leaves 512 free, 1821 leaves 513.
+    [(0, True), (1_820, True), (1_821, False), (6_000, False)],
+)
 def test_memory_another_program_frees_during_a_batch_is_not_a_spill(
     spill_host, monkeypatch, freed_mb, spilled
 ):
     """1192 MiB are free and the pool grows by 2500. The rest fits the card
-    only when the other program frees memory while the batch runs."""
+    only when the other program frees memory while the batch runs. A spill
+    leaves up to a few hundred MiB free, so that much proves nothing."""
     nvml_card(spill_host, monkeypatch, others_mb=7_000)
     grow = caching_impl(spill_host, [2_500])
 
@@ -3521,14 +3562,16 @@ def test_an_impl_that_pads_its_text_side_bounds_the_mix_of_image_sizes(
 
 
 @pytest.mark.parametrize(
-    "module, impl", [
-        ("qwen3_vl", "Qwen3VLEmbeddingModel"),
-        ("nemotron_embed_vl", "NemotronEmbedVLModel"),
+    "module, impl, limit", [
+        ("qwen3_vl", "Qwen3VLEmbeddingModel", 2.0),
+        ("nemotron_embed_vl", "NemotronEmbedVLModel", 1.2),
     ],
 )
-def test_the_impls_measured_to_overrun_their_price_bound_padding(module, impl):
+def test_the_impls_measured_to_overrun_their_price_bound_padding(module, impl, limit):
+    """Nemotron's peak follows the padded length: at 2.0 it was 1.9 times the
+    price."""
     cls = getattr(importlib.import_module(f"inferio.impl.{module}"), impl)
-    assert 1 < getattr(cls, packing.MAX_PADDING_ATTR) <= 2
+    assert getattr(cls, packing.MAX_PADDING_ATTR) == limit
 
 
 def test_a_cuda_worker_packs_dense_text_at_the_processed_length(fake_torch):

@@ -420,7 +420,7 @@ Two mechanisms in the worker make this visible rather than tacit:
 A vision-language impl can pack image patches without padding, which makes
 `sum` right, and still pad its text side to the longest input. One
 1600 × 1100 image among forty of 384 px then peaked at 2.8 times the price on
-Qwen3-VL-Embedding-2B, 3.2 times on the 8B and 5.7 times on Nemotron (RTX
+Qwen3-VL-Embedding-2B, at least 3.2 times on the 8B (it ran out of memory) and 5.7 times on Nemotron (RTX
 3090). Such an impl states `max_padding`, how many times a batch's units its
 padded units may be. Its `sum` windows are packed largest-first, and a batch
 ends before padding would pass that. The split batches also ran 1.1 to 4

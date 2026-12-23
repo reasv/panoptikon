@@ -58,9 +58,12 @@ problems.
 
 ### Changed
 
-- **Qwen3-VL embedding models use half the memory.** They now load in the
+- **Qwen3-VL embedding models use half the memory** on NVIDIA cards from the
+  RTX 30 series on, and on AMD cards that support bf16. They now load in the
   precision their weights ship in. New embeddings differ very slightly from
   stored ones and work together with them.
+- **Qwen3-VL embedding models use the GPU of Apple Silicon Macs.** They used
+  to run on the CPU there.
 - **Transcription and audio embeddings use only a file's main audio track.**
   They used to process up to four. `max_tracks` in a model's `input_spec`
   brings the others back.
@@ -79,8 +82,6 @@ problems.
   They are retried separately, and only that file is listed as failed.
 - On Windows, large models no longer fill the GPU until it slows down many
   times over.
-- On Apple Silicon, Qwen3-VL embeddings could come out wrong while another
-  program used the GPU.
 - Qwen3-VL and Nemotron image embeddings no longer need several times the
   usual memory when large and very small images are processed together.
   Such batches are also up to four times faster.

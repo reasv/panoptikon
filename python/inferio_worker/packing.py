@@ -1601,18 +1601,17 @@ def _off_device_mb(
 ) -> int | None:
     """How much memory a batch moved to system RAM: the larger of
     `pool_off_device_mb` after it, which memory used by other programs hides,
-    and its pool growth past the memory free before it. Memory free after it
-    is taken off that growth: another program freed it during the batch."""
+    and its pool growth past the memory free before it. That growth does not
+    count when more than `SPILL_TOLERANCE_MB` is free after the batch: a spill
+    leaves the card full, so another program freed memory during the batch."""
     before, peak = (
         measurement.get("reserved_before_mb"),
         measurement.get("peak_reserved_mb"),
     )
     readings = [pool_off_device_mb(sample)]
     if free_source == "nvml" and None not in (free_mb, before, peak):
-        left_mb = 0
-        if readings[0] is not None:
-            left_mb = sample["free_mb"]
-        readings.append(peak - before - free_mb - left_mb)
+        if readings[0] is None or sample["free_mb"] <= SPILL_TOLERANCE_MB:
+            readings.append(peak - before - free_mb)
     return max((mb for mb in readings if mb is not None), default=None)
 
 
@@ -2062,7 +2061,10 @@ def run_window(
                 # Reuse the smaller successful chunk for the remaining items
                 # without turning a transient failure into a shape ceiling.
                 if executed and executed < len(batch):
-                    cap_items = executed
+                    # `max_padding` runs the largest items first: their count
+                    # says nothing about the small ones, `unit_cap` does.
+                    if not (max_padding and aggregation == "sum"):
+                        cap_items = executed
                     if aggregation == "sum":
                         # Some `executed` of these items ran together; no
                         # such set costs less than the cheapest of them.

@@ -2315,9 +2315,10 @@ startup.
 - **Backstop: the batch needed more than the card had.** The worker checks
   two figures after each batch:
   - The pool's growth during the batch, minus the memory free before it. The
-    excess moved to system RAM: ours, or another program's. Memory still free
-    after the batch is subtracted, because a real spill leaves the card full
-    and another program can free memory while the batch runs.
+    excess moved to system RAM: ours, or another program's. It does not
+    count when more than 512 MiB are free after the batch. Real spills on an
+    RTX 5090 left 45 to 282 MiB free. More means that another program freed
+    memory while the batch ran.
   - Our pool P (`memory_reserved`) minus NVML's used memory U (total − free),
     from one sample after the batch. This also sees a pool that no longer
     grows, but memory used by other programs hides it.
