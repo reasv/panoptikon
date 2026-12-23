@@ -339,7 +339,8 @@ pub struct BatchMeasurement {
     /// The batch ran out of memory: a negative sample.
     pub oom: bool,
     /// Part of the pool was in system RAM after this batch: our pool exceeded
-    /// the GPU's used memory. A negative sample; the batch's outputs stand.
+    /// the GPU's used memory, or grew by more than was free. A negative
+    /// sample; the batch's outputs stand.
     pub spilled: bool,
     /// The next item in packing order would have pushed this batch past its
     /// grant's unit budget, and the batch carries at least half of it: it ran

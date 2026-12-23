@@ -322,8 +322,8 @@ pub const POOL_MARGIN_MIN: f64 = 1.0;
 pub const POOL_MARGIN_MAX_CUDA: f64 = 2.0;
 pub const POOL_MARGIN_MAX_MPS: f64 = 4.0;
 
-/// What one out-of-memory window at the limit of a device's room raises the
-/// pool margin by ([`VramLedger::correct_low_price_locked`]): the next grant
+/// What a window at the limit of a device's room that ran out of memory or
+/// spilled to system RAM raises the pool margin by ([`VramLedger::correct_low_price_locked`]): the next grant
 /// in the same room is a tenth smaller.
 pub const OOM_MARGIN_STEP: f64 = 1.1;
 
@@ -1247,7 +1247,8 @@ struct Ingested {
     throughput_samples: usize,
     /// Which kind of negative, for the log; all fold into `negative`.
     oom: bool,
-    spill: bool,
+    /// Units of the largest batch of several items that spilled.
+    spilled_units: Option<u64>,
     /// The first OOM's classification, and how many measurements reported one.
     oom_class: Option<OomClass>,
     oom_samples: usize,
@@ -1316,8 +1317,8 @@ struct ModelCalibration {
     /// [`POOL_MARGIN_MIN_DELTA_MB`]. Runtime-only: the ratio does not reproduce
     /// across processes.
     margin_ring: VecDeque<(u64, f64)>,
-    /// Out-of-memory windows at the limit of the device's room, each raising
-    /// the pool margin by [`OOM_MARGIN_STEP`], at most
+    /// Out-of-memory or spilled windows at the limit of the device's room,
+    /// each raising the pool margin by [`OOM_MARGIN_STEP`], at most
     /// [`OOM_MARGIN_MAX_STEPS`]. Kept for the life of this process; a
     /// reloaded replica inherits it.
     oom_margin_steps: u32,

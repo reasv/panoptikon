@@ -912,13 +912,19 @@ impl VramLedger {
         }
         // The batch may have been priced too low. A spill that disproved the
         // price outright is handled below.
-        if let Some(charge) = charge.filter(|charge| {
-            responded_negative
-                && (frame_oom.is_some()
-                    || ingested.oom
-                    || (ingested.spill && charge.room_bound && ingested.disproved_by.is_none()))
-        }) {
-            self.correct_low_price_locked(&mut state, worker, charge);
+        if let Some(mut charge) = charge.filter(|_| responded_negative) {
+            if frame_oom.is_some() || ingested.oom {
+                self.correct_low_price_locked(&mut state, worker, charge, 1);
+            } else if let Some(units) = ingested.spilled_units
+                && charge.room_bound
+                && ingested.disproved_by.is_none()
+            {
+                // The worker may have cut the batch below its grant. Batches
+                // of mixed sizes can cost up to 1.2 times their price, which
+                // two steps cover, so only a third spill blames the price.
+                charge.unit_budget = charge.unit_budget.min(units);
+                self.correct_low_price_locked(&mut state, worker, charge, 2);
+            }
         }
         // Where the system pages instead of failing, only the measurement
         // tells.

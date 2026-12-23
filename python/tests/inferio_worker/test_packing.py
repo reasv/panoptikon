@@ -3525,6 +3525,23 @@ def test_a_spill_that_outlives_its_release_releases_nothing_until_one_fits(
     )
 
 
+def test_a_small_spill_that_outlives_its_release_warns_once(spill_host, caplog):
+    """Live memory 100 MiB past the card, in batches of two."""
+
+    def predict(inputs):
+        spill_host.reserved = spill_host.allocated = (8192 + 100) * MIB
+        spill_host.peak_reserved = spill_host.reserved
+        return [None] * len(inputs)
+
+    impl = SimpleNamespace(predict=predict)
+    with caplog.at_level(logging.DEBUG, logger="inferio_worker.packing"):
+        payloads = [run_items(impl, 2, unit_budget=2, mb=0) for _ in range(3)]
+    assert all(m["spilled"] for p in payloads for m in p["measurements"])
+    assert spill_host.empty_cache_calls == 1
+    spills = [r for r in caplog.records if "system memory" in r.getMessage()]
+    assert [r.levelno for r in spills] == [logging.WARNING] + [logging.DEBUG] * 2
+
+
 def test_metal_packs_dense_text_at_the_padded_length():
     class Counted(Recorder):
         def processed_tokens(self, inputs):

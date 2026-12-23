@@ -410,7 +410,7 @@ impl VramLedger {
             .gpus
             .get(&gpu)
             .is_some_and(|device| device.unified_ram_mb.is_none());
-        let mut saw_spill = false;
+        let mut spilled_units: Option<u64> = None;
         // Batches of several items that needed more than the window's room.
         let mut over_room: Vec<FitSample> = Vec::new();
         let room = window.map_or(0, |charge| charge.room);
@@ -628,7 +628,9 @@ impl VramLedger {
                 // advance on a failing size.
                 negative = true;
                 saw_oom |= oom;
-                saw_spill |= measurement.spilled;
+                if measurement.spilled && several(measurement) {
+                    spilled_units = spilled_units.max(measurement.units);
+                }
                 // Not for the fit, but it tells whether the stored price is low.
                 if measurement.spilled
                     && several(measurement)
@@ -1096,7 +1098,7 @@ impl VramLedger {
             grew_pool: window_grew_pool,
             throughput_samples,
             oom: saw_oom,
-            spill: saw_spill,
+            spilled_units,
             oom_class,
             oom_samples,
             clamps,

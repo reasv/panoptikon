@@ -2054,7 +2054,8 @@ Worker, per batch within its window:
     a batch of more than one unit runs out of memory with its booked room
     still free, the model goes on with the samples this process measured.
     For a window the room sized, the first failure only raises the margin
-    and the second drops the price. The ratchet restarts at the largest
+    and the second drops the price. A spill drops it only after two raises,
+    since batches of mixed image sizes can cost 1.2 times their price. The ratchet restarts at the largest
     size this process ran, or at most at half the failed one, and the next
     store write replaces the stored ring, fit and anchor instead of merging.
   - **So is one that a batch that ran disproves**, on every device. Windows

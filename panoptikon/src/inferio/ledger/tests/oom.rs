@@ -1318,11 +1318,12 @@ fn a_spill_at_the_rooms_limit_raises_the_pool_margin() {
     }
 }
 
-/// A spill raises nothing if the queue sized the window, or if another program
-/// has taken the room by the time it settles.
+/// A spill raises nothing if the queue sized the window, if another program
+/// has taken the room by the time it settles, or if one item spilled alone.
 #[test]
 fn a_spill_the_room_did_not_cause_leaves_the_pool_margin() {
-    for (requested, taken) in [(60, false), (u64::MAX, true)] {
+    for (requested, taken, items) in [(60, false, 60), (u64::MAX, true, 100), (u64::MAX, false, 1)]
+    {
         let (ledger, handle, admission) = at_the_rooms_limit();
         let token = admission.request_grant(requested, None, 1, 0).unwrap();
         let units = token.grant().unit_budget;
@@ -1333,13 +1334,70 @@ fn a_spill_the_room_did_not_cause_leaves_the_pool_margin() {
             .lock()
             .unwrap()
             .record_measurements(vec![BatchMeasurement {
+                items: Some(items),
                 spilled: true,
                 ..measurement(units, 0, 10 * units)
             }]);
         token.finish(CLEAN);
         assert_eq!(ledger.health()[0].workers[0].deflation, 1);
-        assert_eq!(margin_steps(&ledger, "g/a", GPU), 0, "{requested} {taken}");
+        let steps = margin_steps(&ledger, "g/a", GPU);
+        assert_eq!(steps, 0, "{requested} {taken} {items}");
     }
+}
+
+/// Mixed batches at 1.17 times a stored price stop spilling after two raises
+/// and keep it. At 1.24 times, the third spill drops it.
+#[test]
+fn a_stored_price_survives_the_spills_of_mixed_batches() {
+    for (permille, most, kept) in [(1_170, 2, true), (1_240, 3, false)] {
+        let (ledger, handle, admission) = at_the_rooms_limit();
+        let key = ("g/a".to_owned(), GPU.to_owned());
+        if let Some(cal) = ledger.lock().calibration.get_mut(&key) {
+            cal.price_is_stored = true;
+            cal.samples_here.clear();
+        }
+        let mut spills = 0;
+        for _ in 0..60 {
+            let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+            let units = token.grant().unit_budget;
+            let needed = units * 10 * permille / 1_000;
+            let spilled = needed > 1_000;
+            spills += u32::from(spilled);
+            handle
+                .lock()
+                .unwrap()
+                .record_measurements(vec![BatchMeasurement {
+                    spilled,
+                    ..measurement(units, 0, needed)
+                }]);
+            token.finish(CLEAN);
+        }
+        assert_eq!(spills, most, "{permille}");
+        let stored = ledger.lock().calibration[&key].price_is_stored;
+        assert_eq!(stored, kept, "{permille}");
+    }
+}
+
+/// A batch the worker cut below its grant and that still spilled is recorded
+/// at the size that ran, so a clean batch of that size clears the raise.
+#[test]
+fn a_spill_is_recorded_at_the_size_that_ran() {
+    let (ledger, handle, admission) = at_the_rooms_limit();
+    let window = |units, spilled| {
+        let token = admission.request_grant(u64::MAX, None, 1, 0).unwrap();
+        assert!(token.grant().unit_budget >= units);
+        handle
+            .lock()
+            .unwrap()
+            .record_measurements(vec![BatchMeasurement {
+                spilled,
+                ..measurement(units, 0, 10 * units)
+            }]);
+        token.finish(CLEAN);
+        margin_steps(&ledger, "g/a", GPU)
+    };
+    assert_eq!(window(40, true), 1);
+    assert_eq!(window(40, false), 0);
 }
 
 /// A pre-fit window has no fitted price, so its failures raise nothing:

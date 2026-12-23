@@ -1642,7 +1642,7 @@ def _log_spill(
 ) -> None:
     """Warn of a spill; debug once a spill has persisted (`_spill_persists`)."""
     global _spill_persists
-    persists = after_mb is not None and after_mb > SPILL_TOLERANCE_MB
+    persists = after_mb is not None and after_mb > 0
     level = logging.DEBUG if persists and _spill_persists else logging.WARNING
     _spill_persists = _spill_persists or persists
     halve = "halved the batch size for the rest of this window"

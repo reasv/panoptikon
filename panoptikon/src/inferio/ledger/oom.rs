@@ -242,8 +242,8 @@ impl VramLedger {
     /// counted on is still there, the batch needed more than its price. On a
     /// discrete GPU a stored price is then dropped
     /// ([`Self::drop_stored_price_locked`]), but for a window the device's
-    /// room sized ([`GrantCharge::room_bound`]) only from the second failure
-    /// on, as the first may be a few percent short. After a window the room
+    /// room sized ([`GrantCharge::room_bound`]) only after `steps` raises of
+    /// the margin, as it may be a few percent short. After a window the room
     /// sized, the (model, device)'s pool margin is raised by
     /// [`OOM_MARGIN_STEP`], at most [`OOM_MARGIN_MAX_STEPS`] times, so the
     /// same room buys a smaller batch from now on, for every replica of the
@@ -254,6 +254,7 @@ impl VramLedger {
         state: &mut LedgerState,
         worker: WorkerId,
         charge: GrantCharge,
+        steps: u32,
     ) {
         if charge.unit_budget <= 1 || charge.pressure.paging() {
             return;
@@ -290,7 +291,7 @@ impl VramLedger {
         if private_gpu
             && let Some(cal) = state.calibration.get_mut(&key)
             && cal.price_is_stored
-            && (!charge.room_bound || cal.oom_margin_steps > 0 || before >= maximum)
+            && (!charge.room_bound || cal.oom_margin_steps >= steps || before >= maximum)
         {
             Self::drop_stored_price_locked(cal, &key, charge);
             return;
