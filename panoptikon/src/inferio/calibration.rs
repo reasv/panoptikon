@@ -561,6 +561,8 @@ pub struct CalibrationStore {
     env: StoreEnv,
     debounce: Duration,
     state: StdMutex<StoreState>,
+    /// Held for a whole write; taken before `state`.
+    writing: StdMutex<()>,
     /// Self-reference for the debounced flush task; `Weak` so a pending timer
     /// does not keep the store alive.
     weak: OnceLock<Weak<Self>>,
@@ -577,6 +579,7 @@ impl CalibrationStore {
             env,
             debounce,
             state: StdMutex::new(StoreState::default()),
+            writing: StdMutex::new(()),
             weak: OnceLock::new(),
         });
         let _ = store.weak.set(Arc::downgrade(&store));
@@ -994,6 +997,11 @@ impl CalibrationStore {
     /// The file is replaced wholesale, so this never writes while the local
     /// half has not been read; the update stays pending for the next trigger.
     pub fn write_pending(&self) {
+        // Held to the end, so that no older copy lands on a newer one.
+        let _writing = self
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (path, body, profiles) = {
             let mut state = self.lock();
             state.flush_scheduled = false;
@@ -2400,6 +2408,24 @@ sample_delta_mb = [80, 160]
         store.record(update("clip/vit", "fp16", 1.9));
         tokio::time::sleep(Duration::from_millis(100)).await;
         approx(on_disk(), 1.8);
+    }
+
+    /// A write copies the entries only once the write before it has landed, or
+    /// the older copy could replace the newer.
+    #[test]
+    fn a_write_waits_for_the_one_before_it() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let writing = store.writing.lock().unwrap();
+        store.lock().pending = true;
+        std::thread::scope(|scope| {
+            let write = scope.spawn(|| store.write_pending());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(store.lock().pending, "nothing is copied yet");
+            drop(writing);
+            write.join().unwrap();
+        });
+        assert!(!store.lock().pending);
     }
 
     fn registry_with(toml: &str) -> (Registry, tempfile::TempDir) {
