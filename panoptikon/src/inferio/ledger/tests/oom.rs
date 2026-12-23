@@ -147,6 +147,37 @@ fn a_retry_after_a_kill_needs_two_full_clean_windows_before_growing_again() {
     assert_eq!(measured_window(&handle, &admission, 8), 8);
 }
 
+/// A restart opens at the stored cap (5) with the stored working size (8)
+/// above it. The retry is that size, not twice the cap, which the model would
+/// never fill. A cap at or above the working size takes nothing from it.
+#[test]
+fn a_stored_death_cap_below_the_working_size_is_lifted_after_a_restart() {
+    for (cap, below) in [(5, true), (8, false), (10, false)] {
+        let mut seed = seeded_anchor(8, true);
+        seed.ram.retry_units = Some(cap);
+        let profiles = Arc::new(FakeProfiles {
+            seed: Some(seed),
+            ..FakeProfiles::default()
+        });
+        let ledger = ledger_with(100_000, no_margin(), &profiles);
+        let handle = loaded(Some(1_000), Some(0));
+        let admission = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
+        push_memory(&handle, 90_000, 0);
+        assert_eq!(death_cap(&ledger), Some(cap));
+        let window = || window_at_the_rate(&handle, &admission, |units| units as f64);
+        if below {
+            for _ in 0..RETEST_WINDOWS {
+                assert_eq!(window(), cap);
+            }
+            assert_eq!((window(), window()), (8, 8));
+            assert_eq!(death_cap(&ledger), None);
+        } else {
+            assert_eq!(window(), 8, "cap {cap}");
+        }
+        assert!((0..3 * RETEST_WINDOWS).any(|_| window() > 10), "cap {cap}");
+    }
+}
+
 /// Only a full retry under normal pressure can show the death cap's batch is
 /// safe. Under memory pressure the retry at the cap runs half of it, and
 /// counts as no confirmation.

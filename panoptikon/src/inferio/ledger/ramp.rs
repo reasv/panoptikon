@@ -555,10 +555,10 @@ impl VramLedger {
             return;
         };
         // A stored working size can be far above the batch that died.
-        // Reopen only one doubling, and prove that size twice before
+        // Reopen at most one doubling, and prove that size twice before
         // removing the ceiling. A new kill has already reset the wait.
         if failed && cal.death_confirmations > 0 {
-            cal.death_cap_units = cal.death_cap_units.map(|units| units / 2);
+            cal.death_cap_units = Some(cal.death_proven_units);
             cal.death_confirmations = 0;
             cal.death_retest_after = RETEST_WINDOWS << cal.death_retests;
         } else if !failed
@@ -576,7 +576,14 @@ impl VramLedger {
             } else {
                 cal.death_retest_after = cal.death_retest_after.saturating_sub(1);
                 if cal.death_retest_after == 0 {
-                    cal.death_cap_units = Some(charge.unit_budget.saturating_mul(2));
+                    // Try a size the model asks for, or it never fills the
+                    // batches that lift the cap.
+                    let mut retry = charge.unit_budget.saturating_mul(2);
+                    if charge.size_asked > charge.unit_budget {
+                        retry = retry.min(charge.size_asked);
+                    }
+                    cal.death_proven_units = charge.unit_budget;
+                    cal.death_cap_units = Some(retry);
                     cal.death_confirmations = 2;
                 }
             }

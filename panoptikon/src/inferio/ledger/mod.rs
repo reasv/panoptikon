@@ -1380,8 +1380,10 @@ struct ModelCalibration {
     /// Full clean windows before a retry. Repeated kills lengthen the wait.
     death_retest_after: u32,
     death_retests: u32,
-    /// Full windows still needed at the doubled limit before removing it.
+    /// Full windows still needed at the raised limit before removing it.
     death_confirmations: u8,
+    /// The limit before it was raised, while confirmations are pending.
+    death_proven_units: u64,
     /// [`WorkerEntry::oom_at_floor`] after a worker death or host failure at the floor. The
     /// next replica starts from it, a clean window clears it.
     floor_strikes: u32,

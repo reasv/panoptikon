@@ -341,13 +341,13 @@ impl VramLedger {
             }
             // Only a full retry under normal pressure can demonstrate that
             // the larger batch is safe. Otherwise keep the previous limit.
-            if let Some(retry) = cal_locked(&state, entry)
+            if let Some((retry, proven)) = cal_locked(&state, entry)
                 .filter(|cal| cal.death_confirmations > 0)
-                .and_then(|cal| cal.death_cap_units)
+                .and_then(|cal| Some((cal.death_cap_units?, cal.death_proven_units)))
                 && (pressure != mps::MemoryPressure::Normal || units < retry)
-                && units > retry / 2
+                && units > proven
             {
-                units = retry / 2;
+                units = proven;
             }
             // Packing still obeys every cut. A long input runs alone,
             // so price it without loosening the budget for smaller items.

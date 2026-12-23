@@ -248,7 +248,7 @@ impl VramLedger {
             .filter(|_| entry.has_ram_side() || unified)
             .map(|limit| {
                 if cal.death_confirmations > 0 {
-                    limit / 2
+                    cal.death_proven_units
                 } else {
                     limit
                 }
