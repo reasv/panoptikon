@@ -3938,13 +3938,15 @@ metadata.cost.seed_units = 1000000
 
     /// ANY replica dying fatally takes the whole model down, and only the
     /// request the dead worker held fails: the other replica's window keeps
-    /// its outputs and the queued requests run on a reloaded set. No ERROR.
+    /// its outputs and the queued requests run on a reloaded set, after a
+    /// fault in native code too. No ERROR.
     #[test]
     fn replica_death_fails_only_the_dead_workers_request() {
-        with_manager_logs(check_replica_death);
+        with_manager_logs(|logs| check_replica_death(logs, json!(true)));
+        with_manager_logs(|logs| check_replica_death(logs, json!("abort")));
     }
 
-    async fn check_replica_death(logs: crate::test_utils::LogCounts) {
+    async fn check_replica_death(logs: crate::test_utils::LogCounts, die: serde_json::Value) {
         let setup = test_manager(Duration::from_secs(60), 32);
         let manager = setup.manager.clone();
 
@@ -3964,7 +3966,7 @@ metadata.cost.seed_units = 1000000
                     "k",
                     -1,
                     Some(1),
-                    json!({"die": true}),
+                    json!({"die": die}),
                 )
                 .await
             })

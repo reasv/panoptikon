@@ -645,6 +645,12 @@ impl WorkerDeath {
                     .is_some_and(|code| matches!(code as u32, 0xC000_0005 | 0xC000_0409)))
     }
 
+    /// Whether the OS may be killing workers to free memory, so that this
+    /// model's other workers should go at once too.
+    pub(super) fn os_memory_kill(&self) -> bool {
+        self.possible_memory_kill() && !self.native_fault()
+    }
+
     fn status_text(&self) -> String {
         match self.status {
             Some(status) if status.code() == Some(4) => format!("{status} (host RAM exhausted)"),
@@ -3315,6 +3321,7 @@ os.close(fd)
             assert!(death(signal, own).possible_memory_kill(), "{signal}");
             assert!(!death(signal, DeathAttribution::StillRunning).possible_memory_kill());
             assert_eq!(death(signal, own).native_fault(), signal != libc::SIGKILL);
+            assert_eq!(death(signal, own).os_memory_kill(), signal == libc::SIGKILL);
         }
         assert!(!death(libc::SIGTERM, own).possible_memory_kill());
         // An ordinary Python exit.

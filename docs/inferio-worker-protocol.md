@@ -1865,7 +1865,7 @@ either way, so a trim never races a batch.
   process deadlines can cut a worker's own grace short. A second signal
   or the 20-second hard deadline forces exit.
 - An unexpected exit fails the requests running on that worker. Other
-  workers may finish within the unload grace unless the exit suggests an OS
+  workers may finish within the unload grace unless the exit is an OS
   memory kill. Queued work returns to the manager after teardown, with at
   most 100 internal reloads per request. This is internal to the gateway.
   It adds no worker frames.

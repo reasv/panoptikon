@@ -2,7 +2,8 @@
 
 An input with data `{"die": true}` makes the worker sleep briefly and then
 `os._exit(7)` — a hard death bypassing all cleanup, so the parent sees the
-process vanish with a request pending. Any other input sleeps ~1s and
+process vanish with a request pending. `{"die": "abort"}` ends it with
+`os.abort()`, as a fault in native code does. Any other input sleeps ~1s and
 echoes. The timings make the multi-replica death test deterministic: the
 poison request holds one replica for 200ms (long enough for the normal
 requests to be queued/dispatched on the other replica) and the normal
@@ -32,6 +33,8 @@ class DieOnFlagModel:
         for inp in inputs:
             if isinstance(inp.data, dict) and inp.data.get("die"):
                 time.sleep(0.2)
+                if inp.data["die"] == "abort":
+                    os.abort()
                 os._exit(7)
         die_alone = any(
             isinstance(inp.data, dict) and inp.data.get("die_alone") for inp in inputs

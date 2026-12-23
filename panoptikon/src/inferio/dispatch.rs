@@ -461,7 +461,7 @@ pub(super) struct Death {
     /// must bound reloads even if the device could not be priced.
     pub(super) unpriced_predict: bool,
     unsent: Vec<DispatchRequest>,
-    possible_memory_kill: bool,
+    os_memory_kill: bool,
     /// An unpriced predict ended in a crash that is no kill by the OS.
     pub(super) crashed: bool,
 }
@@ -472,7 +472,7 @@ impl From<String> for Death {
             message,
             gpu: None,
             unsent: Vec::new(),
-            possible_memory_kill: false,
+            os_memory_kill: false,
             unpriced_predict: false,
             crashed: false,
         }
@@ -837,8 +837,8 @@ pub(crate) async fn run_dispatcher(
                     Ok((replica, BatchOutcome::Fatal(mut death))) => {
                         // Before the kill: the admission goes with the Replica.
                         death.gpu = death.gpu.or_else(|| replica.gpu());
-                        death.possible_memory_kill = replica.worker.last_death()
-                            .is_some_and(|exit| exit.possible_memory_kill());
+                        death.os_memory_kill = replica.worker.last_death()
+                            .is_some_and(|exit| exit.os_memory_kill());
                         replica.worker.kill().await;
                         break End::Fatal(death);
                     }
@@ -905,7 +905,7 @@ pub(crate) async fn run_dispatcher(
             // Return memory promptly on a possible OS kill. Ordinary crashes
             // allow other replicas to finish within the unload grace.
             let drained =
-                drain_in_flight(&ctx, &mut in_flight, &mut free, death.possible_memory_kill).await;
+                drain_in_flight(&ctx, &mut in_flight, &mut free, death.os_memory_kill).await;
             join_all(free.into_iter().map(|replica| replica.worker.kill())).await;
             ctx.stats.queue_len.store(0, Relaxed);
             ctx.stats.in_flight_windows.store(0, Relaxed);
@@ -997,7 +997,7 @@ async fn drain_in_flight(
                     && replica
                         .worker
                         .last_death()
-                        .is_some_and(|exit| exit.possible_memory_kill())
+                        .is_some_and(|exit| exit.os_memory_kill())
                 {
                     in_flight.abort_all();
                     abort = true;
@@ -1040,7 +1040,7 @@ async fn reap_idle_replicas(ctx: &DispatcherContext, free: &mut [Replica]) -> Op
             ),
             gpu: replica.gpu(),
             unsent: Vec::new(),
-            possible_memory_kill: death.possible_memory_kill(),
+            os_memory_kill: death.os_memory_kill(),
             unpriced_predict: false,
             crashed: false,
         });
@@ -1225,7 +1225,7 @@ async fn run_batch(
             message: verdict.to_string(),
             gpu: Some(verdict.gpu),
             unsent: Vec::new(),
-            possible_memory_kill: false,
+            os_memory_kill: false,
             unpriced_predict: false,
             crashed: false,
         }),
