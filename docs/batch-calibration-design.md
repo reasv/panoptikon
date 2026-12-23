@@ -2312,15 +2312,19 @@ startup.
   release. The release is skipped for a batch that fits the pool already
   held: that batch reuses the pool with no new allocation, and releasing
   would make it pay the regrowth every time.
-- **Backstop: our pool is larger than what the card holds.** After each
-  batch, the worker takes one memory sample and compares our pool P
-  (`memory_reserved`) with NVML's used memory U (total − free).
-  - If P − U > 512 MiB (`SPILL_TOLERANCE_MB`), part of the pool is off the
-    card. The batch's measurement carries `spilled`.
+- **Backstop: the batch needed more than the card had.** The worker checks
+  two figures after each batch:
+  - The pool's growth during the batch, minus the memory free before it. The
+    excess moved to system RAM: ours, or another program's.
+  - Our pool P (`memory_reserved`) minus NVML's used memory U (total − free),
+    from one sample after the batch. This also sees a pool that no longer
+    grows, but memory used by other programs hides it.
+  - If either is above 512 MiB (`SPILL_TOLERANCE_MB`), the batch's
+    measurement carries `spilled`.
   - The host counts it as a negative for that size (settle reason `spill`)
     and deflates. It needs no other corroboration: U includes all of our
-    pool that is on the card, so evicting other processes cannot make
-    P − U positive. The batch's outputs are kept.
+    pool that is on the card, and a batch that evicted another program also
+    took more than was free. The batch's outputs are kept.
   - The worker also releases the pool and runs the rest of the window at
     half that batch's size (never above the grant), instead of more spilled
     batches until settle.
@@ -2341,13 +2345,13 @@ startup.
   impl batches) is larger than any since the last release, and the same
   backstop flag, release and warning. Nothing is halved: the window is one
   call.
-- **Blind spot.** U also counts our CUDA context and other processes'
-  resident memory, so a spill smaller than those reads as negative. A spill
-  of about 1 GB ran for 165 s at 0.63× the smaller size's rate and read
-  −336 MiB. On a display GPU the desktop's 5–6 GB masks spills up to that
-  size. Another replica's pool on the same GPU is not in P either. The
-  release before growth is what prevents these cases; the backstop only
-  catches the large spills.
+- **Why growth is checked too.** U also counts our CUDA context and other
+  processes' resident memory. With 3.5 GB held by another program, a batch
+  spilled 4.3 GB, ran at 0.14× the normal rate and read P − U = −352 MiB; the
+  next job did the same. Its pool had grown 4,368 MiB past the free memory.
+- **Blind spot.** Not flagged: spills up to 512 MiB, and a spill caused by
+  another program or replica that takes memory during the batch, when P − U
+  does not show it.
 
 ### Linux CUDA and growing batches
 

@@ -68,8 +68,9 @@ HOST_RAM_MESSAGE_PAIRS = (("defaultcpuallocator", "allocate memory"),)
 OOM_DEVICE_TOKENS = re.compile(r"\b(cuda|hip|rocm|nvml|xpu|sycl)\b")
 OOM_DEVICE_PHRASE = "out of memory"
 
-# Our pool may exceed NVML's device-used memory by this much before part of it
-# is judged to be in system RAM. See docs/batch-calibration-design.md,
+# Our pool may exceed NVML's device-used memory, or a batch grow it past the
+# memory that was free, by this much before the batch counts as spilled to
+# system RAM. See docs/batch-calibration-design.md,
 # "Windows display driver: the pool outgrows the card".
 SPILL_TOLERANCE_MB = 512
 
@@ -1305,9 +1306,8 @@ def run_grantless_window(instance: Any, inputs: Sequence[Any]) -> dict[str, Any]
     Where a full GPU spills to system RAM, the pool is released before a
     window whose size (its largest input, times its input count when the impl
     batches) is larger than any since the last release (as `run_window` does
-    before a growing batch), and a window whose pool ends more than
-    `SPILL_TOLERANCE_MB` above NVML's used memory is flagged `spilled`, and
-    the pool is released unless a spill persists.
+    before a growing batch), and a window that spills (`_spilled`) is flagged
+    `spilled`, and the pool is released unless a spill persists.
     """
     spill_host = memory.spill_capable()
     size = 0
@@ -1318,6 +1318,7 @@ def run_grantless_window(instance: Any, inputs: Sequence[Any]) -> dict[str, Any]
             size *= len(inputs)
         if memory.outgrows_pool(size, "grantless_size"):
             memory.empty_cache(memory.GROWTH_RELEASE)
+        free = memory.free_total_reading()
     state = memory.begin_batch()
     try:
         outputs = list(instance.predict(inputs))
@@ -1326,9 +1327,12 @@ def run_grantless_window(instance: Any, inputs: Sequence[Any]) -> dict[str, Any]
         memory.abandon_batch(state)
     if spill_host:
         memory.note_batch_units(size, "grantless_size")
-        off_device_mb = pool_off_device_mb(payload.get("memory"))
+        measured = payload.get("measurements", [{}])[0]
+        off_device_mb = _off_device_mb(
+            payload.get("memory"), measured, free.free_mb, free.source
+        )
         if _spilled(off_device_mb):
-            payload["measurements"][0]["spilled"] = True
+            measured["spilled"] = True
             reserved_mb = payload["memory"]["reserved_mb"]
             released = _release_spilled_pool()
             if released:
@@ -1568,10 +1572,29 @@ def pool_off_device_mb(sample: dict[str, Any] | None) -> int | None:
     return reserved - (total - free)
 
 
+def _off_device_mb(
+    sample: dict[str, Any] | None,
+    measurement: dict[str, Any],
+    free_mb: int | None,
+    free_source: str | None,
+) -> int | None:
+    """How much memory a batch moved to system RAM: the larger of
+    `pool_off_device_mb` after it, which memory used by other programs hides,
+    and its pool growth past the memory free before it."""
+    before, peak = (
+        measurement.get("reserved_before_mb"),
+        measurement.get("peak_reserved_mb"),
+    )
+    readings = [pool_off_device_mb(sample)]
+    if free_source == "nvml" and None not in (free_mb, before, peak):
+        readings.append(peak - before - free_mb)
+    return max((mb for mb in readings if mb is not None), default=None)
+
+
 def _spilled(off_device_mb: int | None) -> bool:
-    """Whether a batch's pool is more than `SPILL_TOLERANCE_MB` above NVML's
-    used memory. A batch that is not clears `_spill_persists`; one with no
-    NVML reading leaves it."""
+    """Whether a batch's `_off_device_mb` is above `SPILL_TOLERANCE_MB`. A
+    batch that is not clears `_spill_persists`; one with no NVML reading
+    leaves it."""
     global _spill_persists
     if off_device_mb is None:
         return False
@@ -1606,10 +1629,10 @@ def _log_spill(
         action = halve if halved else "left the pool as it is"
     logger.log(
         level,
-        "the %s MiB allocator pool is %d MiB more than NVML reports in use on "
-        "the GPU, so part of it is in system memory; %s",
-        reserved_mb,
+        "the GPU had %d MiB too little for the %s MiB allocator pool, so that "
+        "much moved to system memory; %s",
         off_device_mb,
+        reserved_mb,
         action,
     )
 
@@ -2025,7 +2048,11 @@ def run_window(
                 )
             # One sample after the batch, so pool and NVML are paired.
             sample = memory.device_memory_sample() if spill_host else None
-            off_device_mb = pool_off_device_mb(sample)
+            off_device_mb = (
+                _off_device_mb(sample, measurement, live.free_mb, live.free_source)
+                if spill_host
+                else None
+            )
             if _spilled(off_device_mb):
                 # A negative for this size; its outputs stand.
                 measurement["spilled"] = True

@@ -1050,9 +1050,9 @@ On Windows the NVIDIA driver defaults to spilling over-committed VRAM into
 system RAM instead of failing the allocation ("CUDA - Sysmem Fallback
 Policy", default on since driver ~536). An over-admitted batch therefore
 never raises an out-of-memory error — it silently runs several times
-slower. The worker compares the memory it holds with what the driver says is
-on the card. When more than 512 MiB is missing it backs off as if
-it had seen an OOM, but each detection costs one slow batch. Setting the
+slower. When a batch takes over 512 MiB more than the card had free, the
+worker backs off as if it had seen an OOM, but each detection costs one slow
+batch. Setting the
 policy to **"Prefer No Sysmem Fallback"** (NVIDIA Control Panel → Manage 3D
 Settings, driver ≥ 546; globally or just for the interpreter that runs the workers: the
 `python.exe` in the folder on the `home` line of the venv's `pyvenv.cfg`,

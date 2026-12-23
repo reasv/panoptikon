@@ -3245,10 +3245,10 @@ def test_a_grantless_window_releases_the_pool_before_a_larger_input_only(
     window whose largest input has more pixels than any since the last
     release. The third window's largest input is in the middle and has less
     width than the first, the second and fourth have more pixels only in sum,
-    and a trim restarts the record; the three-item pools are 208 MiB above
-    NVML's used memory, within the tolerance."""
+    and a trim restarts the record; the three-item pools are 308 MiB more
+    than was free, within the tolerance."""
     assert len(png_bytes(30, 45)) == len(png_bytes(40, 30)), "same PNG bytes"
-    impl = caching_impl(spill_host, [2800])
+    impl = caching_impl(spill_host, [2500])
     impl.enable_batching = False
 
     def run(window):
@@ -3316,15 +3316,18 @@ def test_any_release_restarts_the_largest_batch_record(spill_host):
 def test_the_spill_backstop_fires_above_the_tolerance_only(
     spill_host, over_mb, spilled
 ):
-    """Pool minus NVML's used memory: at most 512 MiB is not a spill."""
-    impl = caching_impl(spill_host, [8192 + over_mb])
+    """At most 512 MiB more than was free is not a spill. The 1000 MiB another
+    program holds keep the pool below NVML's used memory."""
+    impl = caching_impl(spill_host, [8192 - 1000 + over_mb])
     payload = run_items(impl, 1)
+    grantless = packing.run_grantless_window(impl, items(1))
+    assert grantless["measurements"][0].get("spilled", False) is spilled
     assert payload["measurements"][0].get("spilled", False) is spilled
     assert payload["outputs"] == [0], "the batch's outputs stand"
 
 
 def test_a_spill_mid_window_releases_and_halves_the_rest_of_it(spill_host):
-    """A batch of 8 at 1100 MiB each overshoots the card by 608 MiB. The pool
+    """A batch of 8 at 1100 MiB each overshoots the room by 1608 MiB. The pool
     is released and the other 8 items run as two batches of 4."""
     emitted: list[dict] = []
     impl = caching_impl(spill_host, [1100])
