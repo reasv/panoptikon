@@ -8,7 +8,7 @@ use crate::api_error::ApiError;
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
-/// Counts one more death of the worker while it held this item.
+/// Counts one more job in which the worker died holding this item.
 pub(crate) async fn note(
     conn: &mut sqlx::SqliteConnection,
     item_id: i64,
@@ -31,7 +31,30 @@ pub(crate) async fn note(
     Ok(())
 }
 
-/// How often the worker died holding each item, by item id.
+/// Forgets the deaths of items the worker has since survived.
+pub(crate) async fn forget(
+    conn: &mut sqlx::SqliteConnection,
+    item_ids: &[i64],
+    setter_name: &str,
+) -> ApiResult<()> {
+    for item_id in item_ids {
+        sqlx::query(
+            "DELETE FROM worker_deaths WHERE item_id = ? \
+             AND setter_id = (SELECT id FROM setters WHERE name = ?)",
+        )
+        .bind(item_id)
+        .bind(setter_name)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed to forget a worker death");
+            ApiError::internal("Failed to forget a worker death")
+        })?;
+    }
+    Ok(())
+}
+
+/// In how many jobs the worker died holding each item, by item id.
 pub(crate) async fn for_setter(
     conn: &mut sqlx::SqliteConnection,
     setter_name: &str,

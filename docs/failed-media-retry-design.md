@@ -438,12 +438,13 @@ Several such files in a row reach the crash limit
 same order the next job would stop at the same place.
 
 So the job notes each item the worker died on that did not finish, in
-`worker_deaths` (index.db, `db/worker_deaths.rs`): item, setter and count. The
-note survives the removal of the failed job. The next job for that model runs
-the noted items after all others, fewest deaths first, and those with two or
-more deaths one at a time. At most 10 000 work rows are kept back. The note
-changes only the order: nothing is skipped, and the item stays selected until
-it succeeds or gets a verdict.
+`worker_deaths` (index.db, `db/worker_deaths.rs`): item, setter and the number
+of jobs it happened in. The note survives the removal of the failed job. The
+next job for that model runs the noted items after all others, fewest deaths
+first, and those with two or more one at a time. If it gets through them, it
+forgets those the worker survived. At most 10 000 work rows are kept back. The
+note changes only the order: nothing is skipped, and the item stays selected
+until it succeeds or gets a verdict.
 
 When the cooldown stops the job, an item the worker already died on is listed
 in the job's failures with that death. An item that was not tried is not.

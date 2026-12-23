@@ -359,6 +359,12 @@ pub(crate) enum IndexDbWriterMessage {
         setter_name: String,
         reply: Reply<()>,
     },
+    /// The worker survived these items after all.
+    ForgetWorkerDeaths {
+        item_ids: Vec<i64>,
+        setter_name: String,
+        reply: Reply<()>,
+    },
     /// Records one non-transient extraction failure
     /// (docs/failed-media-retry-design.md). The reply is what makes a failed
     /// ledger write systemic rather than input-side: the item task returns
@@ -1219,6 +1225,20 @@ impl Actor for IndexDbWriter {
                     .with_transaction(move |conn| {
                         Box::pin(async move {
                             crate::db::worker_deaths::note(conn, item_id, &setter_name).await
+                        })
+                    })
+                    .await;
+                let _ = reply.send(result);
+            }
+            IndexDbWriterMessage::ForgetWorkerDeaths {
+                item_ids,
+                setter_name,
+                reply,
+            } => {
+                let result = state
+                    .with_transaction(move |conn| {
+                        Box::pin(async move {
+                            crate::db::worker_deaths::forget(conn, &item_ids, &setter_name).await
                         })
                     })
                     .await;

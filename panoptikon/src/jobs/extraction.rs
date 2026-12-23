@@ -404,6 +404,9 @@ struct JobCounters {
     /// The subset of `input_errors` blocked on missing dependencies.
     blocked_errors: i64,
     blocked: std::collections::BTreeSet<Blocker>,
+    /// Items the worker died on in this job, each noted once however many
+    /// rows of it were running.
+    worker_deaths: std::collections::HashSet<i64>,
     /// Items whose inference was re-submitted once. Informational.
     requeued_items: i64,
     /// Audit rows for attempted items with no verdict, written once at job end.
@@ -1136,6 +1139,8 @@ async fn run_extraction_job_inner(
             // Fewest deaths first. An item it happened to twice runs with no
             // other, so a healthy one gets its turn however many crash.
             held_back.sort_by_key(|(count, _)| *count);
+            let mut survived: std::collections::HashSet<i64> =
+                held_back.iter().map(|(_, i)| i.item_id).collect();
             for (count, item) in held_back {
                 if count > 1 {
                     tasks.finish().await?;
@@ -1145,6 +1150,12 @@ async fn run_extraction_job_inner(
                 }
                 let task = start_item(item).await?;
                 tasks.spawn(task);
+            }
+            tasks.finish().await?;
+            if !abort.is_set() {
+                let died = std::mem::take(&mut counters.lock().await.worker_deaths);
+                survived.retain(|item_id| !died.contains(item_id));
+                forget_worker_deaths(&job.index_db, &model, survived.into_iter().collect()).await;
             }
         }
         tasks.finish().await?;
@@ -1519,7 +1530,10 @@ async fn process_item(
         &mut worker_died,
     )
     .await;
-    if worker_died && !matches!(inference_result, Ok(Some(_))) {
+    if worker_died
+        && !matches!(inference_result, Ok(Some(_)))
+        && (counters.lock().await.worker_deaths).insert(prepared.item.item_id)
+    {
         note_worker_death(index_db, model, prepared.item.item_id).await;
     }
     // The last retry is over. Still-image permits follow any remaining
@@ -1908,6 +1922,25 @@ async fn note_worker_death(index_db: &str, model: &ModelMetadata, item_id: i64) 
             setter = %model.setter_name,
             error = ?err,
             "failed to record that the inference worker died on an item"
+        );
+    }
+}
+
+async fn forget_worker_deaths(index_db: &str, model: &ModelMetadata, item_ids: Vec<i64>) {
+    if item_ids.is_empty() {
+        return;
+    }
+    let result = call_index_db_writer(index_db, |reply| IndexDbWriterMessage::ForgetWorkerDeaths {
+        item_ids: item_ids.clone(),
+        setter_name: model.setter_name.clone(),
+        reply,
+    })
+    .await;
+    if let Err(err) = result {
+        tracing::warn!(
+            setter = %model.setter_name,
+            error = ?err,
+            "failed to forget the items the inference worker has survived"
         );
     }
 }
@@ -5439,7 +5472,8 @@ mod tests {
     }
 
     /// The cooldown that repeated crashes start stops the job. An item the
-    /// worker died on is listed and noted for the next job's order. One that
+    /// worker died on is listed, and noted once for the next job's order, even
+    /// with two rows of it (the second here). One that
     /// was not tried is neither, nor is one that succeeded on its second try.
     #[tokio::test]
     async fn items_the_worker_died_on_are_noted_even_when_the_job_stops() {
@@ -5449,12 +5483,14 @@ mod tests {
         const DIED: &str = r#"{"detail":{"kind":"worker_died","message":"gone"}}"#;
         const COOLDOWN: &str = r#"{"detail":{"kind":"load_cooldown","message":"wait"}}"#;
         let _test_env = test_data_dir();
-        let files = [
+        let rows = [
             (1, "recovers", "C:/data/1.png"),
+            (2, "crashes", "C:/data/2.png"),
             (2, "crashes", "C:/data/2.png"),
             (3, "crashed_last", "C:/data/3.png"),
             (4, "untried", "C:/data/4.png"),
         ];
+        let files = [rows[0], rows[1], rows[3], rows[4]];
         let db = ledger_test_db("extraction_worker_deaths", &files).await;
         let mut model = image_model();
         model.input_handler = "md5".into();
@@ -5464,7 +5500,7 @@ mod tests {
             "/api/inference/predict/test/clip",
             post(move || {
                 let (status, body) = match calls.fetch_add(1, SeqCst) {
-                    0 | 2 | 3 | 4 => (StatusCode::INTERNAL_SERVER_ERROR, DIED),
+                    0 | 2..=6 => (StatusCode::INTERNAL_SERVER_ERROR, DIED),
                     1 => (StatusCode::OK, r#"{"outputs":[[1.0]]}"#),
                     _ => (StatusCode::SERVICE_UNAVAILABLE, COOLDOWN),
                 };
@@ -5486,7 +5522,7 @@ mod tests {
             let counters = Arc::new(Mutex::new(JobCounters::default()));
             let abort = JobAbort::default();
             // The second job meets only the cooldown: nothing was tried.
-            for (id, sha, path) in files {
+            for (id, sha, path) in rows {
                 let _ = process_item(
                     db,
                     &model,
@@ -5517,7 +5553,7 @@ mod tests {
                 .map(|failure| failure.item_sha256.clone())
                 .collect();
             let expected: &[&str] = if run == 1 {
-                &["crashes", "crashed_last"]
+                &["crashes", "crashes", "crashed_last"]
             } else {
                 &[]
             };
@@ -5537,7 +5573,12 @@ mod tests {
         let noted = crate::db::worker_deaths::for_setter(&mut conn, &model.setter_name)
             .await
             .unwrap();
-        assert_eq!(noted[&3], 2);
+        assert_eq!(noted, [(2, 1), (3, 2)].into());
+        forget_worker_deaths(db, &model, vec![1, 3]).await;
+        let noted = crate::db::worker_deaths::for_setter(&mut conn, &model.setter_name)
+            .await
+            .unwrap();
+        assert_eq!(noted, [(2, 1)].into());
     }
 
     // End to end for a confirmed verdict: an unparseable header is `input`,
