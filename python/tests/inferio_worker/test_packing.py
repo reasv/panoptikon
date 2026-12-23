@@ -3326,6 +3326,54 @@ def test_the_spill_backstop_fires_above_the_tolerance_only(
     assert payload["outputs"] == [0], "the batch's outputs stand"
 
 
+@pytest.mark.parametrize("freed_mb, spilled", [(0, True), (6_000, False)])
+def test_memory_another_program_frees_during_a_batch_is_not_a_spill(
+    spill_host, monkeypatch, freed_mb, spilled
+):
+    """1192 MiB are free and the pool grows by 2500. The rest fits the card
+    only when the other program frees memory while the batch runs."""
+    nvml_card(spill_host, monkeypatch, others_mb=7_000)
+    grow = caching_impl(spill_host, [2_500])
+
+    def predict(inputs):
+        if freed_mb:
+            nvml_card(spill_host, monkeypatch, others_mb=7_000 - freed_mb)
+        return grow.predict(inputs)
+
+    impl = SimpleNamespace(predict=predict)
+    payload = run_items(impl, 1)
+    assert payload["measurements"][0].get("spilled", False) is spilled
+    nvml_card(spill_host, monkeypatch, others_mb=7_000)
+    memory.empty_cache()
+    payload = packing.run_grantless_window(impl, items(1))
+    assert payload["measurements"][0].get("spilled", False) is spilled
+
+
+@pytest.mark.parametrize("grantless", [False, True])
+def test_the_batch_after_a_failed_one_releases_the_pool_first(spill_host, grantless):
+    """A batch that fails after growing the pool past the card is not flagged,
+    and the next one would reuse that pool without any growth to show."""
+    impl = caching_impl(spill_host, [1_000])
+    run = (
+        (lambda n: packing.run_grantless_window(impl, items(n)))
+        if grantless
+        else (lambda n: run_items(impl, n))
+    )
+    predict = impl.predict
+
+    def fail(inputs):
+        predict(inputs)
+        raise ValueError("bad input")
+
+    impl.predict = fail
+    with pytest.raises(Exception):
+        run(8)
+    impl.predict = predict
+    after = run(1)["measurements"][0]
+    assert after["reserved_before_mb"] == 0
+    assert after["regrow_after"] == memory.GROWTH_RELEASE
+
+
 def test_a_spill_mid_window_releases_and_halves_the_rest_of_it(spill_host):
     """A batch of 8 at 1100 MiB each overshoots the room by 1608 MiB. The pool
     is released and the other 8 items run as two batches of 4."""

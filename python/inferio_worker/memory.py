@@ -1891,6 +1891,12 @@ def note_batch_units(size: int, record: str = "largest_units") -> None:
     _release_state[record] = max(_release_state[record] or 0, size)
 
 
+def note_failed_batch() -> None:
+    """Make the next batch of any size outgrow the pool: a batch that failed
+    grew it by an unknown amount."""
+    _release_state["largest_units"] = _release_state["grantless_size"] = 0
+
+
 def _note_release(
     released_mb: int | None, elapsed_ms: float, trigger: str, arm: bool = True
 ) -> None:

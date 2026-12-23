@@ -1307,7 +1307,8 @@ def run_grantless_window(instance: Any, inputs: Sequence[Any]) -> dict[str, Any]
     window whose size (its largest input, times its input count when the impl
     batches) is larger than any since the last release (as `run_window` does
     before a growing batch), and a window that spills (`_spilled`) is flagged
-    `spilled`, and the pool is released unless a spill persists.
+    `spilled`, and the pool is released unless a spill persists. After a
+    window that failed, the next one releases the pool first.
     """
     spill_host = memory.spill_capable()
     size = 0
@@ -1323,6 +1324,10 @@ def run_grantless_window(instance: Any, inputs: Sequence[Any]) -> dict[str, Any]
     try:
         outputs = list(instance.predict(inputs))
         payload = {"outputs": outputs, **memory.finish_batch(state, items=len(inputs))}
+    except Exception:
+        if spill_host:
+            memory.note_failed_batch()
+        raise
     finally:
         memory.abandon_batch(state)
     if spill_host:
@@ -1580,14 +1585,18 @@ def _off_device_mb(
 ) -> int | None:
     """How much memory a batch moved to system RAM: the larger of
     `pool_off_device_mb` after it, which memory used by other programs hides,
-    and its pool growth past the memory free before it."""
+    and its pool growth past the memory free before it. Memory free after it
+    is taken off that growth: another program freed it during the batch."""
     before, peak = (
         measurement.get("reserved_before_mb"),
         measurement.get("peak_reserved_mb"),
     )
     readings = [pool_off_device_mb(sample)]
     if free_source == "nvml" and None not in (free_mb, before, peak):
-        readings.append(peak - before - free_mb)
+        left_mb = 0
+        if readings[0] is not None:
+            left_mb = sample["free_mb"]
+        readings.append(peak - before - free_mb - left_mb)
     return max((mb for mb in readings if mb is not None), default=None)
 
 
@@ -1852,6 +1861,8 @@ def run_window(
             try:
                 produced = list(instance.predict([inputs[index] for index in batch]))
             except Exception as exc:
+                if spill_host:
+                    memory.note_failed_batch()
                 # A failed batch is never priced: its peaks under-state it.
                 executed, absorbed = _batch_shape(
                     retry_before, len(batch), halvings_before
