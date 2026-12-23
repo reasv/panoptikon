@@ -811,7 +811,7 @@ impl CalibrationStore {
     /// Apply one update to the in-memory map and schedule a write. The only
     /// filesystem work here is the one-time first load of the local half.
     fn apply(&self, update: ProfileUpdate) {
-        {
+        let correction = {
             let mut state = self.lock();
             self.load_local_locked(&mut state, true);
             let mut ring = update.ring;
@@ -895,6 +895,11 @@ impl CalibrationStore {
             {
                 profile.ram_retry_units = Some(profile.ram_retry_units.unwrap_or(limit).min(limit));
             }
+            // A lost correction would repeat the same slow or failed batch.
+            let correction = update.replace_stored
+                || profile
+                    .ram_retry_units
+                    .is_some_and(|limit| prior.retry_units.is_none_or(|old| limit < old));
             let mut ram = prior.ring;
             ram.retain(|sample| !update.retired_ram_peaks.contains(sample));
             for sample in update.ram.ring {
@@ -945,20 +950,22 @@ impl CalibrationStore {
                 None => state.local.push(profile),
             }
             state.pending = true;
-        }
-        self.schedule_flush();
+            correction
+        };
+        self.schedule_flush(correction);
     }
 
-    /// Start the debounced flush unless one is already scheduled.
-    fn schedule_flush(&self) {
+    /// Start the debounced flush unless one is already scheduled. A
+    /// `correction` is written without the delay.
+    fn schedule_flush(&self, correction: bool) {
         let delay = {
             let mut state = self.lock();
-            if !state.pending || state.flush_scheduled {
+            if !state.pending || (state.flush_scheduled && !correction) {
                 return;
             }
             let elapsed = state.last_write.map(|at| at.elapsed());
             let delay = match elapsed {
-                Some(elapsed) if elapsed < self.debounce => self.debounce - elapsed,
+                Some(elapsed) if elapsed < self.debounce && !correction => self.debounce - elapsed,
                 _ => Duration::ZERO,
             };
             state.flush_scheduled = true;
@@ -2369,6 +2376,30 @@ sample_delta_mb = [80, 160]
         // Shutdown does not wait out the debounce.
         CalibrationProfiles::flush(store.as_ref());
         approx(on_disk(), 0.5);
+
+        // Neither does a corrected price nor a new limit after a memory kill,
+        // even with an ordinary write already waiting.
+        let reached = async |slope: f64| {
+            for _ in 0..100 {
+                if on_disk() == slope {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        };
+        store.record(update("clip/vit", "fp16", 0.6));
+        let mut dropped = update("clip/vit", "fp16", 1.7);
+        dropped.replace_stored = true;
+        store.record(dropped);
+        assert!(reached(1.7).await, "{}", on_disk());
+        let mut killed = update("clip/vit", "fp16", 1.8);
+        killed.ram.retry_units = Some(4);
+        store.record(killed);
+        assert!(reached(1.8).await, "{}", on_disk());
+        store.record(update("clip/vit", "fp16", 1.9));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        approx(on_disk(), 1.8);
     }
 
     fn registry_with(toml: &str) -> (Registry, tempfile::TempDir) {

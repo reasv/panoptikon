@@ -881,10 +881,12 @@ therefore differs from a GPU in six ways.
   host RAM booked, also store the reduced limit locally (`ram_retry_units`),
   so a new process that has no host RAM samples yet starts there and retests
   it.
-  Twelve full clean windows at the limit allow one doubling under normal
-  memory checks. A partial grant stays at or below the old limit. Two full
-  clean windows at the doubled limit release it. Further kills double the
-  wait up to 384 windows.
+  Twelve full clean windows at the limit allow one retry under normal memory
+  checks. It runs twice the limit, or the working size where that is lower: a
+  new process opens at a stored working size and would never fill more. A
+  partial grant stays at or below the old limit. Two full clean windows at
+  the retry's size release the limit. Further kills double the wait up to 384
+  windows.
   The shape ceiling and Mac pressure cap remain independent bounds.
 - **Crash loops.** Any other exit changes no memory estimate. Three
   fatal windows on a model and device without a clean response trigger
@@ -2741,7 +2743,9 @@ ramp, which governs growth regardless (see the extrapolation ratchet).
   volunteers' generated files.
 - **Local store**: one generated TOML in inferio's data directory, written
   by the orchestrator, overlays shipped entries (local wins on identical
-  key). Deleting an entry (by hand or from a future Desktop surface)
+  key). Ordinary updates wait up to 30 s for one write. A corrected price or
+  a new limit after a memory kill is written at once, so a crash of the
+  server does not repeat the failure. Deleting an entry (by hand or from a future Desktop surface)
   triggers recalibration — passively, on the next run. A store whose
   `schema` is not the supported one is ignored wholesale and overwritten by
   the next write, so a schema bump costs the user their own measurements,
