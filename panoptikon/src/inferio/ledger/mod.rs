@@ -1238,6 +1238,8 @@ struct Ingested {
     /// pressure, and a batch reached [`FULL_BATCH_RATIO`] of it or had no
     /// room for the next item. Only such a window counts for the gain rule.
     at_budget: bool,
+    /// Units of the largest clean priced batch; 0 without one.
+    largest_batch: u64,
     /// The same whatever the memory pressure, unless host RAM set the
     /// budget: the [`PressureCap`] grows on these.
     filled: bool,

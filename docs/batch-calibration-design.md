@@ -92,7 +92,8 @@ clear(lo, hi, f, n): the same question, decided only by a difference of more
 
 opening:  W = the stored knee_units (a row with a fit), with the wait stored
           beside it; otherwise the first window that ran at its budget with
-          memory to spare. A discrete GPU can have a separate opening
+          memory to spare, or its largest batch if one input was larger.
+          A discrete GPU can have a separate opening
           target (`metadata.cost.opening_units`). Memory pricing still uses
           the seed. While growing toward the target, item-capped windows
           and smaller steps under the ratchet do not establish W.

@@ -119,6 +119,67 @@ fn an_oom_in_a_trial_at_the_death_cap_ends_the_trial_and_keeps_the_cap() {
     assert_eq!(retry.grant().unit_budget, 8, "one deflation below the cap");
 }
 
+/// RAM was short and the budget below one image when the kernel killed the
+/// worker. The cap is that image's size, and the working size placed after a
+/// restart is no smaller than the images that run, so batches still grow.
+#[test]
+fn a_kill_on_one_large_input_leaves_a_size_that_can_grow() {
+    use crate::inferio::worker::BatchAttempt;
+
+    const IMAGE: u64 = 1_744_242;
+    let cost = CostDimension {
+        unit: CostUnit::Pixel,
+        aggregation: Some(CostAggregation::Sum),
+        ..item_cost(35_200_000)
+    };
+    let ledger = cpu_ledger(no_margin());
+    let replica = |free_mb| {
+        let handle = loaded_cpu(Some(CPU_RAM_MB));
+        let admission = ledger
+            .register_worker("g/a", cost, &handle, None)
+            .expect("admitted");
+        push_memory_with_total(&handle, free_mb, 0, Some(CPU_RAM_MB), "ram");
+        (handle, admission)
+    };
+    let (handle, first) = replica(CPU_RAM_MB / 10);
+    let lost = first.request_grant(u64::MAX, None, 1, 0).unwrap();
+    assert_eq!(lost.grant().unit_budget, 1);
+    handle.lock().unwrap().failed_batch = Some(BatchAttempt {
+        units: IMAGE,
+        items: 1,
+    });
+    lost.finish(WindowOutcome::WorkerDied);
+    drop(first);
+
+    let (handle, next) = replica(40_000);
+    assert_eq!(death_cap(&ledger), Some(IMAGE));
+    next.note_remaining_items(Some(u64::MAX));
+    // One small image while the queue fills, then batches of whole large
+    // ones, each doubling 1.6 times as fast.
+    let window = |total, image| {
+        let units = WindowUnits {
+            total,
+            largest: image,
+        };
+        let token = next
+            .request_grant_byte_bound(units, None, 1, 0, false)
+            .unwrap();
+        let ran = image * (token.grant().unit_budget / image).max(1);
+        let batch = BatchMeasurement {
+            items: Some(ran / image),
+            duration_ms: Some((ran as f64).powf(0.32)),
+            next_over_budget: total > image,
+            ..measurement(ran, 0, 100 + ran / 100_000)
+        };
+        handle.lock().unwrap().record_measurements(vec![batch; 3]);
+        token.finish(WindowOutcome::Responded { oom: None });
+        ran
+    };
+    window(IMAGE / 6, IMAGE / 6);
+    let ran: Vec<u64> = (0..40).map(|_| window(u64::MAX, IMAGE)).collect();
+    assert!(ran[39] >= 8 * IMAGE, "{ran:?}");
+}
+
 #[test]
 fn a_retry_after_a_kill_needs_two_full_clean_windows_before_growing_again() {
     let ledger = cpu_ledger(no_margin());

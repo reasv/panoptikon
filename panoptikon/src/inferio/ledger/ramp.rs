@@ -522,6 +522,7 @@ impl VramLedger {
         worker: WorkerId,
         charge: Option<GrantCharge>,
         at_budget: bool,
+        largest_batch: u64,
         failed: bool,
     ) {
         let (Some(entry), Some(charge)) = (state.workers.get(&worker), charge) else {
@@ -590,9 +591,10 @@ impl VramLedger {
         }
         let Some(working) = cal.knee_units.filter(|units| *units > 0) else {
             // The size this replica opens at: not one memory cut, nor one
-            // on the way up from a cold start.
+            // on the way up from a cold start. One input larger than the
+            // budget runs whole, and no smaller size could be measured.
             if at_budget && !failed && !charge.squeezed && !charge.ram_bound && !working_up {
-                cal.knee_units = Some(charge.unit_budget);
+                cal.knee_units = Some(charge.unit_budget.max(largest_batch));
             }
             return;
         };

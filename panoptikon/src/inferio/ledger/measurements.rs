@@ -1094,6 +1094,7 @@ impl VramLedger {
             fit_samples: fit_sample_count,
             disproved_by,
             at_budget: !queue_bound && !pressure && ran_full,
+            largest_batch: anchor,
             filled: !queue_bound && !ram_bound && ran_full,
             grew_pool: window_grew_pool,
             throughput_samples,

@@ -903,7 +903,8 @@ impl VramLedger {
             WindowOutcome::Aborted | WindowOutcome::WorkerCrashed
         ) {
             let failed = responded_negative || host_failure || died;
-            self.note_gain_locked(&mut state, worker, charge, ingested.at_budget, failed);
+            let (at_budget, largest) = (ingested.at_budget, ingested.largest_batch);
+            self.note_gain_locked(&mut state, worker, charge, at_budget, largest, failed);
         }
         // Device OOMs lower a seeded anchor. A possible host kill is
         // accounted for separately and says nothing about private VRAM.

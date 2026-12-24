@@ -407,8 +407,9 @@ impl VramLedger {
             return;
         };
         let units = attempted.map_or(charge.unit_budget, |batch| batch.units);
+        // One input always runs whole, however small the budget was.
         let cap = if attempted.is_some_and(|batch| batch.items == 1) {
-            units.min(charge.unit_budget)
+            units.max(1)
         } else {
             (units / 2).max(1)
         };

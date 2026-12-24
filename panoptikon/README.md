@@ -769,8 +769,8 @@ The kernel makes the final choice. If you run Panoptikon as your own systemd
 service, set `OOMPolicy=continue`: by default systemd stops the whole service
 when the kernel kills one worker. After a suspected memory kill or a native
 crash during inference, Auto initially caps the affected model on that device at half
-the failed batch size, with a minimum of one unit. After 12 full clean
-windows at the cap, Auto can try twice that size. Two clean windows there
+the failed batch size, or at that size if the batch was a single input. After
+12 full clean windows at the cap, Auto can try twice that size. Two clean windows there
 lift the cap. Repeated kills increase the wait.
 On the CPU, on a Mac, and on a discrete GPU with a saved host RAM profile, the
 reduced limit survives a restart on the same build and PyTorch version. Cards of the same architecture
