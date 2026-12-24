@@ -5,17 +5,23 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, oneshot};
 
 use crate::api_error::ApiError;
-use crate::db::index_writer::{IndexDbWriterMessage, OutputWriteUnit, call_index_db_writer};
+use crate::db::index_writer::{
+    IndexDbWriterMessage, LOCKED, OutputWriteUnit, call_index_db_writer,
+};
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
 /// The most items one transaction takes, bounding one group's dirty pages and
 /// the work one rollback throws away.
 const MAX_GROUP_ITEMS: usize = 256;
+
+/// How long finished results wait for another program to unlock the database.
+const LOCK_PATIENCE: Duration = Duration::from_secs(300);
 
 static BATCHERS: OnceLock<Mutex<HashMap<String, Arc<Batcher>>>> = OnceLock::new();
 
@@ -170,6 +176,7 @@ async fn flush_groups(batcher: Arc<Batcher>) {
         batcher: batcher.clone(),
         drained: false,
     };
+    let mut locked_since = None;
     let idle = loop {
         let group = {
             let mut queue = batcher.lock();
@@ -183,7 +190,7 @@ async fn flush_groups(batcher: Arc<Batcher>) {
             let take = queue.pending.len().min(MAX_GROUP_ITEMS);
             queue.pending.drain(..take).collect::<Vec<_>>()
         };
-        write_group(&batcher.index_db, group).await;
+        write_group(&batcher.index_db, group, &mut locked_since).await;
     };
     for waiter in idle {
         let _ = waiter.send(());
@@ -206,7 +213,9 @@ fn take_armed_panic(index_db: &str) -> bool {
     false
 }
 
-async fn write_group(index_db: &str, group: Vec<Submission>) {
+/// `locked_since`: when the database was first found locked, `None` while it is
+/// not. Other writes get their turn between two tries.
+async fn write_group(index_db: &str, group: Vec<Submission>, locked_since: &mut Option<Instant>) {
     #[cfg(test)]
     if take_armed_panic(index_db) {
         // After a yield, so the test can queue writes behind the group that
@@ -220,11 +229,26 @@ async fn write_group(index_db: &str, group: Vec<Submission>) {
         units.push(submission.unit);
         replies.push(submission.reply);
     }
-    let result = call_index_db_writer(index_db, |reply| IndexDbWriterMessage::WriteOutputs {
-        units: units.clone(),
-        reply,
-    })
-    .await;
+    let result = loop {
+        // An interrupted job has dropped its receivers and must not wait.
+        if locked_since.is_some() && replies.iter().all(oneshot::Sender::is_closed) {
+            return;
+        }
+        let result = call_index_db_writer(index_db, |reply| IndexDbWriterMessage::WriteOutputs {
+            units: units.clone(),
+            reply,
+        })
+        .await;
+        let locked = |result: &ApiResult<()>| result.as_ref().is_err_and(|e| e.detail() == LOCKED);
+        if !matches!(&result, Ok(results) if results.iter().all(locked)) {
+            *locked_since = None;
+            break result;
+        }
+        if locked_since.get_or_insert_with(Instant::now).elapsed() >= LOCK_PATIENCE {
+            tracing::error!(items = replies.len(), "giving up results: {LOCKED}");
+            break result;
+        }
+    };
 
     match result {
         // One result per unit, in the order they were sent.
@@ -262,6 +286,18 @@ mod tests {
             .fetch_one(&mut conn)
             .await
             .unwrap()
+    }
+
+    /// Holds the index's write lock until it is rolled back or dropped.
+    async fn lock(index_db: &str) -> sqlx::SqliteConnection {
+        let mut blocker = crate::db::open_index_db_write_no_user_data(index_db)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        blocker
     }
 
     // Shutdown aborts the job's tasks, so writes can be sitting here with
@@ -327,6 +363,38 @@ mod tests {
             .await
             .expect("the writes have been released");
         assert_eq!(tag_links(&index_db).await, 2);
+    }
+
+    // The lock outlasts two busy timeouts of 5 s.
+    #[tokio::test]
+    async fn finished_results_wait_for_a_locked_database() {
+        let _test_env = test_data_dir();
+        let (index_db, job_id) = extraction_test_db(1).await;
+        let mut blocker = lock(&index_db).await;
+        let (written, ()) = tokio::join!(
+            write_output(&index_db, tag_unit(job_id, "sha0", &["cat"])),
+            async {
+                tokio::time::sleep(Duration::from_secs(11)).await;
+                sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+            }
+        );
+        assert!(written.is_ok(), "{written:?}");
+        assert_eq!(tag_links(&index_db).await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_job_does_not_wait_for_a_locked_database() {
+        let _test_env = test_data_dir();
+        let (index_db, job_id) = extraction_test_db(2).await;
+        let _blocker = lock(&index_db).await;
+        // Two groups: the second is queued behind the first one's try.
+        for sha in ["sha0", "sha1"] {
+            drop(submit_output(&index_db, tag_unit(job_id, sha, &["cat"])).await);
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(9), drain_batcher(&index_db))
+            .await
+            .expect("one busy timeout is enough for writes nobody waits for");
     }
 
     // A panic in the flush task must not wedge the queue: `flushing` goes

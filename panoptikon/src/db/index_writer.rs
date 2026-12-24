@@ -12,7 +12,7 @@ use sqlx::SqliteConnection;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::api_error::{ApiError, Blocker};
-use crate::db::connection::index_storage_paths_unchecked;
+use crate::db::connection::{index_storage_paths_unchecked, is_busy};
 use crate::db::{
     extraction_errors::{
         ExtractionErrorRecord, delete_blocked_errors, delete_extraction_error,
@@ -60,6 +60,8 @@ type DbFuture<'a, T> = Pin<Box<dyn Future<Output = ApiResult<T>> + Send + 'a>>;
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CALL_RETRY_ATTEMPTS: usize = 2;
+/// The error of a write that another program's lock kept from starting.
+pub(crate) const LOCKED: &str = "The database is locked by another program";
 
 /// Statistics refresh, run after every job by `run_post_job_maintenance`.
 ///
@@ -635,14 +637,17 @@ impl IndexDbWriterState {
     /// the group back and re-runs it one transaction per item, so only that
     /// item fails (per-item SAVEPOINTs cost far more than the commits saved). A
     /// BEGIN/COMMIT/ROLLBACK failure belongs to no item: the group is retried
-    /// once, then every item gets that error, so a stall costs at most two busy
-    /// timeouts.
+    /// once, then every item gets that error. [`LOCKED`] is returned at once,
+    /// for the caller to retry while the results are still wanted.
     async fn write_output_units(&mut self, units: Vec<OutputWriteUnit>) -> Vec<ApiResult<()>> {
         let units = std::sync::Arc::new(units);
         let count = units.len();
         let item_err = match self.write_output_transaction(units.clone(), 0..count).await {
             Ok(()) => return (0..count).map(|_| Ok(())).collect(),
             Err(TxFailure::Op(err)) => err,
+            Err(TxFailure::Transaction(err)) if err.detail() == LOCKED => {
+                return (0..count).map(|_| Err(err.clone())).collect();
+            }
             Err(TxFailure::Transaction(err)) => {
                 tracing::warn!(
                     items = count,
@@ -1987,7 +1992,10 @@ impl TxFailure {
 async fn begin_tx(conn: &mut SqliteConnection) -> ApiResult<()> {
     crate::db::begin_immediate(conn).await.map_err(|err| {
         tracing::error!(error = ?err, "failed to begin transaction");
-        ApiError::internal("Failed to begin transaction")
+        ApiError::internal(match is_busy(&err) {
+            true => LOCKED,
+            false => "Failed to begin transaction",
+        })
     })?;
     Ok(())
 }
@@ -2553,14 +2561,11 @@ mod tests {
     }
 
     // A busy database is nobody's item's fault, so it must not open the
-    // per-item pass: one retry of the whole group, then one error for every
-    // item. The bound is two busy timeouts however deep the group is — a
-    // per-item pass would cost (N + 1) of them.
+    // per-item pass: one error for every item after one busy timeout, however
+    // deep the group is. `db::output_batch` decides whether to try again.
     #[tokio::test]
-    async fn a_busy_database_fails_the_group_within_two_busy_timeouts() {
-        // sqlx's default, which every writer connection takes; a transaction
-        // failure drops the connection, so the retry opens a fresh one and
-        // pays it again.
+    async fn a_busy_database_answers_the_group_after_one_busy_timeout() {
+        // sqlx's default, which every writer connection takes.
         const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
         let _test_env = test_data_dir();
         let (index_db, job_id) = extraction_test_db(3).await;
@@ -2595,13 +2600,15 @@ mod tests {
 
         assert_eq!(results.len(), 3);
         assert!(
-            results.iter().all(|result| result.is_err()),
+            results
+                .iter()
+                .all(|result| result.as_ref().is_err_and(|err| err.detail() == LOCKED)),
             "the group's items are all told about the one stall"
         );
         assert!(
-            elapsed < 2 * BUSY_TIMEOUT + Duration::from_secs(2),
-            "the stall cost {elapsed:?}: more than the two busy timeouts it is \
-             bounded by, so it went item by item (four, at three items)"
+            elapsed < 2 * BUSY_TIMEOUT,
+            "the stall cost {elapsed:?}: more than the one busy timeout it is \
+             bounded by"
         );
         assert_eq!(commits(&index_db) - before, 0, "nothing committed");
     }

@@ -752,6 +752,14 @@ fn is_read_only_code(code: i32) -> bool {
     code & 0xff == 8
 }
 
+/// Another connection held the lock for the whole busy timeout. SQLITE_BUSY
+/// is 5; extended codes keep it in the low byte.
+pub(crate) fn is_busy(err: &sqlx::Error) -> bool {
+    let code = err.as_database_error().and_then(|err| err.code());
+    code.and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code & 0xff == 5)
+}
+
 /// The database files whose read-only write failure was logged.
 static READ_ONLY_WRITES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 /// The size of [`READ_ONLY_WRITES`].
