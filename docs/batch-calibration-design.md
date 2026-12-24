@@ -1324,7 +1324,8 @@ them. After such a window the job gets the next one, so it always moves on.
 A search still has to wait for the window in progress. When the batches of a
 model are slow, a window therefore holds fewer than three of them: as many as
 run within about two seconds at the pace of the last window, but at least one.
-Such a job also tries no larger batch for a minute after a search.
+For five minutes after a search it runs for about one second, with less than a
+batch if need be, and such a job tries no larger batch.
 A window cut this way with a request left waiting counts as a full one
 (`WindowUnits::next`), though whole requests seldom fill its batch exactly.
 

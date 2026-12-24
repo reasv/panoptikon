@@ -161,25 +161,32 @@ pub(crate) struct WindowBounds {
 /// waits for the window in progress.
 const WINDOW_TIME: Duration = Duration::from_secs(2);
 
-/// For this long after a search, a job with windows cut for time tries no
-/// larger batch: the next search would wait for it.
-const NO_TRIALS_AFTER_SEARCH: Duration = Duration::from_secs(60);
+/// For this long after a search the next one is likely. Windows run half as
+/// long, and a job whose windows are cut for time tries no larger batch.
+const SEARCHES_EXPECTED: Duration = Duration::from_secs(300);
 
 impl WindowBounds {
-    /// Fewer batches, at least one, when a full window would take longer than
-    /// [`WINDOW_TIME`] at the pace of the last one.
-    fn within_time(self, last: Option<(WindowShape, Duration)>) -> Self {
+    /// Fewer batches when a full window would take longer than [`WINDOW_TIME`]
+    /// at the pace of the last one: at least one, or a part of one when
+    /// `searches` are expected.
+    fn within_time(self, last: Option<(WindowShape, Duration)>, searches: bool) -> Self {
         let Some((shape, took)) = last else {
             return self;
         };
         let size =
             (self.units as f64 / shape.units as f64).min(self.items as f64 / shape.items as f64);
         let depth = WINDOW_DEPTH_MULTIPLIER;
-        let fits = WINDOW_TIME.as_secs_f64() / (took.as_secs_f64() * size) * depth as f64;
+        let time = WINDOW_TIME / if searches { 2 } else { 1 };
+        let fits = time.as_secs_f64() / (took.as_secs_f64() * size) * depth as f64;
         if fits >= depth as f64 {
             return self;
         }
-        let part = |full: u64| ((full / depth).max(1) * (fits as u64).max(1)).min(full);
+        let batches = if searches && fits < 1.0 {
+            fits
+        } else {
+            fits.trunc().max(1.0)
+        };
+        let part = |full: u64| (((full / depth).max(1) as f64 * batches) as u64).clamp(1, full);
         Self {
             units: part(self.units),
             items: part(self.items as u64) as usize,
@@ -708,8 +715,9 @@ pub(crate) async fn run_dispatcher(
                     bytes: max_window_bytes(),
                 },
             };
+            let searches = last_search.is_some_and(|at| at.elapsed() < SEARCHES_EXPECTED);
             let bounds = match &replica.admission {
-                Some(_) => full.within_time(replica.last_window),
+                Some(_) => full.within_time(replica.last_window, searches),
                 None => full,
             };
             // Settle only after a window completed, on the priced path, while
@@ -803,8 +811,7 @@ pub(crate) async fn run_dispatcher(
             // Granted before hand-off, so no headroom is promised twice.
             let plan = match &replica.admission {
                 Some(admission) => {
-                    let no_trials = bounds != full
-                        && last_search.is_some_and(|at| at.elapsed() < NO_TRIALS_AFTER_SEARCH);
+                    let no_trials = bounds != full && searches;
                     let left = (window.iter().chain(&queue))
                         .filter_map(|queued| queued.request.remaining_items)
                         .filter(|left| *left > 0)
@@ -2858,12 +2865,18 @@ mod tests {
             };
             Some((shape, Duration::from_secs_f64(secs)))
         };
-        assert_eq!(full.within_time(None), full);
-        assert_eq!(full.within_time(after(192, 1.9)), full);
-        assert_eq!(full.within_time(after(192, 2.9)).units, 128);
-        assert_eq!(full.within_time(after(64, 20.0)).units, 64);
+        assert_eq!(full.within_time(None, true), full);
+        assert_eq!(full.within_time(after(192, 1.9), false), full);
+        assert_eq!(full.within_time(after(192, 2.9), false).units, 128);
+        assert_eq!(full.within_time(after(64, 20.0), false).units, 64);
+        // Searches are expected: about one second, also inside a batch.
+        assert_eq!(full.within_time(after(192, 0.9), true), full);
+        assert_eq!(full.within_time(after(192, 1.4), true).units, 128);
+        assert_eq!(full.within_time(after(64, 4.0), true).units, 16);
+        assert_eq!(full.within_time(after(16, 1.0), true).units, 16);
+        assert_eq!(full.within_time(after(64, 200.0), true).units, 1);
         let single = WindowBounds { items: 1, ..full };
-        assert_eq!(single.within_time(after(1, 1.5)).items, 1);
+        assert_eq!(single.within_time(after(1, 1.5), true).items, 1);
     }
 
     /// Two replicas on two GPUs: the squeeze clamp is per replica, since the
