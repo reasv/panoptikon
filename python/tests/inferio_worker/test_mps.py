@@ -17,6 +17,16 @@ def test_a_load_replaces_nonzero_only_on_a_mac_gpu(monkeypatch, torch):
     assert calls == ([] if torch is None else [torch])
 
 
+def test_a_torch_that_refuses_the_replacement_still_loads(monkeypatch):
+    def refuse(torch):
+        raise RuntimeError("no such kernel")
+
+    monkeypatch.setattr(memory, "_torch_mps", object)
+    monkeypatch.setattr(memory, "pinned_device_missing", lambda: None)
+    monkeypatch.setattr(mps, "use_cpu_nonzero", refuse)
+    assert memory.after_load(lambda: "priced")[0] == "priced"
+
+
 MASKS = """
 import torch
 from inferio_worker import mps

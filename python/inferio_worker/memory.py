@@ -281,9 +281,9 @@ def _nvml_memory() -> tuple[int | None, int | None]:
     pynvml, handle = nvml
     try:
         info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        return (_mb(info.free), _mb(info.total))
     except Exception:
         return (None, None)
-    return (_mb(info.free), _mb(info.total))
 
 
 def _nvml_own_process_mb(holding_mb: int | None = None) -> int | None:
@@ -2363,7 +2363,10 @@ def after_load(price: Callable[[], Any]) -> tuple[Any, dict[str, str] | str]:
         raise RuntimeError(problem)
     torch = _torch_mps()
     if torch is not None:
-        mps.use_cpu_nonzero(torch)
+        try:
+            mps.use_cpu_nonzero(torch)
+        except Exception as exc:
+            logger.warning("this torch keeps its own MPS nonzero: %s", exc)
     priced = price()
     return priced, sdpa.expand_kv_heads_without_fused_gqa()
 

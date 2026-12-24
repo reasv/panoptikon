@@ -3343,6 +3343,20 @@ def test_a_grantless_window_that_spills_is_flagged_and_releases_the_pool(
     assert len(warnings) == 1
 
 
+@pytest.mark.parametrize("grantless", [False, True])
+def test_a_spilled_batch_keeps_its_outputs_when_the_card_is_then_unreadable(
+    spill_host, monkeypatch, grantless
+):
+    monkeypatch.setattr(memory, "device_memory_sample", lambda: None)
+    impl = caching_impl(spill_host, [8192])
+    if grantless:
+        payload = packing.run_grantless_window(impl, items(1))
+    else:
+        payload = run_items(impl, 1)
+    assert payload["measurements"][0]["spilled"] is True
+    assert payload["outputs"] == [0]
+
+
 def test_any_release_restarts_the_largest_batch_record(spill_host):
     """After a trim, the next batch regrows from the released pool, so it needs
     no release of its own however large it is."""

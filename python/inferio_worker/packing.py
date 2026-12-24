@@ -1407,11 +1407,12 @@ def run_grantless_window(instance: Any, inputs: Sequence[Any]) -> dict[str, Any]
         )
         if _spilled(off_device_mb):
             measured["spilled"] = True
-            reserved_mb = payload["memory"]["reserved_mb"]
             released = _release_spilled_pool()
-            if released:
-                payload["memory"] = memory.device_memory_sample() or payload["memory"]
-            after_mb = pool_off_device_mb(payload["memory"])
+            sample = memory.device_memory_sample() if released else None
+            if sample is not None:
+                payload["memory"] = sample
+            after_mb = pool_off_device_mb(payload.get("memory"))
+            reserved_mb = measured.get("reserved_after_mb")
             _log_spill(reserved_mb, off_device_mb, released, False, after_mb)
     return payload
 
@@ -2168,7 +2169,7 @@ def run_window(
         pending = [index for index in pending if index in remaining]
 
         if measurement.get("spilled"):
-            reserved_mb = sample["reserved_mb"]
+            reserved_mb = measurement.get("reserved_after_mb")
             released = _release_spilled_pool()
             before = budget
             budget = max(1, min(budget, priced // 2))

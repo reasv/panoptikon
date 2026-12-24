@@ -277,6 +277,11 @@ def with_nvml(fake_pynvml, handle: object = None):
         yield
 
 
+def test_an_nvml_answer_without_figures_is_no_reading() -> None:
+    with with_nvml(SimpleNamespace(nvmlDeviceGetMemoryInfo=lambda handle: None)):
+        assert memory._nvml_memory() == (None, None)
+
+
 def test_sample_reports_allocator_and_driver_state(fake_torch) -> None:
     fake_torch.allocate(100)
     assert memory.device_memory_sample() == {
