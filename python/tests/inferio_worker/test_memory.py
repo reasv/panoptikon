@@ -2034,6 +2034,7 @@ def test_the_pin_tripwire_fires_only_on_our_own_placement(monkeypatch) -> None:
     assert problem is not None
     assert "'1'" in problem, "it names the pin the orchestrator wrote"
     assert "HSA_OVERRIDE_GFX_VERSION" in problem and "CPU" in problem
+    assert "driver" in problem, "NVIDIA causes too"
     with isolated(fake_torch_module(FakeCuda(), hip="7.2.0")):
         monkeypatch.setenv("PANOPTIKON_DEVICE_PIN", "0")
         assert memory.pinned_device_missing() is None, "the device is there"

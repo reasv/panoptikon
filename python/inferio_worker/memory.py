@@ -396,17 +396,15 @@ def pinned_device_missing() -> str | None:
     if count != 0:
         return None
     return (
-        f"this worker was pinned to GPU device '{pin}' but the torch "
-        "runtime enumerates no devices at all, so the model would have run on "
-        "the CPU while being priced against a GPU. The likely causes are a "
-        "GPU the ROCm userspace does not enumerate (an unsupported gfx "
-        "target — an integrated GPU alongside a discrete one is the common "
-        "case, and HSA_OVERRIDE_GFX_VERSION is how such a part is usually "
-        "made usable), a render node this process cannot open "
-        "(`/dev/dri/renderD*` permissions or the render group), or a device "
-        "index that does not exist in this process's visible set. Pin this "
-        "model to a GPU that works (inference_local `devices`), or make the "
-        "pinned one enumerable"
+        f"this worker was pinned to GPU device '{pin}' but its torch sees no "
+        "GPU at all, so the model would have run on the CPU while being "
+        "priced against a GPU. The likely causes are a device number that "
+        "does not exist, a driver that was updated without a restart, or a "
+        "device this process may not open. On AMD that can be an unsupported "
+        "gfx target (often an integrated GPU, which HSA_OVERRIDE_GFX_VERSION "
+        "can make usable) or `/dev/dri/renderD*` permissions (the render "
+        "group). Set this model's `config.devices` to a GPU that works or to "
+        "[\"cpu\"], or make the pinned one visible"
     )
 
 
