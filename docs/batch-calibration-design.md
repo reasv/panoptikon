@@ -70,7 +70,7 @@ needed (approved 2026-10-03):
 |---|---|---|
 | gain per doubling, a GPU with its own memory | `1 / KNEE_RATIO`, 5 % | `THROUGHPUT_GAIN`, 2 % |
 | gain per doubling, shared RAM (CPU, Mac, APU) | `SHARED_RAM_GAIN`, 15 % | 2 % |
-| a smaller size is as good within | `1 / KNEE_RATIO`, 5 % | 2 % |
+| a smaller size is as good within | `EVEN_GAIN`, 2.5 % | 2 % |
 | the largest size a trial runs | `2 W` | `4 W` |
 
 Balanced is for a machine that does other things: a trial uses only memory
@@ -83,13 +83,15 @@ doubling in RAM, trials up to `4 W`), simulated on 18 measured speed curves with
 
 | | before | `balanced` | `throughput` |
 |---|---|---|---|
-| speed, share of the curve's best, 13 on a GPU | 94.8 % | 95.8 % | 95.9 % |
-| speed, 5 in shared RAM | 96.9 % | 96.2 % | 97.2 % |
+| speed, share of the curve's best, 13 on a GPU | 94.8 % | 96.1 % | 95.9 % |
+| speed, 5 in shared RAM | 96.9 % | 98.0 % | 97.2 % |
 | largest batch, GPU / RAM | 532 / 256 | 177 / 128 | 571 / 256 |
 
-Against balanced, throughput was 1 to 9 % faster on eleven curves and 1 to 4 %
-slower on six, the cost of its larger tests. On the last it was 17 % slower:
-its look-ahead crossed a dip to a worse size.
+Against balanced, throughput was up to 8 % faster on ten curves and up to 4 %
+slower on seven, the cost of its larger tests. On the last it was 17 % slower:
+its look-ahead crossed a dip to a worse size. With `EVEN_GAIN` at 5 %, balanced
+reached only 95.8 % and 96.2 %: where the rate rises a few percent per
+doubling, `W` walked down to one unit.
 
 The earlier machinery (a ramp that doubled until a
 gate stopped it, a hold, a knee fitted over the whole curve, and a knee that
@@ -167,7 +169,7 @@ after `wait` full windows at W and enough work for a trial:
   down:  (when the up half moved nothing)  D = W / 2
          if one item is larger than D in two windows asking for D,
                 end the trial
-         D is clearly as good as best [clear(D, best, min(g, 1 / KNEE_RATIO) ^ d,
+         D is clearly as good as best [clear(D, best, min(g, EVEN_GAIN) ^ d,
          HOLD_ERRORS (1) at twelve a side, CLEAR_ERRORS under) is false]
                 -> W = D, again
   over:  W moved  -> wait = RETEST_WINDOWS (12), failed = 0
@@ -187,7 +189,7 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   between batches) is paid per window and per batch, so it weighs most on
   small batches. A model whose batches are no faster at any size therefore
   stops stepping down where that time is inside the band: at 6.5 ms a window
-  and 1 ms a batch, 2 units at 22 items/s, 8 at 100, 16 at 300, and 1 unit
+  and 1 ms a batch, 4 units at 22 items/s, 16 at 100, 32 at 300, and 1 unit
   only for a model as slow as 6.5 items/s.
 - **A trial uses no more memory than the size it tests could keep.** Balanced,
   the climb goes past `2 W` only once `2 W` is the working size, so a trial
@@ -205,7 +207,7 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
 - **Balanced asks for more where memory is shared.** On the CPU device, a Mac
   and an APU a batch takes RAM the rest of the machine could use, so each
   doubling has to be 15 % faster. +20 % then +5 % ends at `2 W`, +10 % per
-  doubling stays at `W`. The step down keeps the 5 % band, so a size between
+  doubling stays at `W`. The step down takes 2.5 %, so a size between
   the two rules is neither left nor returned to.
 - **One doubling of look-ahead (throughput).** Some curves dip or stay flat
   for one doubling and rise beyond it. A doubling shown to gain nothing is

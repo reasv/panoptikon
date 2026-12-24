@@ -187,12 +187,18 @@ pub const KNEE_RATIO: f64 = 0.95;
 
 /// How much faster each doubling must be for a larger working size on a
 /// device whose memory is host RAM (the CPU, a Mac, an AMD APU), which other
-/// programs need too. Moving to a smaller size takes [`KNEE_RATIO`] alone.
+/// programs need too.
 pub const SHARED_RAM_GAIN: f64 = 1.15;
 
 /// The same with [`BatchSizing::Throughput`], on every device. A smaller size
 /// then has to be this close to the best as well.
 pub const THROUGHPUT_GAIN: f64 = 1.02;
+
+/// The working size shrinks to half while the best size measured, at most
+/// twice the working size, is no faster than this. It is less than the gain
+/// for growing, so that a rate that rises a few percent per doubling does not
+/// walk down to one unit.
+pub const EVEN_GAIN: f64 = 1.025;
 
 /// A batch counts as one of a batch size when that size is at least this
 /// fraction of it: up to 1.11x larger is the same size.

@@ -2805,7 +2805,7 @@ const CPU_BOUND: [(u64, f64); 6] = [
 /// A cold load of a model whose rate stops rising at 8 units, on an idle
 /// 16 GB card. The item cap and the ratchet take it from the single item to
 /// the seed, 64 units, where it opens. 128 units measure no faster, and the
-/// working size steps down to 8, the smallest within 5 % of the best rate, on
+/// working size steps down to 8, the smallest within 2.5 % of the best rate, on
 /// what the way up measured. Later trials run 16 and 4 and leave it there,
 /// far from the 191 units the card holds. The store gets the largest size it
 /// ran and the working size.

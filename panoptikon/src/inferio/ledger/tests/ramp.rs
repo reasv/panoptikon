@@ -750,7 +750,7 @@ fn a_resume_is_sized_by_the_stored_working_size_not_the_stored_anchor() {
     assert_eq!(
         budgets.last().copied(),
         Some(15),
-        "half of it is within 5 % of CLIP's best rate, a quarter is not"
+        "half of it is within 2.5 % of CLIP's best rate, a quarter is not"
     );
     assert_eq!(
         budgets.iter().copied().max(),
@@ -1229,12 +1229,12 @@ fn a_size_left_in_place_is_tried_ever_less_often() {
 }
 
 /// The working size doubles while that is 5 % faster, and steps down while
-/// half of it is within 5 % of the best a trial measured. On a 16 GB card,
+/// half of it is within 2.5 % of the best a trial measured. On a 16 GB card,
 /// 82 MiB a unit, 191 units fit; the seed is 64.
 #[test]
-fn the_working_size_grows_for_five_percent_and_shrinks_within_it() {
+fn the_working_size_grows_for_five_percent_and_shrinks_within_half_of_that() {
     // (rate, the first windows, the size kept)
-    let cases: [(Rate, &[u64], u64); 7] = [
+    let cases: [(Rate, &[u64], u64); 8] = [
         // 1.41x and 1.14x a doubling: the room. The last step is 0.58 of a
         // doubling and is held to that share of the band, 1.03x.
         (|units| (units as f64).sqrt(), &[64, 64, 128, 191], 191),
@@ -1242,10 +1242,11 @@ fn the_working_size_grows_for_five_percent_and_shrinks_within_it() {
         // 1.05x, a little less than asked: the size stays. Half of it is
         // 1.10x slower than the best measured.
         (|units| (units as f64).powf(0.07), &[64, 64, 128, 32], 64),
-        // 1.02x: half the size is 1.04x slower than the best measured, a
-        // quarter 1.06x.
+        // 1.02x: half the size is 1.04x slower.
+        (|units| (units as f64).powf(0.0286), &[64, 64, 128, 32], 64),
+        // 1.01x: half the size is 1.02x slower, a quarter 1.03x.
         (
-            |units| (units as f64).powf(0.03),
+            |units| (units as f64).powf(0.0144),
             &[64, 64, 128, 32, 16],
             32,
         ),
@@ -1733,7 +1734,7 @@ fn a_rate_that_starts_to_rise_later_is_found_by_the_next_trial() {
 /// budget is 2 units, whatever the seed, and every size from there is
 /// earned. A rate flat at every size ends at one unit. CLIP on an M3 Max
 /// (113 items/s at 8 units, 125 at 16) ends at 16, the smallest size within
-/// 5 % of its best rate.
+/// 2.5 % of its best rate.
 #[test]
 fn a_job_opens_small_after_a_queue_sized_first_window_and_earns_from_there() {
     // (seed, rate, the first windows, the size kept)
@@ -2431,11 +2432,11 @@ fn window_out_for(handle: &TelemetryHandle, admission: &Admission, outside_ms: f
 /// The rate is units per second of the window, from its grant to its
 /// settle. A model whose batches run one unit a second at every size ends
 /// at one unit when nothing else takes time; when each window takes a second
-/// more, at 8 units, the smallest size whose windows are within 5 % of the
+/// more, at 16 units, the smallest size whose windows are within 2.5 % of the
 /// fastest.
 #[test]
 fn the_rate_counts_the_windows_time_outside_its_batches() {
-    for (outside_ms, settled) in [(0.0, 1), (1000.0, 8)] {
+    for (outside_ms, settled) in [(0.0, 1), (1000.0, 16)] {
         let (ledger, handle, admission) = ramping_from_seed(64);
         let budgets: Vec<u64> = (0..14)
             .map(|_| window_out_for(&handle, &admission, outside_ms))
@@ -2536,7 +2537,7 @@ fn a_throughput_trial_looks_one_doubling_past_one_that_does_not_gain() {
 /// The working size is left only on a clear difference. Up: a larger size
 /// 7 % faster on twelve scattered observations a side does not move it, nor
 /// is a size the replica is not at passed over on those. Down: half the
-/// size, 4 % slower on scattered observations, is inside the band by the
+/// size, 2 % slower on scattered observations, is inside the band by the
 /// medians and the size stays; as fast, it is clearly inside and the size
 /// moves.
 #[test]
@@ -2560,10 +2561,10 @@ fn the_working_size_is_left_only_on_a_clear_difference() {
     let quiet = [(64, vec![100.0; 12]), (128, vec![107.0; 12])];
     assert_eq!(placed(&quiet, 64, 0), Ok(128));
 
-    for (half, settled) in [(0.96, 64), (1.0, 32)] {
+    for (half, settled) in [(0.98, 64), (1.0, 32)] {
         let (ledger, handle, admission) = ramping_from_seed(64);
         let batches = std::cell::Cell::new(0u32);
-        // Each window's three batches read 0.9, 1.0 and 1.1 times the rate.
+        // Each window's three batches read 0.95, 1.0 and 1.05 times the rate.
         let rate = |units: u64| {
             batches.set(batches.get() + 1);
             let centre = match units {
@@ -2572,7 +2573,7 @@ fn the_working_size_is_left_only_on_a_clear_difference() {
                 64..=127 => 100.0,
                 _ => 90.0,
             };
-            centre * (0.9 + 0.1 * f64::from(batches.get() % 3))
+            centre * (0.95 + 0.05 * f64::from(batches.get() % 3))
         };
         for _ in 0..50 {
             window_leaving_warm(&handle, &admission, |_| 2, rate);
@@ -2586,9 +2587,9 @@ fn the_working_size_is_left_only_on_a_clear_difference() {
 }
 
 /// A step down is held to the fastest size the trial measured, from a size
-/// that is no power of two as well. The rate rises 1.05x a doubling up to
-/// 191 units: 95 units are within 5 % of the best and kept, 47 are within
-/// 5 % of the rate at 95 and not of the best.
+/// that is no power of two as well. The rate rises 1.02x a doubling up to
+/// 191 units: 95 units are within 2.5 % of the best and kept, 47 are within
+/// 2.5 % of the rate at 95 and not of the best.
 #[test]
 fn a_step_down_is_held_to_the_fastest_size_measured() {
     let profiles = Arc::new(FakeProfiles {
@@ -2601,7 +2602,7 @@ fn a_step_down_is_held_to_the_fastest_size_measured() {
         .register_worker("g/a", item_cost(64), &handle, None)
         .expect("registers");
     push_memory(&handle, 190_000, 1_000);
-    let rate = |units: u64| (units.min(191) as f64).powf(0.0704);
+    let rate = |units: u64| (units.min(191) as f64).powf(0.0286);
     let budgets: Vec<u64> = (0..10)
         .map(|_| window_leaving_warm(&handle, &admission, |_| 2, rate))
         .collect();

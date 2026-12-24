@@ -213,9 +213,9 @@ fn worth(gain: f64, from: u64, to: u64) -> f64 {
 }
 
 /// How much faster another size may be and still count as equal:
-/// [`KNEE_RATIO`], or `gain` if that is less.
+/// [`EVEN_GAIN`], or `gain` if that is less.
 fn even(gain: f64) -> f64 {
-    gain.min(1.0 / KNEE_RATIO)
+    gain.min(EVEN_GAIN)
 }
 
 /// A sustained change of speed can make many consecutive batches at the
@@ -530,7 +530,7 @@ impl VramLedger {
     /// with memory to spare, once past a cold start. After `retest_after`
     /// windows at it a trial measures the sizes next to it
     /// ([`Self::trial_step`]). It moves up for the gain [`BatchSizing`] asks
-    /// for, and down while the rate stays within [`KNEE_RATIO`] of the best
+    /// for, and down while the rate stays within [`EVEN_GAIN`] of the best
     /// measured, or within that gain if it is less. A trial that leaves it
     /// in place doubles the wait; one that moves it resets the wait. Either
     /// way the size is then the stored size. A window that `failed` ends a
