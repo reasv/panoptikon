@@ -1603,6 +1603,7 @@ impl InferenceApiClient {
             let form = build_predict_form(inputs).await?;
             // Per attempt; every `continue` drops the lease before backing off.
             let (transport, clients, lease) = self.active(remaining_items.is_some()).await;
+            let sent = tokio::time::Instant::now();
             let send = clients.raw.post(&url).query(&query).multipart(form).send();
             let send = self.until_answered(send);
             let response = await_warning_while_stalled(send, STALL_WARN_AFTER, |waited| {
@@ -1728,7 +1729,10 @@ impl InferenceApiClient {
                     return Err(anyhow::Error::new(failure));
                 }
                 Err(err) => {
-                    let backoff = should_retry_error(&err)
+                    let cut_off = sent.elapsed() >= CUT_OFF_AFTER
+                        && !err.is_connect()
+                        && !is_refused_stream(&err);
+                    let backoff = (should_retry_error(&err) && !cut_off)
                         .then(|| next_retry_delay(attempts))
                         .flatten();
                     if invalidates_transport_memo(&err, backoff.is_some()) {
@@ -1948,6 +1952,11 @@ async fn build_predict_form(inputs: &[InferenceInput]) -> Result<Form> {
     }
     Ok(form)
 }
+
+/// A connection lost after a wait this long was probably cut by a proxy that
+/// gave up on a long prediction. The server may still be computing it, so
+/// `predict` does not repeat it in place.
+const CUT_OFF_AFTER: Duration = Duration::from_secs(5);
 
 /// Statuses `predict` retries in place. 504 (Gateway Timeout) is excluded:
 /// the proxy timed out waiting on the inference server, which may still be
@@ -4133,6 +4142,33 @@ pub(crate) mod tests {
         search
             .expect("the search waited for the job")
             .expect("answered");
+    }
+
+    /// A prediction that a proxy cuts off late is sent once.
+    #[tokio::test]
+    async fn a_prediction_cut_off_late_is_not_repeated() {
+        let listener = loopback_listener().await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let sent = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&sent);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = socket.readable().await;
+                seen.fetch_add(1, Relaxed);
+                tokio::time::sleep(CUT_OFF_AFTER).await;
+            }
+        });
+        let client = InferenceApiClient::new_with_metadata_cache(url, false).unwrap();
+        *client.endpoint.transport.write().await = Some(Remembered {
+            transport: Transport::Http11,
+            expires: None,
+        });
+        let inputs = [text_input("x")];
+        let result = client
+            .predict("g/model", "k", 1, 60, None, None, None, &inputs)
+            .await;
+        assert!(result.is_err());
+        assert_eq!(sent.load(Relaxed), 1);
     }
 
     #[test]

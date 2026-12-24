@@ -326,6 +326,10 @@ already. After a keep-alive timeout, the job's single re-queue is the retry.
 A request failed by the health checks moves to the pool's next endpoint. It
 stops the job's item preparation only when every endpoint is frozen.
 
+A connection lost more than 5 seconds after the request was sent
+(`CUT_OFF_AFTER`) is not retried in place either. A proxy that gives up on a
+long prediction looks like this, and the server may still be computing it.
+
 A load-failure cooldown (`LOAD_COOLDOWN_KIND`) is the one 503 that must not be
 retried: the server is naming when to come back, and a caller that keeps
 asking burns the whole cooldown window one request at a time.
