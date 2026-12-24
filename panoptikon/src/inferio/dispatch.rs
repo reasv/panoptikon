@@ -106,8 +106,9 @@ pub(crate) struct DispatchRequest {
     pub inputs: Vec<WorkerInput>,
     /// The user's max batch size: bounds items, never units.
     pub max_batch: Option<u32>,
-    /// Unfinished items in the caller's job, including this request's items.
-    /// `None` is a request of no job, which passes those of a job.
+    /// Unfinished items in the caller's job, including this request's items;
+    /// 0 if the job does not know. `None` is a request of no job, which passes
+    /// those of a job.
     pub remaining_items: Option<u64>,
     pub reply: oneshot::Sender<Result<Vec<WorkerOutput>>>,
 }
@@ -789,6 +790,7 @@ pub(crate) async fn run_dispatcher(
                     admission.note_remaining_items(
                         (window.iter().chain(&queue))
                             .filter_map(|queued| queued.request.remaining_items)
+                            .filter(|left| *left > 0)
                             .max(),
                     );
                     let grant = admission.request_grant_byte_bound(

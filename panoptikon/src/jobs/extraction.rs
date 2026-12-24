@@ -2422,12 +2422,10 @@ async fn predict_units(
     let (inference_span, remaining) = {
         let counters = counters.lock().await;
         // Include this item. Once the live query outgrows the initial count,
-        // the job no longer knows how many items remain.
-        let remaining = counters.total - counters.processed;
-        (
-            counters.inference_time.start(),
-            (remaining > 0).then_some(remaining as u64),
-        )
+        // the job no longer knows how many items remain: 0. It is never left
+        // out, or the request would pass for a search.
+        let remaining = (counters.total - counters.processed).max(0) as u64;
+        (counters.inference_time.start(), Some(remaining))
     };
     let response = pool
         .predict(
@@ -3434,7 +3432,7 @@ mod tests {
                         let remaining = query
                             .split('&')
                             .find_map(|p| p.strip_prefix("remaining_items="));
-                        assert_eq!(remaining, typed.then_some("8"));
+                        assert_eq!(remaining, Some(if typed { "8" } else { "0" }));
                         seen.lock().unwrap().push(ids.len());
                         let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
                         // A generic batch rejection takes the isolation path.

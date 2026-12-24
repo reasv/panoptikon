@@ -721,7 +721,8 @@ Predict accepts `max_batch`, the per-request item cap, and an optional
 `remaining_items` estimate. The estimate includes the current source item,
 even when the client splits its inputs across several requests. It helps the
 server decide whether to test another batch size and never authorizes extra
-memory. Both load and predict accept `prewarm`, which defaults to true.
+memory. A job that has lost count sends 0. A request without the estimate
+counts as a search, which runs before the waiting requests of a job. Both load and predict accept `prewarm`, which defaults to true.
 `GET /health` has no Python counterpart and lives on the nested
 router, with the bare `/health` path also kept in standalone mode.
 
