@@ -1002,7 +1002,8 @@ async fn run_extraction_job_inner(
                     )
                     .await
             };
-            let Some(wait) = (result.as_ref().err()).and_then(|err| retry_wait(err, &mut tries))
+            let Some(wait) =
+                (result.as_ref().err()).and_then(|err| retry_wait(err, &mut tries, false))
             else {
                 break result;
             };
@@ -2101,7 +2102,7 @@ async fn run_item_inference(
             }
             Err(err) => err,
         };
-        if let Some(wait) = retry_wait(&err, &mut tries) {
+        if let Some(wait) = retry_wait(&err, &mut tries, true) {
             tokio::time::sleep(wait).await;
             continue;
         }
@@ -2157,22 +2158,25 @@ async fn run_item_inference(
 }
 
 /// How often an item, or the job's first load, is sent when the model does
-/// not load.
-const LOAD_TRIES: u32 = 4;
+/// not load, and the longest pause in seconds that is waited out in between.
+/// Longer ones follow repeated crashes.
+const LOAD_TRIES: (u32, u64) = (4, 30);
+
+/// The same when a model that loaded for this job finds no memory any more:
+/// about two and a half minutes for another program to give it back.
+const MEMORY_TRIES: (u32, u64) = (7, 64);
 
 /// How often it is sent while the server is silent, 10 s apart.
 const SILENT_TRIES: u32 = 10;
-
-/// The longest pause a job waits out. Longer ones follow repeated crashes.
-const LONGEST_PAUSE_SECS: u64 = 30;
 
 /// A second of a pause; tests do not wait that long.
 const PAUSE_SECOND: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 
 /// How long to wait before the next try: after a failed load the pause the
 /// server asks for, and longer each time. `None` for every other failure.
-/// `tries` counts the times without an answer and the failed loads so far.
-fn retry_wait(err: &anyhow::Error, tries: &mut [u32; 2]) -> Option<Duration> {
+/// `tries` counts the times without an answer and the failed loads so far,
+/// `loaded` says that the model has loaded for this job.
+fn retry_wait(err: &anyhow::Error, tries: &mut [u32; 2], loaded: bool) -> Option<Duration> {
     let [silent, loads] = tries;
     if err.is::<crate::inferio_client::PeerFrozen>() {
         *silent += 1;
@@ -2186,9 +2190,10 @@ fn retry_wait(err: &anyhow::Error, tries: &mut [u32; 2]) -> Option<Duration> {
     } else {
         return None;
     };
+    let no_memory = loaded && failure.message.contains("out of memory");
+    let (most, longest) = if no_memory { MEMORY_TRIES } else { LOAD_TRIES };
     *loads += 1;
-    (*loads < LOAD_TRIES && pause <= LONGEST_PAUSE_SECS)
-        .then(|| PAUSE_SECOND * (pause.max(1 << *loads) as u32 + 1))
+    (*loads < most && pause <= longest).then(|| PAUSE_SECOND * (pause.max(1 << *loads) as u32 + 1))
 }
 
 /// What a failed predict means for the item and the job.
@@ -5589,12 +5594,23 @@ mod tests {
         let silent = anyhow::Error::new(crate::inferio_client::PeerFrozen);
         let mut tries = [0; 2];
         for wait in std::iter::repeat_n(secs(10), 9).chain([None]) {
-            assert_eq!(retry_wait(&silent, &mut tries), wait);
+            assert_eq!(retry_wait(&silent, &mut tries, true), wait);
         }
         for wait in [secs(3), secs(5), secs(9), None] {
-            assert_eq!(retry_wait(&failed, &mut tries), wait);
+            assert_eq!(retry_wait(&failed, &mut tries, true), wait);
         }
-        assert_eq!(retry_wait(&typed_failure(None), &mut [0; 2]), None);
+        assert_eq!(retry_wait(&typed_failure(None), &mut [0; 2], true), None);
+        // A card that filled up during the job may be free again in a minute.
+        // A model too large for it fails as fast as any other at the start.
+        let full = r#"{"detail":"Failed to load model: CUDA out of memory"}"#;
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        let full = crate::inferio_client::InferenceFailure::parse(status, None, full);
+        let full = anyhow::Error::new(full);
+        let mut tries = [0; 2];
+        for wait in [3, 5, 9, 17, 33, 65].map(secs).into_iter().chain([None]) {
+            assert_eq!(retry_wait(&full, &mut tries, true), wait);
+        }
+        assert_eq!(retry_wait(&full, &mut [0, 3], false), None);
     }
 
     /// The cooldown that repeated crashes start stops the job. An item the

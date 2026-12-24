@@ -71,9 +71,10 @@ problems.
 - **A model that keeps failing is paused.** After several crashes in a row the
   job stops, and the model is not loaded again for five minutes. When a GPU
   has no memory left for even one item, the first pause is two seconds and
-  each further one twice as long. On the CPU, a Mac or an AMD APU, a model
-  that needs more than the machine's memory, less 2 to 16 GB kept free, is
-  not loaded.
+  each further one twice as long, and a running job waits about two and a
+  half minutes for the memory. On the CPU, a Mac or an AMD APU, a model that
+  needs more than the machine's memory, less 2 to 16 GB kept free, is not
+  loaded.
 - **A GPU that PyTorch cannot find gives an error.** The model used to run on
   the CPU instead. This mostly affects AMD cards, and NVIDIA cards after a
   driver update without a restart. To use the CPU on purpose, set
