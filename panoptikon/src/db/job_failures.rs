@@ -135,9 +135,12 @@ const INSERT_SQL: &str = r#"
         occurred_at = excluded.occurred_at
 "#;
 
-/// Records a job's unexplained item failures in one transaction. Returns the
-/// rows written; a record whose job, item or setter is gone is skipped, no
-/// error.
+/// The most rows the table keeps: ten jobs at their own cap.
+const MAX_KEPT_ROWS: i64 = 100_000;
+
+/// Records a job's unexplained item failures in one transaction and drops the
+/// oldest jobs' rows above [`MAX_KEPT_ROWS`]. Returns the rows written; a
+/// record whose job, item or setter is gone is skipped, no error.
 pub(crate) async fn record_job_failures(
     conn: &mut sqlx::SqliteConnection,
     job_id: i64,
@@ -170,6 +173,17 @@ pub(crate) async fn record_job_failures(
             "some job item failures had no job, item or setter row left to attach to"
         );
     }
+    sqlx::query(
+        "DELETE FROM data_job_failures WHERE job_id <= \
+         (SELECT job_id FROM data_job_failures ORDER BY job_id DESC LIMIT 1 OFFSET ?)",
+    )
+    .bind(MAX_KEPT_ROWS)
+    .execute(&mut *conn)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "failed to drop old job item failures");
+        ApiError::internal("Failed to record job failures")
+    })?;
     Ok(written)
 }
 
@@ -258,7 +272,6 @@ pub(crate) async fn count_job_failures(
     let (where_clause, binds) = failure_filters(filters);
     let sql = format!(
         "SELECT COUNT(*) FROM data_job_failures AS f \
-         JOIN items ON items.id = f.item_id \
          JOIN setters ON setters.id = f.setter_id {where_clause}"
     );
     let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()));
@@ -271,10 +284,11 @@ pub(crate) async fn count_job_failures(
     })
 }
 
-/// The list statement, paged in an inner subselect before the representative
-/// path and history id are resolved: a subquery in a flat outer select runs once
-/// per row. The history id is a subquery, not a join, so a job with no (or, in
-/// a hand-edited DB, two) `data_log` rows still yields exactly one row.
+/// The list statement, paged in an inner subselect before the item, its
+/// representative path and the history id are looked up: in a flat select that
+/// happens once per skipped row. The history id is a subquery, not a join, so a
+/// job with no (or, in a hand-edited DB, two) `data_log` rows still yields
+/// exactly one row.
 fn list_sql(where_clause: &str) -> String {
     format!(
         r#"
@@ -285,14 +299,14 @@ fn list_sql(where_clause: &str) -> String {
                 SELECT MIN(data_log.id) FROM data_log
                 WHERE data_log.job_id = paged.job_id
             ) AS log_id,
-            paged.item_sha256 AS item_sha256,
+            items.sha256 AS item_sha256,
             (
                 SELECT files.path FROM files
                 WHERE files.item_id = paged.item_id
                 ORDER BY files.available DESC, files.path
                 LIMIT 1
             ) AS path,
-            paged.mime_type AS mime_type,
+            items.type AS mime_type,
             paged.setter_name AS setter_name,
             paged.stage AS stage,
             paged.error AS error,
@@ -303,20 +317,18 @@ fn list_sql(where_clause: &str) -> String {
                 f.id AS id,
                 f.job_id AS job_id,
                 f.item_id AS item_id,
-                items.sha256 AS item_sha256,
-                items.type AS mime_type,
                 setters.name AS setter_name,
                 f.stage AS stage,
                 f.error AS error,
                 f.requeued AS requeued,
                 f.occurred_at AS occurred_at
             FROM data_job_failures AS f
-            JOIN items ON items.id = f.item_id
             JOIN setters ON setters.id = f.setter_id
             {where_clause}
             ORDER BY f.occurred_at DESC, f.id DESC
             LIMIT ? OFFSET ?
         ) AS paged
+        JOIN items ON items.id = paged.item_id
         ORDER BY paged.occurred_at DESC, paged.id DESC
         "#
     )
@@ -629,6 +641,44 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].job_id, 7);
+    }
+
+    #[tokio::test]
+    async fn the_oldest_jobs_rows_go_when_the_table_is_full() {
+        let mut dbs = setup_test_databases().await;
+        let conn = &mut dbs.index_conn;
+        seed(conn).await;
+        let newest = MAX_KEPT_ROWS / 2 + 1;
+        // Two rows for each older job: exactly as many as are kept.
+        for sql in [
+            format!("INSERT INTO data_jobs (id, completed) VALUES ({newest}, 1)"),
+            format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n \
+                 WHERE i + 1 < {MAX_KEPT_ROWS}) \
+                 INSERT INTO data_job_failures \
+                 (job_id, item_id, setter_id, stage, error, occurred_at) \
+                 SELECT i / 2 + 1, i % 2 + 1, 1, 'inference', '', '' FROM n"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+
+        record_job_failures(conn, newest, &[record("sha_one", "inference", false)])
+            .await
+            .unwrap();
+        let kept: (i64, i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), MIN(job_id), MAX(job_id) FROM data_job_failures")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(
+            kept,
+            (MAX_KEPT_ROWS - 1, 2, newest),
+            "job 1 went as a whole"
+        );
     }
 
     /// Deleting a job's data from history deletes its failure rows in the

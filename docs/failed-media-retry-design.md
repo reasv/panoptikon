@@ -392,9 +392,9 @@ Three changes, none of which touch the ledger's rule:
    bounded at 10 000 per job in the *listing* while the counts stay exact, and
    deleted with the job's `data_jobs` row (job-data deletion, the atomic
    incomplete-job cleanup), the item or the setter. A record for a job whose
-   row is already gone is not written. Job history itself is never pruned, so
-   in the default mode these rows accumulate (at most 10 000 per job, errors
-   at most 2 000 bytes). The text is a local explanation: it never carries an
+   row is already gone is not written. Only the newest jobs' rows are kept, at
+   most 100 000 in all: writing a job's rows drops those of the oldest jobs
+   above that. An error has at most 2 000 bytes. The text is a local explanation: it never carries an
    upstream response body or a request URL.
 3. **Record the job outcome.** `data_log.outcome` records `completed`,
    `partial`, `failed` or `cancelled`. `data_log.failure_reason` explains

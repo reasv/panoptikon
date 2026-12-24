@@ -64,7 +64,12 @@ const USER_DATA_ALEMBIC_HEAD: &str = "31adcda83d69";
 
 /// Migrations that add only tables, columns, and indexes on those new tables,
 /// so the statistics of all older tables stay as good as they were.
-const NO_ANALYZE: [i64; 3] = [20260903120000, 20260904120000, 20261223120000];
+const NO_ANALYZE: [i64; 4] = [
+    20260903120000,
+    20260904120000,
+    20261223120000,
+    20261224120000,
+];
 
 #[derive(Debug)]
 pub(crate) struct DbPaths {
