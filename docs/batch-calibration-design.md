@@ -1324,6 +1324,7 @@ them. After such a window the job gets the next one, so it always moves on.
 A search still has to wait for the window in progress. When the batches of a
 model are slow, a window therefore holds fewer than three of them: as many as
 run within about two seconds at the pace of the last window, but at least one.
+Such a job also tries no larger batch for a minute after a search.
 
 A fatal failure retires the replica set. The dispatcher lets healthy
 windows finish within `unload_grace` and keeps their results. When the

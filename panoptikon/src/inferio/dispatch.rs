@@ -161,6 +161,10 @@ pub(crate) struct WindowBounds {
 /// waits for the window in progress.
 const WINDOW_TIME: Duration = Duration::from_secs(2);
 
+/// For this long after a search, a job with windows cut for time tries no
+/// larger batch: the next search would wait for it.
+const NO_TRIALS_AFTER_SEARCH: Duration = Duration::from_secs(60);
+
 impl WindowBounds {
     /// Fewer batches, at least one, when a full window would take longer than
     /// [`WINDOW_TIME`] at the pace of the last one.
@@ -677,6 +681,7 @@ pub(crate) async fn run_dispatcher(
     let mut refill_deadline: Option<tokio::time::Instant> = None;
     // Whether the last window was one of searches that passed a waiting job.
     let mut after_search = false;
+    let mut last_search: Option<tokio::time::Instant> = None;
 
     let end = 'main: loop {
         while !queue.is_empty() && !free.is_empty() {
@@ -686,7 +691,7 @@ pub(crate) async fn run_dispatcher(
                 .admission
                 .as_ref()
                 .map(Admission::window_target_units);
-            let bounds = match &replica.admission {
+            let full = match &replica.admission {
                 Some(admission) => WindowBounds {
                     units: in_flight_target_units(
                         window_target.expect("the priced arm has an admission"),
@@ -694,13 +699,16 @@ pub(crate) async fn run_dispatcher(
                     ),
                     items: priced_item_bound(cap).min(admission.window_item_bound()),
                     bytes: max_window_bytes(),
-                }
-                .within_time(replica.last_window),
+                },
                 None => WindowBounds {
                     units: u64::MAX,
                     items: unpriced_item_bound(cap, ctx.unpriced_window_items),
                     bytes: max_window_bytes(),
                 },
+            };
+            let bounds = match &replica.admission {
+                Some(_) => full.within_time(replica.last_window),
+                None => full,
             };
             // Settle only after a window completed, on the priced path, while
             // the queue is short.
@@ -760,6 +768,9 @@ pub(crate) async fn run_dispatcher(
                 continue;
             }
             after_search = part.end < queue.len();
+            if after_search {
+                last_search = Some(tokio::time::Instant::now());
+            }
             let shapes: Vec<WindowItem> = (queue.range(part.clone()))
                 .map(|queued| queued.shape)
                 .collect();
@@ -787,12 +798,13 @@ pub(crate) async fn run_dispatcher(
             // Granted before hand-off, so no headroom is promised twice.
             let plan = match &replica.admission {
                 Some(admission) => {
-                    admission.note_remaining_items(
-                        (window.iter().chain(&queue))
-                            .filter_map(|queued| queued.request.remaining_items)
-                            .filter(|left| *left > 0)
-                            .max(),
-                    );
+                    let no_trials = bounds != full
+                        && last_search.is_some_and(|at| at.elapsed() < NO_TRIALS_AFTER_SEARCH);
+                    let left = (window.iter().chain(&queue))
+                        .filter_map(|queued| queued.request.remaining_items)
+                        .filter(|left| *left > 0)
+                        .max();
+                    admission.note_remaining_items(if no_trials { Some(0) } else { left });
                     let grant = admission.request_grant_byte_bound(
                         WindowUnits {
                             total: window_units,
@@ -2805,6 +2817,24 @@ mod tests {
         harness.shutdown().await;
     }
 
+    /// The ledger tries a larger batch only while enough items are left.
+    #[tokio::test]
+    async fn a_slow_job_tries_no_larger_batch_after_a_search() {
+        let harness = one_replica(32_768, "slow_test", item_cost(8)).await;
+        let job = || harness.queue_with_remaining(json_inputs(1), None, Some(900));
+        let left = || harness.ledger.remaining_items_for_test(harness.worker_id);
+        let first = job();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(left(), Some(900));
+        let second = job();
+        harness.predict(json_inputs(1), None).await.expect("found");
+        for answer in [first, second] {
+            answer.await.expect("replied").expect("succeeded");
+        }
+        assert_eq!(left(), Some(0));
+        harness.shutdown().await;
+    }
+
     #[test]
     fn a_window_of_slow_batches_holds_fewer_of_them() {
         let full = WindowBounds {
@@ -2980,7 +3010,7 @@ mod tests {
     async fn the_largest_count_of_items_left_reaches_the_ledger() {
         let harness = one_replica(32_768, "batchsize_test", item_cost(8)).await;
         let send = |left| harness.queue_with_remaining(json_inputs(1), None, left);
-        let answers: Vec<_> = [Some(5), Some(900), Some(7), None]
+        let answers: Vec<_> = [Some(5), Some(900), Some(7)]
             .into_iter()
             .map(send)
             .collect();
