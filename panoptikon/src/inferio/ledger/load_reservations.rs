@@ -163,8 +163,8 @@ impl VramLedger {
             }
             let measured = remembered.flatten().into_iter().chain(from_profile).max();
             // A death verdict lapses; the strike count is kept.
-            if let Some((died_at, failures)) = state.death_verdicts.get(&key).copied() {
-                let left = self.death_verdict_lapse.saturating_sub(died_at.elapsed());
+            if let Some((until, failures)) = state.death_verdicts.get(&key).copied() {
+                let left = until.saturating_duration_since(Instant::now());
                 if !left.is_zero() {
                     return Err(OversizedLoad {
                         inference_id: inference_id.to_owned(),
@@ -381,7 +381,7 @@ impl VramLedger {
     pub(crate) fn condemn_for_test(&self, inference_id: &str, gpu: &str) {
         self.lock().death_verdicts.insert(
             (inference_id.to_owned(), gpu.to_owned()),
-            (Instant::now(), 1),
+            (Instant::now() + self.death_verdict_lapse, 1),
         );
     }
 
@@ -389,8 +389,8 @@ impl VramLedger {
     /// failures, and how many there were.
     pub fn refusal_left(&self, inference_id: &str, gpu: &str) -> Option<(Duration, u32)> {
         let key = (inference_id.to_owned(), gpu.to_owned());
-        let (at, failures) = *self.lock().death_verdicts.get(&key)?;
-        let left = self.death_verdict_lapse.checked_sub(at.elapsed())?;
+        let (until, failures) = *self.lock().death_verdicts.get(&key)?;
+        let left = until.checked_duration_since(Instant::now())?;
         Some((left, failures))
     }
 

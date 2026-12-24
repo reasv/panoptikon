@@ -1042,12 +1042,12 @@ model there.
 If another worker holds the space needed for a single item, the dispatcher
 can wait briefly without reserving more memory. It may still attempt that
 item. After six consecutive failures at the minimum batch size under device
-contention,
-the server temporarily stops trying that model on that device. The pause
-uses `load_failure_cooldown_max_secs`. Once the other workload finishes,
-that contention alone cannot leave the model marked too large. A batch
-budget estimates memory use. Driver allocations and individual inputs can
-still exceed it.
+contention, the server stops trying that model on that device for two
+seconds. Each further pause is twice as long, up to
+`load_failure_cooldown_max_secs`, until five minutes pass without one. Once
+the other workload finishes, that contention alone cannot leave the model
+marked too large. A batch budget estimates memory use. Driver allocations
+and individual inputs can still exceed it.
 
 #### Windows note: the driver's sysmem fallback
 

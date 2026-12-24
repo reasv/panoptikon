@@ -163,6 +163,11 @@ pub const CRASHES_AFTER_WORK: u32 = 10;
 /// cooldown, which is how long the verdict refuses its loads.
 pub const DEATH_VERDICT_LAPSE: Duration = Duration::from_secs(300);
 
+/// The refusal after a GPU ran out of memory at one item: another program or
+/// an idle model may give the memory back within seconds. Each further one
+/// is twice as long, until [`DEATH_VERDICT_LAPSE`] passes without any.
+pub const OOM_REFUSAL: Duration = Duration::from_secs(2);
+
 /// Wall time with no window granted that repays one level of deflation, for
 /// a replica too idle to earn clean windows.
 pub const DEFLATION_REPAY_SECS: Duration = TRIM_DEBOUNCE;
@@ -1400,6 +1405,8 @@ struct ModelCalibration {
     /// [`WorkerEntry::oom_at_floor`] after a worker death or host failure at the floor. The
     /// next replica starts from it, a clean window clears it.
     floor_strikes: u32,
+    /// Refusals of [`OOM_REFUSAL`] so far.
+    oom_refusals: u32,
     /// Fatal windows of any size since the last clean one, each within
     /// [`DEATH_VERDICT_LAPSE`] of the one before.
     consecutive_deaths: u32,
@@ -1658,9 +1665,8 @@ struct LedgerState {
     remembered_bases: HashMap<(String, String), Option<u64>>,
     /// Negotiated dtype per (model, GPU), for the next load's profile key.
     remembered_dtypes: HashMap<(String, String), String>,
-    /// Time and strike count of a temporary refusal after repeated deaths,
-    /// host allocation failures or device contention. It lasts for the
-    /// configured load cooldown ceiling or until a clean window.
+    /// End and strike count of a temporary refusal after repeated deaths,
+    /// host allocation failures or device contention. A clean window ends it.
     death_verdicts: HashMap<(String, String), (Instant, u32)>,
     /// Trims waiting for the manager to route to dispatchers.
     pending_trims: Vec<TrimRequest>,
@@ -1748,6 +1754,7 @@ impl GpuResolution {
 /// A per-GPU VRAM ledger over the probed GPU inventory.
 pub struct VramLedger {
     /// Refuse reloads after repeated fatal windows for the load cooldown ceiling.
+    /// Also the longest [`OOM_REFUSAL`].
     death_verdict_lapse: Duration,
     budgets: VramBudgets,
     /// The calibration store; `None` when none is configured.

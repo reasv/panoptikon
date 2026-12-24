@@ -1282,13 +1282,13 @@ async fn a_neighbours_persistent_claim_can_only_cause_a_temporary_refusal() {
     }
     let verdict = verdict.expect("bounded retries");
     assert_eq!(verdict.windows, 2 * OOM_WINDOWS_AT_FLOOR);
-    assert_eq!(verdict.refusal_duration, DEATH_VERDICT_LAPSE);
+    assert_eq!(verdict.refusal_duration, OOM_REFUSAL);
     drop(s);
     let load = || ledger.reserve_load("g/hungry", item_cost(4), GPU, None);
     let refusal = load().await.err().expect("temporarily refused");
     assert_eq!(refusal.failures, verdict.windows);
     assert!(refusal.to_string().contains("failed 6 times in a row"));
-    ledger.age_death_verdicts_for_test(DEATH_VERDICT_LAPSE + Duration::from_secs(1));
+    ledger.age_death_verdicts_for_test(OOM_REFUSAL);
     assert!(load().await.is_ok());
     assert!(!ledger.was_condemned("g/hungry", GPU));
 }

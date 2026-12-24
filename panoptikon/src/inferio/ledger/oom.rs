@@ -84,6 +84,7 @@ impl VramLedger {
     ///
     /// Confirmed host failures at one item also count regardless of VRAM.
     /// The refusal is always temporary: other programs may have caused it.
+    /// After a device out-of-memory it starts short ([`OOM_REFUSAL`]).
     pub(super) fn note_floor_oom_locked(
         &self,
         state: &mut LedgerState,
@@ -146,6 +147,7 @@ impl VramLedger {
                 .replace(Instant::now())
                 .is_some_and(|last| last.elapsed() >= DEATH_VERDICT_LAPSE)
             {
+                cal.oom_refusals = 0;
                 cal.consecutive_deaths = 0;
                 cal.last_death_units = None;
                 entry.oom_at_floor = 0;
@@ -179,7 +181,8 @@ impl VramLedger {
             entry.oom_at_floor = entry.oom_at_floor.saturating_add(1);
             strikes = strikes.max(entry.oom_at_floor);
             if temporary {
-                state.calibration.entry(key).or_default().floor_strikes = entry.oom_at_floor;
+                let cal = state.calibration.entry(key.clone()).or_default();
+                cal.floor_strikes = entry.oom_at_floor;
             }
         }
         let threshold = if contended {
@@ -195,10 +198,21 @@ impl VramLedger {
         let inference_id = entry.inference_id.clone();
         let gpu = entry.gpu.clone();
         let base_mb = entry.base_mb.unwrap_or(0);
-        state.death_verdicts.insert(
-            (inference_id.clone(), gpu.clone()),
-            (Instant::now(), strikes),
-        );
+        let now = Instant::now();
+        let refusal = if temporary {
+            self.death_verdict_lapse
+        } else {
+            let cal = state.calibration.entry(key.clone()).or_default();
+            let doubled = 2_u32.saturating_pow(cal.oom_refusals);
+            cal.oom_refusals = cal.oom_refusals.saturating_add(1);
+            let refusal = (OOM_REFUSAL * doubled).min(self.death_verdict_lapse);
+            cal.last_strike = Some(now + refusal);
+            refusal
+        };
+        // A longer refusal that is still running stays.
+        let running = state.death_verdicts.get(&key).map(|(until, _)| *until);
+        let until = running.map_or(now + refusal, |until| until.max(now + refusal));
+        state.death_verdicts.insert(key, (until, strikes));
         Some(UnrunnableReplica {
             windows: strikes,
             inference_id,
@@ -206,7 +220,7 @@ impl VramLedger {
             gpu,
             base_mb,
             out_of_memory: !matches!(event, FloorEvent::Death | FloorEvent::Crash),
-            refusal_duration: self.death_verdict_lapse,
+            refusal_duration: until - now,
         })
     }
 

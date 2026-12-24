@@ -1492,9 +1492,13 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   constant.
   A replica the ledger itself failed (three one-item failures or deaths, see
   above) is not loaded on that card again for the load cooldown's ceiling,
-  five minutes by default. The refusal always expires: other programs may have
-  caused the failures, and no batch can run to prove otherwise while loads are
-  refused. That death sets the model's load cooldown to the same time.
+  five minutes by default. After a device out-of-memory the refusal is only
+  2 s, as other programs may give the memory back soon. Each further one is
+  twice as long, until five minutes pass without any. A job waits out pauses
+  of up to 30 s, three for one input. The refusal always expires:
+  other programs may have caused the failures, and no batch can run to prove
+  otherwise while loads are refused. The model's load cooldown is set to the
+  same time.
   One wrinkle: `dtype` is in the profile key, but dtype negotiation
   (Package 1) resolves *during* the load — on the first-ever load of a
   model on a GPU the orchestrator cannot know which dtype's profile to

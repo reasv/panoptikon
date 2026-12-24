@@ -294,21 +294,41 @@ async fn a_mac_refuses_only_a_model_larger_than_the_machine() {
     );
 }
 
-/// A replica that cannot run one item is reloaded only after the cooldown,
-/// and then whatever the card has free: other programs may have caused it.
+/// A replica without memory for one item is reloaded after two seconds,
+/// whatever the card has free: another program may have caused it. Each
+/// further pause is twice as long, until five minutes pass without one.
 #[tokio::test]
-async fn a_condemned_replica_is_refused_for_the_cooldown_only() {
+async fn a_replica_without_memory_for_one_item_is_refused_longer_each_time() {
     let ledger = ledger(10_000, no_margin());
-    let (_handle, admission) = resident(&ledger, "g/big", 9_900, 0);
-    let verdict = oom_at_floor(&admission, u64::MAX, |_| {}).expect("condemned");
-    assert_eq!(verdict.refusal_duration, DEATH_VERDICT_LAPSE);
-    drop(admission);
-    stub_free(&ledger, GPU, 10_000, 10_000);
     let load = || ledger.reserve_load("g/big", item_cost(4), GPU, None);
-    let refusal = load().await.err().expect("temporarily refused");
-    assert_eq!(refusal.failures, OOM_WINDOWS_AT_FLOOR);
-    ledger.age_death_verdicts_for_test(DEATH_VERDICT_LAPSE);
-    assert!(load().await.is_ok());
+    for (clean_first, pause) in [(false, 2), (false, 4), (true, 8), (false, 2)] {
+        let pause = Duration::from_secs(pause);
+        let (_handle, admission) = resident(&ledger, "g/big", 9_900, 0);
+        if clean_first {
+            let token = admission.request_grant(1, None, 1, 0).expect("granted");
+            assert!(
+                token
+                    .finish(WindowOutcome::Responded { oom: None })
+                    .is_none()
+            );
+        }
+        let verdict = oom_at_floor(&admission, u64::MAX, |_| {}).expect("condemned");
+        assert_eq!(verdict.refusal_duration, pause);
+        drop(admission);
+        stub_free(&ledger, GPU, 10_000, 10_000);
+        let refusal = load().await.err().expect("temporarily refused");
+        assert_eq!(refusal.failures, OOM_WINDOWS_AT_FLOOR);
+        ledger.age_death_verdicts_for_test(pause);
+        assert!(load().await.is_ok());
+        if clean_first {
+            ledger.age_death_verdicts_for_test(DEATH_VERDICT_LAPSE);
+        }
+    }
+    // It does not shorten a longer refusal that is still running.
+    let (_handle, admission) = resident(&ledger, "g/big", 9_900, 0);
+    ledger.condemn_for_test("g/big", GPU);
+    let verdict = oom_at_floor(&admission, u64::MAX, |_| {}).expect("condemned");
+    assert!(verdict.refusal_duration > DEATH_VERDICT_LAPSE / 2);
 }
 
 /// Pre-fit, one item is priced at a lower bound, not at the whole base: a
