@@ -101,7 +101,12 @@ Installation-wide controls:
 - search embedding-cache size;
 - GPU memory kept free (`[inference_local.vram] margin`), shown only with
   local inference: Default removes the key, Custom writes it as a fraction;
-  per-GPU `margin` tables are left as written.
+  per-GPU `margin` tables are left as written;
+- folded under **Advanced**, also only with local inference: the GPU memory
+  limit (`[inference_local.vram] cap_fraction`), `max_concurrent_loads`,
+  `load_failure_cooldown_secs`, `load_failure_cooldown_max_secs` and the noise
+  allowed in speed measurements (`knee_max_bucket_dispersion`). An empty field
+  removes the key.
 
 Database controls remain on the Scan page:
 

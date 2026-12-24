@@ -314,6 +314,39 @@ function readGpuMargin() {
   if (!(percent >= 0 && percent <= 100)) throw new Error('GPU memory margin must be between 0 and 100 %.');
   return Number((percent / 100).toFixed(6));
 }
+// Label, minimum and maximum of each setting whose empty field means the default.
+const advancedSettings = {
+  max_concurrent_loads: ['Models loading at once', 1, 64],
+  load_failure_cooldown_secs: ['Pause after a failed load', 0, 86400],
+  load_failure_cooldown_max_secs: ['Longest pause', 0, 86400],
+  cap_fraction: ['GPU memory limit', 1, 100],
+  knee_max_bucket_dispersion: ['Noise allowed in speed measurements', 1, 100],
+};
+const percentSettings = ['cap_fraction', 'knee_max_bucket_dispersion'];
+const advancedInput = key => byId(key.replaceAll('_', '-'));
+function renderAdvancedSettings(fields) {
+  for (const key of Object.keys(advancedSettings)) {
+    const field = fields[key];
+    const input = advancedInput(key);
+    input.value = field ? (percentSettings.includes(key) ? Number((field.value * 100).toFixed(4)) : field.value) : '';
+    input.dataset.rendered = input.value;
+    renderSource(`${input.id}-source`, field ?? { source: { type: 'toml' } });
+  }
+}
+function readAdvancedSettings() {
+  const values = {};
+  for (const [key, [label, minimum, maximum]] of Object.entries(advancedSettings)) {
+    const input = advancedInput(key);
+    const share = percentSettings.includes(key);
+    const value = Number(input.value);
+    // An unedited field sends the value as loaded, not its rounded display.
+    if (input.value === input.dataset.rendered && !input.validity.badInput) values[key] = serverConfiguration.performance.advanced[key]?.value ?? null;
+    else if (input.value === '' && !input.validity.badInput) values[key] = null;
+    else if (input.value === '' || value < minimum || value > maximum || !(share || Number.isInteger(value))) throw new Error(`${label} must be between ${minimum} and ${maximum}, or empty.`);
+    else values[key] = share ? Number((value / 100).toFixed(6)) : value;
+  }
+  return values;
+}
 function showSetting(id) {
   if (id === 'accelerator') {
     selectTab('server');
@@ -403,6 +436,7 @@ function renderServerConfiguration(configuration) {
   byId('embedding-cache-size').value = configuration.performance.embedding_cache_size.value;
   renderSource('embedding-cache-source', configuration.performance.embedding_cache_size);
   renderGpuMemory(configuration.performance.gpu_memory);
+  renderAdvancedSettings(configuration.performance.advanced);
   byId('search-cache-size').value = configuration.search_cache.size_mb.value;
   renderSource('search-cache-size-source', configuration.search_cache.size_mb);
   byId('search-cache-enabled').checked = configuration.search_cache.policy_enabled;
@@ -466,6 +500,7 @@ function readServerConfiguration() {
       intermediate_data_budget_mb: positiveInteger('intermediate-budget', 'Intermediate-data memory', 64, 1048576),
       embedding_cache_size: positiveInteger('embedding-cache-size', 'Embedding cache size', 0, 65536),
       gpu_margin: readGpuMargin(),
+      advanced: readAdvancedSettings(),
     },
     search_cache_enabled: byId('search-cache-enabled').checked,
   };

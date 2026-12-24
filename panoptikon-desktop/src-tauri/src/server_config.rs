@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     net::{Ipv4Addr, TcpListener},
+    ops::RangeInclusive,
     path::Path,
 };
 
@@ -84,6 +85,18 @@ pub struct PerformanceConfigurationView {
     pub intermediate_data_budget_mb: ConfigField<u64>,
     pub embedding_cache_size: ConfigField<u64>,
     pub gpu_memory: GpuMemoryView,
+    pub advanced: AdvancedInferenceView,
+}
+
+/// Local-inference keys most people never set. `None` when the key is absent:
+/// the Server's default.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvancedInferenceView {
+    pub max_concurrent_loads: Option<ConfigField<u32>>,
+    pub load_failure_cooldown_secs: Option<ConfigField<u32>>,
+    pub load_failure_cooldown_max_secs: Option<ConfigField<u32>>,
+    pub cap_fraction: Option<ConfigField<f64>>,
+    pub knee_max_bucket_dispersion: Option<ConfigField<f64>>,
 }
 
 /// `[inference_local.vram] margin`: the memory kept free on each GPU on top of
@@ -134,9 +147,25 @@ pub struct PerformanceConfigurationUpdate {
     pub embedding_cache_size: u64,
     /// `None` removes the key, restoring the default reserve.
     pub gpu_margin: Option<f64>,
+    pub advanced: AdvancedInferenceUpdate,
+}
+
+/// `None` removes the key, restoring the Server's default.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AdvancedInferenceUpdate {
+    pub max_concurrent_loads: Option<u32>,
+    pub load_failure_cooldown_secs: Option<u32>,
+    pub load_failure_cooldown_max_secs: Option<u32>,
+    pub cap_fraction: Option<f64>,
+    pub knee_max_bucket_dispersion: Option<f64>,
 }
 
 const GPU_MARGIN_PATH: [&str; 3] = ["inference_local", "vram", "margin"];
+const GPU_CAP_PATH: [&str; 3] = ["inference_local", "vram", "cap_fraction"];
+const NOISE_PATH: [&str; 3] = ["inference_local", "vram", "knee_max_bucket_dispersion"];
+const MAX_LOADS_PATH: [&str; 2] = ["inference_local", "max_concurrent_loads"];
+const COOLDOWN_PATH: [&str; 2] = ["inference_local", "load_failure_cooldown_secs"];
+const COOLDOWN_MAX_PATH: [&str; 2] = ["inference_local", "load_failure_cooldown_max_secs"];
 const ACCELERATOR_PATH: [&str; 3] = ["inference_local", "python_env", "accelerator"];
 const GFX_OVERRIDE_VARIABLE: &str = "HSA_OVERRIDE_GFX_VERSION";
 const ACCELERATORS: [&str; 5] = ["auto", "cpu", "cuda", "rocm", "mps"];
@@ -274,36 +303,67 @@ pub fn save(
             &mut env_updates,
         )?;
     }
-    let margin = current.performance.gpu_memory.margin.as_ref();
-    match update.performance.gpu_margin {
-        Some(value) if margin.map(|field| field.value) != Some(value) => {
-            if !(0.0..=1.0).contains(&value) {
-                bail!("the GPU memory margin must be between 0 and 100 %");
-            }
-            set_env_aware(
-                &mut after,
-                &GPU_MARGIN_PATH,
-                toml::Value::Float(value),
-                value.to_string(),
-                &mut env_updates,
-            )?;
-        }
-        None if margin.is_some() => {
-            if let Some(ConfigFieldSource::Environment { variable }) =
-                margin.map(|field| &field.source)
-            {
-                bail!("the GPU memory margin is set by {variable} in .env; edit it there");
-            }
-            if let Some(vram) = after
-                .get_mut("inference_local")
-                .and_then(|local| local.get_mut("vram"))
-                .and_then(toml::Value::as_table_mut)
-            {
-                vram.remove("margin");
-            }
-        }
-        _ => {}
-    }
+    let (now, new) = (&current.performance, &update.performance);
+    let env = &mut env_updates;
+    let margin = &now.gpu_memory.margin;
+    set_optional(
+        &mut after,
+        &GPU_MARGIN_PATH,
+        margin,
+        new.gpu_margin,
+        0.0..=1.0,
+        env,
+    )?;
+    let (now, new) = (&now.advanced, &new.advanced);
+    let (loads, cap) = (&now.max_concurrent_loads, &now.cap_fraction);
+    set_optional(
+        &mut after,
+        &MAX_LOADS_PATH,
+        loads,
+        new.max_concurrent_loads,
+        1..=64,
+        env,
+    )?;
+    set_optional(
+        &mut after,
+        &GPU_CAP_PATH,
+        cap,
+        new.cap_fraction,
+        0.01..=1.0,
+        env,
+    )?;
+    set_optional(
+        &mut after,
+        &NOISE_PATH,
+        &now.knee_max_bucket_dispersion,
+        new.knee_max_bucket_dispersion,
+        0.01..=1.0,
+        env,
+    )?;
+    let (first, last) = (
+        &now.load_failure_cooldown_secs,
+        &now.load_failure_cooldown_max_secs,
+    );
+    let (new_first, new_last) = (
+        new.load_failure_cooldown_secs,
+        new.load_failure_cooldown_max_secs,
+    );
+    set_optional(
+        &mut after,
+        &COOLDOWN_PATH,
+        first,
+        new_first,
+        0..=86_400,
+        env,
+    )?;
+    set_optional(
+        &mut after,
+        &COOLDOWN_MAX_PATH,
+        last,
+        new_last,
+        0..=86_400,
+        env,
+    )?;
     let lan_changed = match current.lan.mode {
         LanMode::Disabled => update.lan.enabled,
         LanMode::Managed => {
@@ -498,9 +558,7 @@ fn view_from_value(
                 environment,
             )
             .is_ok_and(|field| field.value),
-            margin: lookup(value, &GPU_MARGIN_PATH)
-                .map(|_| resolved_field(value, &GPU_MARGIN_PATH, 0.0, environment))
-                .transpose()?,
+            margin: optional_field(value, &GPU_MARGIN_PATH, environment)?,
             flat_default: cfg!(windows) || Path::new("/dev/dxg").exists(),
             custom_gpus: lookup(value, &["inference_local", "vram", "gpu"])
                 .and_then(toml::Value::as_table)
@@ -509,6 +567,13 @@ fn view_from_value(
                         .filter(|gpu| gpu.get("margin").is_some())
                         .count()
                 }),
+        },
+        advanced: AdvancedInferenceView {
+            max_concurrent_loads: optional_field(value, &MAX_LOADS_PATH, environment)?,
+            load_failure_cooldown_secs: optional_field(value, &COOLDOWN_PATH, environment)?,
+            load_failure_cooldown_max_secs: optional_field(value, &COOLDOWN_MAX_PATH, environment)?,
+            cap_fraction: optional_field(value, &GPU_CAP_PATH, environment)?,
+            knee_max_bucket_dispersion: optional_field(value, &NOISE_PATH, environment)?,
         },
     };
     let search_cache = SearchCacheConfigurationView {
@@ -1134,6 +1199,61 @@ fn set_env_aware(
     insert_path(root, path, literal)
 }
 
+/// Writes a key that is absent by default, or removes it when `new` is `None`.
+/// A value the user did not change is left as written, even out of range.
+fn set_optional<T>(
+    root: &mut toml::Value,
+    path: &[&str],
+    now: &Option<ConfigField<T>>,
+    new: Option<T>,
+    allowed: RangeInclusive<T>,
+    env_updates: &mut BTreeMap<String, String>,
+) -> Result<()>
+where
+    T: Copy + PartialOrd + std::fmt::Display + Into<toml::Value>,
+{
+    let (key, parents) = path.split_last().context("empty configuration path")?;
+    match (now, new) {
+        (now, Some(value)) if now.as_ref().map(|field| field.value) != Some(value) => {
+            if !allowed.contains(&value) {
+                bail!(
+                    "{key} must be between {} and {}",
+                    allowed.start(),
+                    allowed.end()
+                );
+            }
+            set_env_aware(root, path, value.into(), value.to_string(), env_updates)?;
+        }
+        (Some(field), None) => {
+            if let ConfigFieldSource::Environment { variable } = &field.source {
+                bail!("{key} is set by {variable} in .env; edit it there");
+            }
+            let parent = parents
+                .iter()
+                .try_fold(root, |table, key| table.get_mut(key));
+            if let Some(table) = parent.and_then(toml::Value::as_table_mut) {
+                table.remove(*key);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn optional_field<T>(
+    root: &toml::Value,
+    path: &[&str],
+    environment: &BTreeMap<String, String>,
+) -> Result<Option<ConfigField<T>>>
+where
+    T: Clone + Default + std::str::FromStr + serde::de::DeserializeOwned,
+    T::Err: std::fmt::Display,
+{
+    lookup(root, path)
+        .map(|_| resolved_field(root, path, T::default(), environment))
+        .transpose()
+}
+
 fn resolved_field<T>(
     root: &toml::Value,
     path: &[&str],
@@ -1333,9 +1453,26 @@ mod tests {
                     .margin
                     .as_ref()
                     .map(|field| field.value),
+                advanced: AdvancedInferenceUpdate {
+                    max_concurrent_loads: value(&current.performance.advanced.max_concurrent_loads),
+                    load_failure_cooldown_secs: value(
+                        &current.performance.advanced.load_failure_cooldown_secs,
+                    ),
+                    load_failure_cooldown_max_secs: value(
+                        &current.performance.advanced.load_failure_cooldown_max_secs,
+                    ),
+                    cap_fraction: value(&current.performance.advanced.cap_fraction),
+                    knee_max_bucket_dispersion: value(
+                        &current.performance.advanced.knee_max_bucket_dispersion,
+                    ),
+                },
             },
             search_cache_enabled: current.search_cache.policy_enabled,
         }
+    }
+
+    fn value<T: Copy>(field: &Option<ConfigField<T>>) -> Option<T> {
+        field.as_ref().map(|field| field.value)
     }
 
     #[test]
@@ -1405,7 +1542,55 @@ mod tests {
         let mut update = unchanged_update(&saved);
         update.performance.gpu_margin = Some(1.5);
         let error = save(root.path(), &config, Some(6342), &update).unwrap_err();
-        assert!(error.to_string().contains("between 0 and 100"), "{error}");
+        assert!(error.to_string().contains("between 0 and 1"), "{error}");
+    }
+
+    #[test]
+    fn advanced_inference_settings_round_trip_and_an_empty_one_removes_its_key() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        fs::write(&config, fixture()).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert!(current.performance.advanced.cap_fraction.is_none());
+
+        let mut update = unchanged_update(&current);
+        update.performance.advanced = AdvancedInferenceUpdate {
+            max_concurrent_loads: Some(2),
+            load_failure_cooldown_secs: Some(0),
+            load_failure_cooldown_max_secs: Some(60),
+            cap_fraction: Some(0.8),
+            knee_max_bucket_dispersion: Some(0.3),
+        };
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        for (path, value) in [
+            (&MAX_LOADS_PATH[..], toml::Value::Integer(2)),
+            (&COOLDOWN_PATH, toml::Value::Integer(0)),
+            (&COOLDOWN_MAX_PATH, toml::Value::Integer(60)),
+            (&GPU_CAP_PATH, toml::Value::Float(0.8)),
+            (&NOISE_PATH, toml::Value::Float(0.3)),
+        ] {
+            assert_eq!(lookup(&parsed, path), Some(&value), "{path:?}");
+        }
+
+        let mut update = unchanged_update(&saved);
+        update.performance.advanced.cap_fraction = Some(0.0);
+        assert!(save(root.path(), &config, Some(6342), &update).is_err());
+        update.performance.advanced = AdvancedInferenceUpdate {
+            max_concurrent_loads: Some(2),
+            ..Default::default()
+        };
+        save(root.path(), &config, Some(6342), &update).unwrap();
+        let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        assert!(lookup(&parsed, &MAX_LOADS_PATH).is_some(), "it stays");
+        for path in [
+            &COOLDOWN_PATH[..],
+            &COOLDOWN_MAX_PATH,
+            &GPU_CAP_PATH,
+            &NOISE_PATH,
+        ] {
+            assert!(lookup(&parsed, path).is_none(), "{path:?}");
+        }
     }
 
     /// The GPU memory view counts only the GPU tables that set their own
@@ -1568,6 +1753,7 @@ mod tests {
                 intermediate_data_budget_mb: 512,
                 embedding_cache_size: 8,
                 gpu_margin: None,
+                advanced: AdvancedInferenceUpdate::default(),
             },
             search_cache_enabled: true,
         };
@@ -1611,6 +1797,7 @@ mod tests {
                     .margin
                     .as_ref()
                     .map(|field| field.value),
+                advanced: AdvancedInferenceUpdate::default(),
             },
             search_cache_enabled: current.search_cache.policy_enabled,
         };
