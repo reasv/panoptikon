@@ -62,6 +62,10 @@ const INDEX_ALEMBIC_HEAD: &str = "b2c3d4e5f6a7";
 const STORAGE_ALEMBIC_HEAD: &str = "31adcda83d69";
 const USER_DATA_ALEMBIC_HEAD: &str = "31adcda83d69";
 
+/// Migrations that add only tables, columns, and indexes on those new tables,
+/// so the statistics of all older tables stay as good as they were.
+const NO_ANALYZE: [i64; 3] = [20260903120000, 20260904120000, 20261223120000];
+
 #[derive(Debug)]
 pub(crate) struct DbPaths {
     pub index_db: String,
@@ -307,7 +311,7 @@ async fn migrate_file(
     reconcile_recorded_checksums(&mut conn, migrator)
         .await
         .context("failed to reconcile checksums")?;
-    let applied_before = applied_migration_count(&mut conn).await?;
+    let pending = pending_migrations(&mut conn, migrator).await?;
     migrator
         .run(&mut conn)
         .await
@@ -316,7 +320,7 @@ async fn migrate_file(
         stamp_alembic_head(&mut conn, expected_alembic_head)
             .await
             .context("failed to stamp the alembic head")?;
-    } else if applied_migration_count(&mut conn).await? > applied_before {
+    } else if pending.iter().any(|version| !NO_ANALYZE.contains(version)) {
         // A migration ran against existing data. If it created an index,
         // sqlite_stat1 now describes every index EXCEPT the new one, and a
         // planner working from such lopsided stats can pick catastrophic
@@ -327,7 +331,7 @@ async fn migrate_file(
         // post-job ANALYZE, so every search in between would hit the bad
         // plan. A full ANALYZE here closes that window for any
         // index-adding migration; it runs once per upgrade (~8s on a 10GB
-        // index), not per boot.
+        // index, 20s per GB with many tags), not per boot.
         tracing::info!(
             db = %path.display(),
             "migrations applied; running ANALYZE to refresh planner statistics"
@@ -584,15 +588,17 @@ async fn reconcile_recorded_checksums(
     Ok(())
 }
 
-async fn applied_migration_count(conn: &mut SqliteConnection) -> Result<i64> {
-    if !table_exists(conn, "_sqlx_migrations").await? {
-        return Ok(0);
+/// The versions `migrator` has yet to apply to this database.
+async fn pending_migrations(conn: &mut SqliteConnection, migrator: &Migrator) -> Result<Vec<i64>> {
+    let mut pending: Vec<i64> = migrator.iter().map(|migration| migration.version).collect();
+    if table_exists(conn, "_sqlx_migrations").await? {
+        let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+            .fetch_all(conn)
+            .await
+            .context("failed to read applied migrations")?;
+        pending.retain(|version| !applied.contains(version));
     }
-    let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
-        .fetch_one(conn)
-        .await
-        .context("failed to count applied migrations")?;
-    Ok(row.0)
+    Ok(pending)
 }
 
 async fn table_exists(conn: &mut SqliteConnection, table_name: &str) -> Result<bool> {
@@ -1224,27 +1230,31 @@ mod tests {
             "migration on existing data must ANALYZE the new index, got {analyzed:?}"
         );
 
-        // With nothing pending, migrate_path must not ANALYZE again.
+        // Neither with nothing pending nor with a migration that leaves the
+        // older tables alone may migrate_path ANALYZE again.
         sqlx::query("DELETE FROM sqlite_stat1")
             .execute(&mut conn)
             .await
             .unwrap();
         conn.close().await.unwrap();
-        migrate_path(
-            &path,
-            &migrator_of(vec![create_table, create_index]),
-            "unused",
-            DbKind::Other,
-        )
-        .await
-        .unwrap();
-        let mut conn = connect(&path).await;
-        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sqlite_stat1")
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(count.0, 0, "no pending migrations must mean no ANALYZE");
-        conn.close().await.unwrap();
+        let new_table = migration(NO_ANALYZE[0], "CREATE TABLE more (id INTEGER PRIMARY KEY)");
+        for migrations in [
+            vec![create_table.clone(), create_index.clone()],
+            vec![create_table, create_index, new_table],
+        ] {
+            let applied = migrations.len() as i64;
+            migrate_path(&path, &migrator_of(migrations), "unused", DbKind::Other)
+                .await
+                .unwrap();
+            assert_eq!(sqlx_migration_count(&path).await, applied);
+            let mut conn = connect(&path).await;
+            let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sqlite_stat1")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(count.0, 0, "ANALYZE ran");
+            conn.close().await.unwrap();
+        }
     }
 
     // A fresh file gets the real schema from init.sql, including the
