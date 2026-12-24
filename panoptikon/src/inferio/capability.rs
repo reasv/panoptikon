@@ -12,7 +12,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -198,52 +199,98 @@ pub(super) fn find_nvidia_smi() -> Option<PathBuf> {
 /// Poll interval while waiting for the probe child.
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// Run to completion or give up after `timeout`, killing the child's whole
-/// process group (a wrapper script's children hold the pipes too). Output is
-/// drained on two threads so a full pipe cannot deadlock the wait; on
-/// timeout they are not joined, so an escaped descendant cannot block us.
-pub(super) fn output_with_timeout(
-    mut cmd: Command,
-    timeout: Duration,
-) -> Option<std::process::Output> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Own process group (console-signal group on Windows), for the kill below.
-    crate::process_tree::detach_from_console(&mut cmd);
-    let mut child = cmd.spawn().ok()?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            // Unwaitable is as good as gone; fall through to the kill.
-            Err(_) => break None,
-        }
-        if Instant::now() >= deadline {
-            break None;
-        }
-        std::thread::sleep(PROBE_POLL_INTERVAL);
-    };
-    let Some(status) = status else {
-        // Group, then the child, then reap it.
-        crate::process_tree::kill_process_group_pid(Some(child.id()));
-        let _ = child.kill();
-        let _ = child.wait();
-        drop((stdout, stderr));
-        return None;
-    };
-    Some(std::process::Output {
-        status,
-        stdout: drained(stdout),
-        stderr: drained(stderr),
-    })
+/// How long a probe that timed out is not repeated: callers wait for it.
+const PROBE_RETRY_AFTER: Duration = Duration::from_secs(180);
+
+/// A timed-out probe child and the threads draining its pipes.
+struct TimedOut {
+    retry_at: Instant,
+    child: Child,
+    drains: [JoinHandle<Vec<u8>>; 2],
 }
 
-/// Read one of the child's pipes to EOF on its own thread. A missing pipe or
-/// a failed read yields empty output.
+impl TimedOut {
+    /// Whether the child (reaped here) or a holder of its pipes still lives.
+    fn lingers(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None)) || !self.drains.iter().all(|d| d.is_finished())
+    }
+}
+
+/// Runs a command with a time limit. After a time-out it answers `None` at once
+/// for [`PROBE_RETRY_AFTER`], and until the old run is gone, so none pile up.
+pub(super) struct TimedProbe(Mutex<Vec<TimedOut>>);
+
+/// The one for `nvidia-smi`.
+pub(super) static NVIDIA_SMI: TimedProbe = TimedProbe::new();
+
+impl TimedProbe {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// Run to completion, or kill the child's whole process group after
+    /// `timeout` and return, even if something survives and holds the pipes.
+    pub(super) fn output(
+        &self,
+        mut cmd: Command,
+        timeout: Duration,
+    ) -> Option<std::process::Output> {
+        let timed_out = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut old = timed_out();
+            old.retain_mut(|run| run.lingers() || Instant::now() < run.retry_at);
+            if !old.is_empty() {
+                return None;
+            }
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Own process group (console-signal group on Windows), for the kill below.
+        crate::process_tree::detach_from_console(&mut cmd);
+        let mut child = cmd.spawn().ok()?;
+        let drains = [drain(child.stdout.take()), drain(child.stderr.take())];
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            // Reaped only once its pipes are closed: the kill below may
+            // signal the group of an unreaped child only.
+            if drains.iter().all(|drain| drain.is_finished()) {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let [stdout, stderr] = drains.map(drained);
+                        return Some(std::process::Output {
+                            status,
+                            stdout,
+                            stderr,
+                        });
+                    }
+                    Ok(None) => {}
+                    // Unwaitable is as good as gone.
+                    Err(_) => break,
+                }
+            }
+            std::thread::sleep(PROBE_POLL_INTERVAL);
+        }
+        // Group, then the child.
+        crate::process_tree::kill_process_group_pid(Some(child.id()));
+        let _ = child.kill();
+        tracing::warn!(
+            command = ?cmd.get_program(),
+            timeout_secs = timeout.as_secs(),
+            retry_after_secs = PROBE_RETRY_AFTER.as_secs(),
+            "the probe command did not answer in time; it is not run again for now"
+        );
+        timed_out().push(TimedOut {
+            retry_at: Instant::now() + PROBE_RETRY_AFTER,
+            child,
+            drains,
+        });
+        None
+    }
+}
+
+/// Read one of the child's pipes to EOF on its own thread, so a full pipe
+/// cannot block the child. A missing pipe or a failed read yields empty output.
 fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -271,7 +318,9 @@ mod tests {
     fn a_probe_that_answers_returns_its_output() {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("printf out; printf err >&2");
-        let output = output_with_timeout(cmd, Duration::from_secs(5)).expect("the probe answered");
+        let output = TimedProbe::new()
+            .output(cmd, Duration::from_secs(5))
+            .expect("the probe answered");
         assert!(output.status.success());
         assert_eq!(output.stdout, b"out");
         assert_eq!(output.stderr, b"err");
@@ -308,7 +357,9 @@ mod tests {
 
         let started = Instant::now();
         assert!(
-            output_with_timeout(cmd, Duration::from_millis(200)).is_none(),
+            TimedProbe::new()
+                .output(cmd, Duration::from_millis(200))
+                .is_none(),
             "the probe did not answer within its timeout"
         );
         assert!(
@@ -325,6 +376,29 @@ mod tests {
             marker.display()
         );
         let _ = std::fs::remove_file(&marker);
+    }
+
+    /// `setsid` escapes the kill and holds the pipes, as a process stuck in
+    /// the driver does. It costs one time limit, not one per call, and no
+    /// second process joins it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stuck_probe_is_neither_waited_for_nor_repeated() {
+        let probe = TimedProbe::new();
+        let run = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            probe.output(cmd, Duration::from_millis(200))
+        };
+        let started = Instant::now();
+        assert!(run("setsid sleep 3").is_none());
+        assert!(run("echo out").is_none(), "the retry time is not over");
+        let retry_now = || probe.0.lock().unwrap()[0].retry_at = Instant::now();
+        retry_now();
+        assert!(run("echo out").is_none(), "the stuck process still lives");
+        assert!(started.elapsed() < Duration::from_secs(2), "nobody waited");
+        std::thread::sleep(Duration::from_secs(4).saturating_sub(started.elapsed()));
+        assert_eq!(run("echo out").expect("it runs again").stdout, b"out\n");
     }
 
     #[test]

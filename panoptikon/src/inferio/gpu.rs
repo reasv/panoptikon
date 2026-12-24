@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::capability::{HostComputeCaps, find_nvidia_smi, output_with_timeout, parse_compute_cap};
+use super::capability::{HostComputeCaps, NVIDIA_SMI, find_nvidia_smi, parse_compute_cap};
 use super::cpu;
 use super::mps;
 use super::rocm;
@@ -315,7 +315,7 @@ fn query_driver_models() -> Option<String> {
         "--query-gpu=uuid,driver_model.current",
         "--format=csv,noheader",
     ]);
-    let output = output_with_timeout(cmd, Duration::from_secs(5))?;
+    let output = NVIDIA_SMI.output(cmd, Duration::from_secs(5))?;
     output
         .status
         .success()
@@ -547,7 +547,7 @@ fn query(accelerator: Accelerator) -> Option<String> {
         "--query-gpu=index,uuid,name,memory.total,compute_cap",
         "--format=csv,noheader,nounits",
     ]);
-    let Some(output) = output_with_timeout(cmd, Duration::from_secs(5)) else {
+    let Some(output) = NVIDIA_SMI.output(cmd, Duration::from_secs(5)) else {
         tracing::warn!(
             "nvidia-smi GPU probe failed or timed out; workers will not be \
              pinned to a specific GPU, batch sizes will not be calibrated \
@@ -664,7 +664,7 @@ fn query_memory_nvidia_smi() -> Option<Vec<GpuMemory>> {
         "--query-gpu=uuid,memory.total,memory.free",
         "--format=csv,noheader,nounits",
     ]);
-    let output = output_with_timeout(cmd, Duration::from_secs(5))?;
+    let output = NVIDIA_SMI.output(cmd, Duration::from_secs(5))?;
     if !output.status.success() {
         return None;
     }
