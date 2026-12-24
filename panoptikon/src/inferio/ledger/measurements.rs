@@ -901,16 +901,16 @@ impl VramLedger {
         // measure a second size. The high-water ring can never correct
         // itself then. Relearn only on a device-priced floor, before any
         // wider measurement here, when repeated positive measurements
-        // contradict the entire stored ring by at least fourfold.
+        // contradict the entire stored ring by at least fourfold. A new
+        // process gets there with one or two items a batch, so an item cap
+        // or a short queue does not matter: `squeezed` says the price cut it.
         if gpu != cpu::DEVICE_KEY
             && !pressure
             && !negative
             && !window_failed
             && !saw_oom
             && host_oom_items.is_none()
-            && !item_capped
             && !ram_bound
-            && !queue_bound
             && window.is_some_and(|grant| {
                 grant.unit_budget == 1 && grant.room_bound && grant.squeezed && grant.room > 0
             })

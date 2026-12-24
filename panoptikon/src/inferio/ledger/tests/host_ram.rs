@@ -2255,6 +2255,44 @@ fn start_up_memory_does_not_hold_a_small_host_at_one_unit() {
     assert!(startup.ram_ceiling_binding);
 }
 
+/// A stored fixed price above the card's room lets a new process run one item
+/// at a time, still inside its item cap. What those items take corrects it.
+#[test]
+fn a_stored_price_far_too_high_is_corrected_inside_the_item_cap() {
+    let sample = |units| FitSample {
+        units,
+        delta_mb: 30_000 + 10 * units,
+    };
+    let profiles = Arc::new(FakeProfiles {
+        seed: Some(ProfileSeed {
+            ring: [1, 2, 4].map(sample).to_vec(),
+            ..seeded_anchor(128, true)
+        }),
+        ..FakeProfiles::default()
+    });
+    let ledger = host_with_cards(&[GPU], 36_000, Some(profiles), CPU_RAM_MB);
+    cpu_free_to_book(&ledger, 40_000);
+    let (handle, admission) = cold_gpu_replica(&ledger, "g/stale", GPU, item_cost(64));
+    push_memory(&handle, 25_000, 0);
+    let budgets: Vec<u64> = (0..6)
+        .map(|_| {
+            let items = admission.window_item_bound().min(12);
+            let token = admission
+                .request_grant(items as u64, None, 1, 0)
+                .expect("granted");
+            let budget = token.grant().unit_budget;
+            let grown = RSS_AT_LOAD_MB + RAM_PER_UNIT_MB * budget;
+            let batch = ram_batch(budget, grown, RSS_AT_LOAD_MB);
+            let batches = vec![batch; items / budget as usize];
+            handle.lock().unwrap().record_measurements(batches);
+            token.finish(WindowOutcome::Responded { oom: None });
+            budget
+        })
+        .collect();
+    assert_eq!(budgets[..2], [1, 1]);
+    assert!(budgets[5] > 1, "{budgets:?}");
+}
+
 /// On a small host a short window does not double the item cap, and a run
 /// of them does not end it while the cost is unknown: no window adds more
 /// than the RAM left after start-up.
