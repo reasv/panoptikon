@@ -286,9 +286,10 @@ impl VramLedger {
         )))
     }
 
-    /// A numeric CUDA mask hides the device key until the worker reports
-    /// its UUID. Host RAM is shared, so the largest estimate across possible
-    /// destinations can be reserved without guessing a VRAM placement.
+    /// A numeric CUDA mask, or cards that differ, hide the device key until
+    /// the worker reports its UUID. Host RAM is shared, so the largest
+    /// estimate across possible destinations can be reserved without guessing
+    /// a VRAM placement.
     pub fn reserve_masked_load(
         self: &Arc<Self>,
         inference_id: &str,

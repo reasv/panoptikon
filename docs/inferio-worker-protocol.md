@@ -1957,7 +1957,8 @@ The orchestrator sets for every worker:
 - One device-visibility variable, when device pinning is active (absent =
   default). Which one, and in what vocabulary, is decided by the resolved
   accelerator (docs/rocm-batch-calibration-parity.md, D2):
-  - `CUDA_VISIBLE_DEVICES` — CUDA hosts. Normally a `GPU-…` GPU UUID; an
+  - `CUDA_VISIBLE_DEVICES` — CUDA hosts. Normally a `GPU-…` GPU UUID, but
+    `0`, CUDA's own first device, on a host with different cards; an
     unresolvable registry pin passes through as written.
   - `HIP_VISIBLE_DEVICES` — ROCm hosts, always **a device index or a comma
     list of indices** (HIP reads nothing else). A device key resolves to its

@@ -45,9 +45,10 @@
 //! - neither -> 1 replica, no pin (today's behavior);
 //! - mismatched lengths or invalid values -> registry load error naming the id.
 //!
-//! A `devices` index is a row of the GPU inventory, not a runtime index: on
-//! CUDA a position in nvidia-smi order, on ROCm in the openable KFD-node
-//! order that HIP enumerates. `gpu.rs` resolves it to the backend's pin form
+//! A `devices` index is a row of the GPU inventory: on CUDA a position in
+//! nvidia-smi order, on ROCm in the openable KFD-node order that HIP
+//! enumerates. On a host with different NVIDIA cards, or under an index mask,
+//! it is CUDA's own number. `gpu.rs` resolves it to the backend's pin form
 //! (see docs/batch-calibration-design.md, "Every worker is pinned to exactly
 //! one GPU").
 //!

@@ -245,12 +245,9 @@ Linux only:
    marketing-name join can be added later as display-only metadata; it
    must never become the key.
 7. `compute_cap` stays `None` (HIP has no analogue; the per-row Option
-   already tolerates it). Default placement's capability ranking
-   tie-breaks by **VRAM total descending, then lowest index** (review
-   F8): on an all-`None` ROCm host this stops a first-enumerated iGPU
-   from out-ranking the dGPU, and on CUDA it only reorders equal-cap
-   unequal-VRAM hosts, where the bigger GPU is the strictly better
-   default.
+   already tolerates it). Default placement ranks by **VRAM total
+   descending, then lowest index** (review F8), which stops a
+   first-enumerated iGPU from out-ranking the dGPU.
 
 **Ambient visibility handling (review F3):** stricter than the CUDA rule.
 If *any* of `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
@@ -829,15 +826,11 @@ operator debugging a CUDA host deserves the honest list rather than having to
 diff it out of the branch. None is a regression; several are fixes; two are
 behaviour changes worth knowing about.
 
-1. **Default placement can move on equal-capability, unequal-VRAM hosts.**
-   The capability tie-break gained a VRAM-descending rung before the
-   lowest-index one (D1.7), because an all-`None`-capability ROCm host would
-   otherwise let a first-enumerated iGPU out-rank the dGPU behind it. On CUDA
-   it only reorders GPUs of *equal* compute capability and different size,
-   where the bigger GPU is the strictly better default — but it does mean
-   an unpinned model on such a host relocates to the other card and
-   re-measures its base there on the next load. A placement change, not a
-   key-derivation change: nothing keyed by GPU identity is invalidated.
+1. **Default placement ranks by VRAM on ROCm only.** The largest GPU comes
+   before the lowest index (D1.7), so that a first-enumerated iGPU does not
+   out-rank the dGPU behind it. On CUDA the default is CUDA's own first
+   device; see docs/batch-calibration-design.md, "Every worker is pinned to
+   exactly one GPU".
 2. **A new CUDA admission path, live today.** The single-GPU fallback
    (D3) admits a worker that reported *no* UUID and *no* matchable address on
    a host with exactly one GPU, gated by the total-VRAM check. On CUDA that

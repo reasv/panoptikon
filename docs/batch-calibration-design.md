@@ -653,13 +653,14 @@ index form instead — `HIP_VISIBLE_DEVICES=<row index>`, where the row order
 is the openable KFD nodes' order, i.e. what ROCr enumerates; HIP accepts no
 UUIDs, so no index→UUID mapping exists or is needed, and the row order is
 cross-checked at registration.
-See `docs/rocm-batch-calibration-parity.md` D2.) Default placement is the
-**highest-compute-capability GPU** (ties broken by VRAM total descending,
-then the lowest index — an all-unknown-capability ROCm host would otherwise
-let a first-enumerated small GPU outrank the big one), which is rough parity with
-what an unpinned worker got before: torch's default device order is
-`FASTEST_FIRST`, so "no pin, impls run on `devices[0]`" already meant the
-fastest GPU rather than the first one on the bus. Headroom-based
+See `docs/rocm-batch-calibration-parity.md` D2.) Default placement on CUDA is
+**CUDA's own first device**, the card an unpinned worker got before. If all
+visible cards are the same model, that is the lowest index. A UUID list in
+`CUDA_VISIBLE_DEVICES` names it: the first entry. How CUDA orders different
+cards is known only to CUDA (`FASTEST_FIRST` is an unpublished heuristic, and
+`CUDA_DEVICE_ORDER` can change it), so there the pin is `0`, and the ledger
+learns the card from the first load report, as under an index mask (below).
+On ROCm it is the GPU with the most VRAM, then the lowest index. Headroom-based
 placement across cards is a natural later upgrade once ledgers exist, not
 v1. The impl-side multi-device path
 (`get_device()` returning several devices) drops out of the supported
@@ -677,7 +678,9 @@ load report names by `gpu_uuid`, which is the index→GPU mapping only the
 worker can make. A mask that *resolved* adopts nothing — including a UUID mask
 that matched no row at all, where the operator excluded every card. The mapping
 is the same move the ledger already makes for a unified-memory host's total.
-So an index mask costs admission until the first load report on each card, not for the life of the process. A worker whose GPU
+So an index mask costs admission until the first load report on each card, not for the life of the process.
+Different cards without a mask take the same path. A number in a registry
+`devices` entry is then CUDA's too, and passes through as written. A worker whose GPU
 is in no row at all — a MIG instance, another driver's card — is still
 dispatched unpriced, and says so once per reported GPU at WARN with the
 remedy.
@@ -3228,8 +3231,8 @@ script, not a subsystem.
   the non-local-profile confirmation sample count, and the
   extrapolation-ratchet factor (default 2×).
 - Placement policy on multi-GPU hosts: v1 pins every worker but keeps
-  today's placement (the fastest GPU by compute capability, or the
-  registry's explicit `devices` pins). Headroom-based placement — put the next load on the
+  today's placement (CUDA's first device, or the registry's explicit
+  `devices` pins). Headroom-based placement — put the next load on the
   card whose ledger has the most room — is the natural follow-up once
   ledgers exist.
 - ROCm: **resolved** — see `docs/rocm-batch-calibration-parity.md`
@@ -3247,12 +3250,8 @@ script, not a subsystem.
   still owed.
 
   **It was not free on CUDA**, and the full accounting is in that document's
-  "What this changed on CUDA hosts". The two an operator can *observe*: the
-  capability tie-break gained a VRAM-descending rung, so default placement
-  moves on an equal-capability, unequal-VRAM host (the unpinned model
-  relocates to the bigger GPU and re-measures its base there — a placement
-  change, not a change to how anything is keyed); and the registration
-  single-GPU fallback is a **new admission path live on CUDA today**,
+  "What this changed on CUDA hosts". The one an operator can *observe*: the
+  registration single-GPU fallback is a **new admission path live on CUDA today**,
   admitting the shipped torch-2.7.1 worker that reports a total but no
   address, gated by the total-VRAM check. The rest are fixes (load
   reservations no longer miss on abbreviated-UUID pins; a resolved pin is

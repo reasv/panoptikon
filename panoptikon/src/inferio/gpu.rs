@@ -121,12 +121,6 @@ impl GpuInfo {
         self.vram_carveout_mb.unwrap_or(self.total_mb)
     }
 
-    /// `major * 10 + minor`, or `None` when unknown (never 0, so unknown is
-    /// unranked rather than slowest).
-    fn cap_tenths(&self) -> Option<u32> {
-        parse_compute_cap(self.compute_cap.as_deref()?).map(|(major, minor)| major * 10 + minor)
-    }
-
     /// Architecture, the calibration profile key: `sm_<major><minor>` on CUDA,
     /// `gfx…` on ROCm and `apple-m<n>` on Metal. Unknown architectures
     /// and the CPU device wait for the first load report.
@@ -156,9 +150,9 @@ impl GpuInfo {
 #[derive(Debug, Clone, Default)]
 pub struct GpuInventory {
     gpus: Option<Arc<[GpuInfo]>>,
-    /// The rows nvidia-smi reported when an ambient mask we cannot map left
-    /// `gpus` unknown. The ledger admits one only when a worker's load report
-    /// names its UUID.
+    /// The rows nvidia-smi reported when we cannot tell which one CUDA puts
+    /// first (index masks, different cards), which leaves `gpus` unknown. The
+    /// ledger admits one only when a worker's load report names its UUID.
     adoptable: Option<Arc<[GpuInfo]>>,
     /// Adoptable rows the ledger has admitted, shared by every clone.
     adopted: Arc<Mutex<Vec<GpuInfo>>>,
@@ -179,6 +173,8 @@ enum MemoryBackend {
     NvidiaSmi {
         /// The GPUs (by UUID) that move memory to system RAM when full.
         spilling: Arc<[String]>,
+        /// Different cards and no mask: only CUDA knows which is its first.
+        cuda_picks: bool,
     },
     RocmSysfs {
         /// The PCI device root the probe read, reused by the refresh.
@@ -201,6 +197,7 @@ impl Default for MemoryBackend {
     fn default() -> Self {
         Self::NvidiaSmi {
             spilling: Arc::default(),
+            cuda_picks: false,
         }
     }
 }
@@ -735,7 +732,10 @@ fn build(stdout: Option<&str>, visible: Option<&str>) -> HostGpus {
                     gpus: None,
                     adoptable: Some(reported.into()),
                     adopted: Arc::default(),
-                    backend: MemoryBackend::default(),
+                    backend: MemoryBackend::NvidiaSmi {
+                        spilling: Arc::default(),
+                        cuda_picks: visible.is_none(),
+                    },
                     cpu_roots: None,
                     no_visible_gpu: false,
                 },
@@ -776,16 +776,17 @@ fn caps_of(gpus: &[GpuInfo]) -> Vec<(u32, u32)> {
 enum Visible {
     /// The mask is set and names no device (`CUDA_VISIBLE_DEVICES=`): no GPUs.
     Blank,
-    /// The mask resolved (or there was none): these are the visible GPUs.
+    /// The visible GPUs, the one CUDA puts first in front.
     Resolved(Vec<GpuInfo>),
-    /// The mask cannot be mapped; these rows are adoptable. Empty when an
+    /// CUDA's order is unknown; these rows are adoptable. Empty when an
     /// all-UUID mask matched no row.
     Unmapped(Vec<GpuInfo>),
 }
 
 /// Apply the ambient `CUDA_VISIBLE_DEVICES` to nvidia-smi's rows. All-UUID
-/// entries keep those GPUs; any index entry is unmappable, because CUDA's
-/// index order is not nvidia-smi's.
+/// entries keep those GPUs, in the order listed. Any index entry is
+/// unmappable, and so are different cards without a mask, because CUDA's
+/// order is not nvidia-smi's.
 fn restrict_to_visible(gpus: Vec<GpuInfo>, visible: Option<&str>) -> Visible {
     let entries: Vec<&str> = visible
         .unwrap_or("")
@@ -795,7 +796,18 @@ fn restrict_to_visible(gpus: Vec<GpuInfo>, visible: Option<&str>) -> Visible {
         .collect();
     if entries.is_empty() {
         if visible.is_none() {
-            return Visible::Resolved(gpus);
+            if gpus
+                .windows(2)
+                .all(|two| two[0].name == two[1].name && two[0].total_mb == two[1].total_mb)
+            {
+                return Visible::Resolved(gpus);
+            }
+            tracing::info!(
+                gpus = ?gpus.iter().map(|gpu| &gpu.name).collect::<Vec<_>>(),
+                "this host has different NVIDIA GPUs: models run on the one CUDA \
+                 puts first, which is known once a model has loaded"
+            );
+            return Visible::Unmapped(gpus);
         }
         tracing::info!(
             gpus = gpus.len(),
@@ -817,13 +829,13 @@ fn restrict_to_visible(gpus: Vec<GpuInfo>, visible: Option<&str>) -> Visible {
         );
         return Visible::Unmapped(gpus);
     }
-    let matched = |gpu: &GpuInfo| {
-        entries.iter().any(|entry| {
+    let position = |gpu: &GpuInfo| {
+        entries.iter().position(|entry| {
             let entry = entry.to_ascii_uppercase();
             gpu.uuid.to_ascii_uppercase().starts_with(&entry)
         })
     };
-    if !gpus.iter().any(matched) {
+    if !gpus.iter().any(|gpu| position(gpu).is_some()) {
         tracing::warn!(
             visible_devices = %visible.unwrap_or(""),
             gpus = gpus.len(),
@@ -833,7 +845,9 @@ fn restrict_to_visible(gpus: Vec<GpuInfo>, visible: Option<&str>) -> Visible {
         // Nothing adoptable: the mask hides every reported GPU.
         return Visible::Unmapped(Vec::new());
     }
-    let restricted: Vec<GpuInfo> = gpus.into_iter().filter(matched).collect();
+    let mut restricted = gpus;
+    restricted.retain(|gpu| position(gpu).is_some());
+    restricted.sort_by_key(position);
     tracing::info!(
         visible_devices = %visible.unwrap_or(""),
         gpus = restricted.len(),
@@ -856,7 +870,7 @@ fn accelerators_of(gpus: &[GpuInfo]) -> &[GpuInfo] {
     &gpus[..end]
 }
 
-/// Where an unpinned replica lands: [`default_gpu_with`], with the gfx
+/// Where an unpinned replica lands on ROCm: [`default_gpu_with`], with the gfx
 /// override read from this process's environment, which workers inherit.
 fn default_gpu(gpus: &[GpuInfo]) -> Option<&GpuInfo> {
     default_gpu_with(gpus, gfx_override())
@@ -873,13 +887,11 @@ fn lacks_wheel_kernels(gpu: &GpuInfo, gfx_override: bool) -> bool {
 }
 
 /// A ROCm GPU outside [`ROCM_WHEEL_GFX`] last (unless `gfx_override`), then
-/// the highest compute capability, ties broken by
-/// [`GpuInfo::placement_total_mb`] and then the lowest index.
+/// the largest [`GpuInfo::placement_total_mb`], then the lowest index.
 fn default_gpu_with(gpus: &[GpuInfo], gfx_override: bool) -> Option<&GpuInfo> {
     gpus.iter().min_by_key(|gpu| {
         (
             lacks_wheel_kernels(gpu, gfx_override),
-            std::cmp::Reverse(gpu.cap_tenths()),
             std::cmp::Reverse(gpu.placement_total_mb()),
             gpu.index,
         )
@@ -974,13 +986,30 @@ impl GpuInventory {
         Some(accelerators_of(self.gpus()?)).filter(|gpus| !gpus.is_empty())
     }
 
-    /// The devices default placement ranks: the accelerators, or the CPU
-    /// device on a host known to have none. Never both.
-    fn rankable<'a>(&self, gpus: &'a [GpuInfo]) -> &'a [GpuInfo] {
-        match accelerators_of(gpus) {
-            [] if self.no_visible_gpu || matches!(self.backend, MemoryBackend::Cpu) => gpus,
-            accelerators => accelerators,
+    /// The device an unpinned worker runs on, if known: the CPU device only on
+    /// a host known to have no accelerator. NVIDIA GPUs are in CUDA's order,
+    /// but adopted ones in the order models were loaded on them.
+    fn default_of<'a>(&self, gpus: &'a [GpuInfo]) -> Option<&'a GpuInfo> {
+        match (&self.backend, accelerators_of(gpus)) {
+            (_, []) if self.no_visible_gpu || matches!(self.backend, MemoryBackend::Cpu) => {
+                gpus.first()
+            }
+            (MemoryBackend::NvidiaSmi { .. }, [first, others @ ..]) => {
+                (self.adoptable.is_none() || others.is_empty()).then_some(first)
+            }
+            (_, accelerators) => default_gpu(accelerators),
         }
+    }
+
+    /// Whether unpinned models run on whichever card CUDA puts first.
+    fn cuda_picks(&self) -> bool {
+        matches!(
+            self.backend,
+            MemoryBackend::NvidiaSmi {
+                cuda_picks: true,
+                ..
+            }
+        )
     }
 
     /// The device kind (`"cuda"`, `"rocm"`, `"mps"`, `"cpu"`) a key names.
@@ -1015,7 +1044,7 @@ impl GpuInventory {
             .filter(|gpu| spills(platform, models.get(gpu.uuid.as_str()).copied()))
             .map(|gpu| gpu.uuid.clone())
             .collect();
-        if let MemoryBackend::NvidiaSmi { spilling } = &mut self.backend {
+        if let MemoryBackend::NvidiaSmi { spilling, .. } = &mut self.backend {
             *spilling = verdicts;
         }
     }
@@ -1023,7 +1052,7 @@ impl GpuInventory {
     /// The GPUs (by UUID) a full allocation spills to system RAM on.
     pub(super) fn spilling_gpus(&self) -> &[String] {
         match &self.backend {
-            MemoryBackend::NvidiaSmi { spilling } => spilling,
+            MemoryBackend::NvidiaSmi { spilling, .. } => spilling,
             _ => &[],
         }
     }
@@ -1049,7 +1078,7 @@ impl GpuInventory {
         spawn.for_gpu(bdf.as_deref(), self.spill_verdict(key))
     }
 
-    /// The GPUs an unmappable ambient mask hid, candidates for adoption.
+    /// The GPUs whose place in CUDA's order is unknown, candidates for adoption.
     pub(super) fn adoptable(&self) -> &[GpuInfo] {
         self.adoptable.as_deref().unwrap_or(&[])
     }
@@ -1077,8 +1106,18 @@ impl GpuInventory {
         }
     }
 
-    /// The inventory plus any adopted rows; `None` while the host is unknown.
+    /// The visible devices for `/health`: also those no model has loaded on
+    /// yet, unless a mask may be hiding them. `None` while the host is unknown.
     pub(super) fn priced_gpus(&self) -> Option<Vec<GpuInfo>> {
+        if self.cuda_picks() {
+            let cpu = self.gpus().unwrap_or(&[]);
+            return Some(self.adoptable().iter().chain(cpu).cloned().collect());
+        }
+        self.admitted_gpus()
+    }
+
+    /// The inventory plus any adopted rows; `None` while the host is unknown.
+    fn admitted_gpus(&self) -> Option<Vec<GpuInfo>> {
         let adopted = self.adopted().clone();
         match (self.gpus(), adopted.is_empty()) {
             (None, true) => None,
@@ -1174,11 +1213,14 @@ impl GpuInventory {
         }
     }
 
-    /// The pin of the default GPU ([`default_gpu`]): its UUID on CUDA, its
-    /// index on ROCm, none on MPS/CPU.
+    /// The pin of the default GPU ([`Self::default_of`]): its UUID on CUDA, or
+    /// CUDA's own first device; its index on ROCm, none on MPS/CPU.
     pub fn default_pin(&self) -> Option<String> {
         if self.pins_are_absent() {
             return None;
+        }
+        if self.cuda_picks() {
+            return Some("0".to_owned());
         }
         let gpu = self.default_gpu()?;
         Some(if self.pins_are_indices() {
@@ -1223,20 +1265,16 @@ impl GpuInventory {
 
     /// The default GPU's model name, or `None` on an unknown host.
     pub fn default_gpu_name(&self) -> Option<String> {
-        Some(
-            default_gpu(self.rankable(&self.priced_gpus()?))?
-                .name
-                .clone(),
-        )
+        Some(self.default_of(&self.admitted_gpus()?)?.name.clone())
     }
 
     /// The default GPU's architecture ([`GpuInfo::arch`]).
     pub fn default_gpu_arch(&self) -> Option<String> {
-        default_gpu(self.rankable(&self.priced_gpus()?))?.arch()
+        self.default_of(&self.admitted_gpus()?)?.arch()
     }
 
     fn default_gpu(&self) -> Option<&GpuInfo> {
-        default_gpu(self.accelerators()?)
+        self.default_of(self.accelerators()?)
     }
 
     /// Resolve a replica's registry pin into the value written to
@@ -1302,7 +1340,8 @@ impl GpuInventory {
             if self.pins_are_indices() {
                 return self.resolve_hip_pin_uninventoried(requested);
             }
-            return requested.map(str::to_owned);
+            // CUDA's own numbering, or a UUID.
+            return requested.map(str::to_owned).or_else(|| self.default_pin());
         };
         if self.pins_are_indices() {
             return self.resolve_hip_pin(gpus, requested);
@@ -1353,9 +1392,9 @@ impl GpuInventory {
     /// `None` without a warning (`resolve_pin` already warned). With no
     /// visible GPU every request gives the default device, as in `resolve_pin`.
     pub fn resolve_device_key(&self, requested: Option<&str>) -> Option<String> {
-        let gpus = &self.priced_gpus()?;
+        let gpus = &self.admitted_gpus()?;
         let Some(requested) = requested.filter(|_| !self.no_visible_gpu) else {
-            return Some(default_gpu(self.rankable(gpus))?.uuid.clone());
+            return Some(self.default_of(gpus)?.uuid.clone());
         };
         let trimmed = requested.trim();
         if let Some(gpu) = gpus
@@ -1365,6 +1404,10 @@ impl GpuInventory {
             return Some(gpu.uuid.clone());
         }
         if let Ok(index) = trimmed.parse::<u32>() {
+            // CUDA's numbering, which these rows do not have.
+            if self.cuda_picks() {
+                return None;
+            }
             // Indices name accelerators only; the CPU device also has index 0.
             return accelerators_of(gpus)
                 .iter()
@@ -1509,6 +1552,7 @@ fn parse_inventory(stdout: &str) -> Option<Vec<GpuInfo>> {
         );
         None
     } else {
+        gpus.sort_by_key(|gpu: &GpuInfo| gpu.index);
         Some(gpus)
     }
 }
@@ -1772,6 +1816,8 @@ mod tests {
 
     const TWO_GPUS: &str = "0, GPU-1a2b, NVIDIA GeForce RTX 5090, 32607, 12.0\n\
                               1, GPU-3c4d, NVIDIA RTX A2000, 6138, 8.6\n";
+    const TWINS: &str = "0, GPU-1a2b, NVIDIA GeForce RTX 5090, 32607, 12.0\n\
+                           1, GPU-3c4d, NVIDIA GeForce RTX 5090, 32607, 12.0\n";
 
     /// One coherent snapshot: a single unparseable row makes the whole
     /// reading unknown rather than pricing a GPU's external usage as zero.
@@ -1817,8 +1863,7 @@ mod tests {
         let host = build(Some(TWO_GPUS), None);
         assert_eq!(
             host.inventory
-                .gpus()
-                .expect("known")
+                .adoptable()
                 .iter()
                 .map(|gpu| gpu.uuid.as_str())
                 .collect::<Vec<_>>(),
@@ -1864,7 +1909,7 @@ mod tests {
                 "0, GPU-1a2b, NVIDIA A100-SXM4-40GB MIG 1g.5gb, 4864, [N/A]\n\
                  1, GPU-3c4d, NVIDIA RTX A2000, 6138, 8.6\n",
             ),
-            None,
+            Some("GPU-1a2b,GPU-3c4d"),
         );
         let gpus = host.inventory.gpus().expect("identities are all good");
         assert_eq!(gpus.len(), 2);
@@ -1872,12 +1917,9 @@ mod tests {
         assert_eq!(gpus[0].uuid, "GPU-1a2b", "still a pinnable ledger identity");
         let pin = host.inventory.resolve_pin(Some("0"));
         assert_eq!(pin.as_deref(), Some("GPU-1a2b"), "index pins still resolve");
-        // Capabilities come from the GPUs that reported one, and unknown is
-        // not slow: the capless GPU is unranked, not compute capability 0.
+        // Capabilities come from the GPUs that reported one.
         assert_eq!(host.caps.meets_floor(8.0), Some(true));
         assert_eq!(host.caps.meets_floor(9.0), Some(false));
-        let pin = host.inventory.default_pin();
-        assert_eq!(pin.as_deref(), Some("GPU-3c4d"), "unknown must not win");
 
         // No GPU reports one: identities stay, the capability view is unknown
         // (and filters nothing), and placement falls to the lowest index.
@@ -1899,7 +1941,7 @@ mod tests {
     /// capability view with it would un-gate every capability-floored model.
     #[test]
     fn ambient_visible_devices_restricts_the_inventory() {
-        // UUID form: keep exactly the named GPUs, in nvidia-smi order.
+        // UUID form: keep exactly the named GPUs.
         let host = build(Some(TWO_GPUS), Some("GPU-3c4d"));
         let gpus = host.inventory.gpus().expect("known");
         assert_eq!(gpus.len(), 1);
@@ -1918,7 +1960,7 @@ mod tests {
         // nothing means no GPU at all (see
         // `every_mask_form_is_resolved_or_unmapped`).
         assert_eq!(
-            build(Some(TWO_GPUS), None)
+            build(Some(TWINS), None)
                 .inventory
                 .gpus()
                 .map(<[GpuInfo]>::len),
@@ -1960,7 +2002,7 @@ mod tests {
         // A mask that resolved adopts nothing: the operator excluded those
         // cards, and a worker on one must not be priced against it.
         for visible in [None, Some(""), Some("GPU-3c4d")] {
-            let host = build(Some(TWO_GPUS), visible);
+            let host = build(Some(TWINS), visible);
             assert!(host.inventory.adoptable().is_empty(), "{visible:?}");
         }
         // No probe output at all leaves nothing to adopt either.
@@ -1990,10 +2032,11 @@ mod tests {
         let both = ["GPU-1a2b".to_owned(), "GPU-3c4d".to_owned()];
         // (mask, visible, adoptable)
         let cases: Vec<(Option<&str>, Vec<String>, Vec<String>)> = vec![
-            // Resolved: narrowed as before, and adopting nothing. Only an
-            // **unset** variable is "no restriction"; set and naming nothing
-            // is CUDA's "no GPU at all" and is the case below.
-            (None, both.to_vec(), vec![]),
+            // Unset is "no restriction", and these cards differ, so CUDA's
+            // first is unknown. Set and naming nothing is CUDA's "no GPU at
+            // all" and is the case below.
+            (None, vec![], both.to_vec()),
+            // Resolved: narrowed, and adopting nothing.
             (Some("GPU-3c4d"), vec!["GPU-3c4d".to_owned()], vec![]),
             (
                 Some("gpu-3c4d,GPU-9999"),
@@ -2094,31 +2137,37 @@ mod tests {
         assert_eq!(host.inventory.priced_gpus().map(|gpus| gpus.len()), Some(1));
     }
 
-    /// Default placement: highest compute capability, ties broken by
-    /// [`GpuInfo::placement_total_mb`] and then the lowest index. The
-    /// capacity tie-break is load-bearing on ROCm, where every GPU is
-    /// capless.
+    /// Models without a `devices` entry run on the card CUDA puts first.
+    /// Equal cards: the lowest index. A UUID mask: the first one listed.
+    /// Different cards: CUDA decides, and a load report tells which it was.
     #[test]
-    fn default_placement_ranks_by_capability_then_capacity_then_index() {
-        // Two rows, `GPU-a` then `GPU-b`, each (index, cap, total MiB); then
-        // the key placement picks and why.
-        #[rustfmt::skip]
-        let cases = [
-            (0, "8.6", 32607, 1, "12.0", 32607, "GPU-b", "fastest, not first"),
-            (0, "9.0", 32607, 1, "12.0", 32607, "GPU-b", "10.x is above 9.x"),
-            (0, "12.0", 32607, 3, "12.0", 32607, "GPU-a", "ties: lowest index"),
-            (3, "12.0", 8192, 0, "12.0", 8192, "GPU-b", "in any row order"),
-            (0, "12.0", 8192, 1, "12.0", 32607, "GPU-b", "ties break on capacity"),
-            (0, "8.6", 49152, 1, "12.0", 8192, "GPU-b", "capability outranks it"),
-            (0, "", 2048, 1, "", 24576, "GPU-b", "the all-capless ROCm shape"),
-        ];
-        for (ai, acap, amb, bi, bcap, bmb, expected, label) in cases {
-            let host = GpuInventory::known(vec![
-                sized_gpu(ai, "GPU-a", acap, amb),
-                sized_gpu(bi, "GPU-b", bcap, bmb),
-            ]);
-            assert_eq!(host.default_pin().as_deref(), Some(expected), "{label}");
+    fn the_default_card_is_the_one_cuda_puts_first() {
+        let swapped = Some("GPU-3c4d,GPU-1a2b");
+        for (rows, mask, pin, known) in [
+            (TWINS, None, "GPU-1a2b", true),
+            (TWINS, swapped, "GPU-3c4d", true),
+            (TWO_GPUS, swapped, "GPU-3c4d", true),
+            (TWO_GPUS, None, "0", false),
+        ] {
+            let host = build(Some(rows), mask).inventory;
+            assert_eq!(host.resolve_pin(None).as_deref(), Some(pin), "{mask:?}");
+            assert_eq!(host.default_pin(), host.resolve_pin(None), "{mask:?}");
+            let key = host.resolve_device_key(None);
+            assert_eq!(key.as_deref(), known.then_some(pin), "{mask:?}");
+            assert_eq!(host.priced_gpus().map(|gpus| gpus.len()), Some(2));
         }
+
+        let host = build(Some(TWO_GPUS), None).inventory;
+        host.adopt("GPU-3c4d");
+        assert_eq!(host.resolve_device_key(None).as_deref(), Some("GPU-3c4d"));
+        assert_eq!(host.default_pin().as_deref(), Some("0"), "still CUDA's");
+        // A `devices` number is CUDA's too, never nvidia-smi's row.
+        assert_eq!(host.resolve_pin(Some("1")).as_deref(), Some("1"));
+        assert_eq!(host.resolve_device_key(Some("1")), None);
+        // A second card can only come from a `devices` entry: which of the two
+        // is the default is no longer known.
+        host.adopt("GPU-1a2b");
+        assert_eq!(host.resolve_device_key(None), None);
     }
 
     /// Default placement on a dGPU+APU host compares the APU's carve-out, not

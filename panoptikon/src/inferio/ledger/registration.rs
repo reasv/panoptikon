@@ -213,10 +213,10 @@ impl GpuLog {
                 gpu_name = %name,
                 total_mb,
                 adoptable,
-                "adopting the GPU this worker reports into the ledger: an \
-                 ambient device mask left the inventory unknown, and the load \
-                 report names by UUID which GPU this host actually runs on. \
-                 VRAM admission applies to it from now on"
+                "adopting the GPU this worker reports into the ledger: a \
+                 device mask, or cards that differ, left open which one \
+                 models run on, and the load report names it by UUID. VRAM \
+                 admission applies to it from now on"
             ),
             Self::UnifiedTotalAdopted {
                 gpu,

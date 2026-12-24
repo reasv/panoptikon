@@ -775,10 +775,11 @@ On the CPU, on a Mac, and on a discrete GPU with a saved host RAM profile, the
 reduced limit survives a restart on the same build and PyTorch version. Cards of the same architecture
 share that profile. The clean-window count starts over after a restart.
 
-If `CUDA_VISIBLE_DEVICES` selects cards by number, Auto may learn the
-card’s identity only when the worker loads. It still budgets host RAM for
+If `CUDA_VISIBLE_DEVICES` selects cards by number, or is not set on a PC with
+different NVIDIA cards, Auto may learn the card’s identity only when the worker
+loads: CUDA alone knows which card it puts first. Auto still budgets host RAM for
 each such load when the NVIDIA inventory is available: at least 3 GiB, or
-more when a stored profile of any card the mask could select, or an earlier
+more when a stored profile of any card CUDA could select, or an earlier
 load of the same model, needs more. Use a GPU UUID
 to let Auto account for that card’s VRAM before the first load.
 
