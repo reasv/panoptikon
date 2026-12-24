@@ -290,7 +290,7 @@ sizing:
   warning instead.
 - An older version can refuse a writable startup after this upgrade.
   Read-only access or an already running server can bypass that check.
-  Always restore the backup before rolling back.
+  Roll back as described below, not by only starting the older version.
 - If you ever ran an unreleased development build on this data folder, read
   [`docs/development-index-recovery.md`](docs/development-index-recovery.md)
   before upgrading. Release-only installations are not affected.
@@ -298,6 +298,27 @@ sizing:
 **Rolling back.** Stop Panoptikon, restore the whole backup (databases and
 configuration together), and only then start the older version. Work done
 since the backup, such as new scans, extracted data and bookmarks, is lost.
+
+**Rolling back to v0.1.10 without a backup.** Stop Panoptikon, save this as
+`undo.sql` and run it on every index database, for example with
+`sqlite3 -bail data/index/default/index.db < undo.sql` (SQLite 3.35 or newer).
+Run all of it: with only a part undone, the next upgrade fails.
+
+```sql
+BEGIN;
+DROP TABLE worker_deaths;
+DROP TABLE data_job_failures;
+DROP TABLE batch_auto_migration;
+ALTER TABLE data_log DROP COLUMN outcome;
+ALTER TABLE data_log DROP COLUMN failure_reason;
+DELETE FROM _sqlx_migrations WHERE version IN
+  (20260903120000, 20260904120000, 20261223120000, 20261224120000);
+COMMIT;
+```
+
+Scans, extracted data and bookmarks stay. Not restored: batch sizes the upgrade
+removed from `config.toml`, the lists of failed files, and how a job ended (one
+that was `partial` shows as completed).
 
 ### Remote inference
 
