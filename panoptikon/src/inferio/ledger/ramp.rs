@@ -205,15 +205,23 @@ fn share(base: f64, from: u64, to: u64) -> f64 {
     base.powf(doublings.min(1.0))
 }
 
+/// How much faster than batch size `from` the larger `to` must be to become
+/// the working size: more than the plateau band, and `gain` per doubling.
+fn worth(gain: f64, from: u64, to: u64) -> f64 {
+    let doublings = (to.max(1) as f64 / from.max(1) as f64).log2();
+    share(1.0 / KNEE_RATIO, from, to).max(gain.powf(doublings))
+}
+
 /// A sustained change of speed can make many consecutive batches at the
 /// next size look faster. Before leaving a settled size, check two separate
 /// visits to the fastest size, each bracketed by the working size. Both
-/// visits must beat their adjacent controls by the existing plateau band.
+/// visits must beat their adjacent controls by what `best` is [`worth`].
 /// `Err` asks for the missing side. Stored rates have no live grant.
 pub(super) fn repeated_gain(
     samples: &VecDeque<ThroughputSample>,
     working: u64,
     best: u64,
+    gain: f64,
 ) -> Result<bool, u64> {
     let mut visits: Vec<(u64, Vec<f64>)> = Vec::new();
     let mut after = 0;
@@ -265,7 +273,7 @@ pub(super) fn repeated_gain(
     let [a, b, c, d, e] = rates.as_slice() else {
         return Ok(false);
     };
-    let factor = share(1.0 / KNEE_RATIO, working, best);
+    let factor = worth(gain, working, best);
     Ok(*b > factor * a.max(*c) && *d > factor * c.max(*e))
 }
 
@@ -288,12 +296,14 @@ enum Over {
     PutOff,
 }
 
-/// The index in `sizes` of the size with the highest rate.
-fn fastest(sizes: &[(u64, Vec<f64>)], band: f64) -> Option<usize> {
+/// The index in `sizes` of the size with the highest rate, each rate taken
+/// down by `gain` per doubling (1.0: the plain rate).
+fn fastest(sizes: &[(u64, Vec<f64>)], band: f64, gain: f64) -> Option<usize> {
+    let due = |size: u64| gain.powf((size.max(1) as f64).log2());
     sizes
         .iter()
         .enumerate()
-        .filter_map(|(index, (_, rates))| Some((index, quiet_rate(rates, band)?)))
+        .filter_map(|(index, (size, rates))| Some((index, quiet_rate(rates, band)? / due(*size))))
         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(index, _)| index)
 }
@@ -301,22 +311,25 @@ fn fastest(sizes: &[(u64, Vec<f64>)], band: f64) -> Option<usize> {
 /// Where the sizes a trial measured put the working size: the smallest size,
 /// from `working` up to the fastest of `sizes`, that is not clearly slower
 /// than the fastest by the band ([`clearly_faster`]); `working` itself is
-/// left only on `confirm` observations a side. `Err` is the size to observe
-/// next, while a comparison is undecided on fewer than `enough` observations
-/// a side.
+/// left only on `confirm` observations a side. With a `gain` above 1.0 the
+/// fastest is the size that keeps the most after paying that per doubling,
+/// so each size is left only for one that is [`worth`] it. `Err` is the size
+/// to observe next, while a comparison is undecided on fewer than `enough`
+/// observations a side.
 pub(super) fn placed(
     sizes: &[(u64, Vec<f64>)],
     working: u64,
     band: f64,
     enough: usize,
     confirm: usize,
+    gain: f64,
 ) -> Result<u64, u64> {
-    let Some((best, best_rates)) = fastest(sizes, band).map(|index| &sizes[index]) else {
+    let Some((best, best_rates)) = fastest(sizes, band, gain).map(|index| &sizes[index]) else {
         return Ok(working);
     };
     let best = *best;
     for (size, rates) in sizes.iter().filter(|(size, _)| *size < best) {
-        let within = share(1.0 / KNEE_RATIO, *size, best);
+        let within = worth(gain, *size, best);
         let observed = rates.len().min(best_rates.len());
         let slower = clearly_faster(rates, best_rates, within, band, CLEAR_ERRORS)
             .filter(|slower| !slower || *size != working || observed >= confirm);
@@ -512,7 +525,8 @@ impl VramLedger {
     /// with memory to spare, once past a cold start. After `retest_after`
     /// windows at it a trial measures the sizes next to it
     /// ([`Self::trial_step`]) and moves it to the smallest size whose rate
-    /// is within [`KNEE_RATIO`] of the best measured. A trial that leaves it
+    /// is within [`KNEE_RATIO`] of the best measured; up, on a device whose
+    /// memory is host RAM, only for [`SHARED_RAM_GAIN`]. A trial that leaves it
     /// in place doubles the wait; one that moves it resets the wait. Either
     /// way the size is then the stored size. A window that `failed` ends a
     /// trial; one under memory pressure puts it off.
@@ -539,6 +553,11 @@ impl VramLedger {
         };
         let band = self.budgets.for_gpu(&entry.gpu).knee_dispersion_in_force();
         let metal = state.metal_allocator && entry.gpu != cpu::DEVICE_KEY;
+        let shares_ram = state
+            .gpus
+            .get(&entry.gpu)
+            .is_some_and(|gpu| gpu.unified_ram_mb.is_some());
+        let gain = if shares_ram { SHARED_RAM_GAIN } else { 1.0 };
         let deflated = entry.deflation > 0;
         // Neither a cut by the cold item cap nor a step toward a larger
         // opening target establishes a working size. A shape ceiling or death cap
@@ -708,7 +727,9 @@ impl VramLedger {
             // Room or a ceiling took away a side of the comparison.
             Step::Over
         } else {
-            Self::trial_step(cal, &key, &mut trial, &samples, asked_up, band, short_grow)
+            Self::trial_step(
+                cal, &key, &mut trial, &samples, asked_up, band, short_grow, gain,
+            )
         };
         cal.trial = Some(trial);
         match step {
@@ -809,6 +830,7 @@ impl VramLedger {
         sizes: &[(u64, Vec<f64>)],
         band: f64,
         enough: usize,
+        gain: f64,
     ) -> Option<u64> {
         let working = cal.knee_units.unwrap_or(0);
         // A size a trial here placed is left on CONFIRM_SAMPLES a side.
@@ -816,7 +838,7 @@ impl VramLedger {
             true => MIN_KNEE_BUCKET_SAMPLES,
             false => CONFIRM_SAMPLES,
         };
-        let earned = match placed(sizes, working, band, enough, confirm) {
+        let earned = match placed(sizes, working, band, enough, confirm, gain) {
             Ok(size) => size,
             Err(next) => return Some(next),
         };
@@ -824,8 +846,8 @@ impl VramLedger {
             if !trial.opening {
                 // Placement may keep an intermediate size within the
                 // fastest one's band. Recheck the gain that justified it.
-                let best = sizes[fastest(sizes, band)?].0;
-                match repeated_gain(&cal.throughput, working, best) {
+                let best = sizes[fastest(sizes, band, gain)?].0;
+                match repeated_gain(&cal.throughput, working, best, gain) {
                     Ok(true) => {}
                     Err(next) if trial.windows < TRIAL_WINDOWS => {
                         trial.confirming = true;
@@ -868,7 +890,8 @@ impl VramLedger {
     /// that one ends the climb. It stays within two doublings of the working
     /// size. After each gain, and when the climb is over, the working size
     /// moves to the smallest size, from itself up to the fastest measured,
-    /// that is not clearly slower than the fastest by the band ([`placed`]).
+    /// that is not clearly slower than the fastest by the band, or by `gain`
+    /// per doubling if that is more ([`placed`]).
     /// If it has not moved, the trial turns to half the working size, and
     /// moves there while that is clearly within the band of the fastest
     /// ([`HOLD_ERRORS`]).
@@ -879,6 +902,7 @@ impl VramLedger {
     /// A comparison the observations cannot decide sends the next window to
     /// the side with fewer of them; on [`TRIAL_SAMPLES`] a side, or after
     /// [`TRIAL_WINDOWS`] windows without a verdict, it counts as not shown.
+    #[allow(clippy::too_many_arguments)]
     fn trial_step(
         cal: &mut ModelCalibration,
         key: &(String, String),
@@ -887,6 +911,7 @@ impl VramLedger {
         mut asked_up: bool,
         band: f64,
         short_grow: bool,
+        gain: f64,
     ) -> Step {
         let Some(mut working) = cal.knee_units else {
             return Step::Over;
@@ -949,7 +974,7 @@ impl VramLedger {
             if gains == Some(true) {
                 // What is measured so far may place the working size higher
                 // already.
-                if let Some(size) = Self::keep_earned(cal, key, trial, &sizes, band, 0) {
+                if let Some(size) = Self::keep_earned(cal, key, trial, &sizes, band, 0, gain) {
                     return Step::Run(size);
                 }
                 working = cal.knee_units.unwrap_or(working);
@@ -971,14 +996,14 @@ impl VramLedger {
                 continue;
             }
             // The climb is over: place the working size.
-            if let Some(size) = Self::keep_earned(cal, key, trial, &sizes, band, enough) {
+            if let Some(size) = Self::keep_earned(cal, key, trial, &sizes, band, enough, gain) {
                 return Step::Run(size);
             }
             cal.room_cut = blocked && cal.knee_units == Some(under);
             if trial.moved {
                 return Step::Over;
             }
-            trial.best = match fastest(&sizes, band) {
+            trial.best = match fastest(&sizes, band, 1.0) {
                 Some(index) if index > 0 => (sizes[index].0, sizes[index - 1].0),
                 _ => (working, working / 2),
             };

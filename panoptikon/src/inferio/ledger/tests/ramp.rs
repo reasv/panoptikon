@@ -1086,13 +1086,79 @@ fn a_size_with_no_rate_is_never_the_working_size() {
     let band = KNEE_MAX_BUCKET_DISPERSION;
     let sizes = |middle: Vec<f64>| vec![(64, vec![8.0; 3]), (128, middle), (256, vec![16.0; 3])];
     for enough in [usize::MAX, 0] {
-        let placed = |middle, confirm| placed(&sizes(middle), 64, band, enough, confirm);
+        let placed = |middle, confirm| placed(&sizes(middle), 64, band, enough, confirm, 1.0);
         assert_eq!(placed(vec![11.3], MIN_KNEE_BUCKET_SAMPLES), Ok(256));
         assert_eq!(placed(vec![4.0, 30.0], MIN_KNEE_BUCKET_SAMPLES), Ok(256));
         assert_eq!(placed(vec![15.5; 3], MIN_KNEE_BUCKET_SAMPLES), Ok(128));
     }
-    let placed = |enough| placed(&sizes(vec![15.5; 3]), 64, band, enough, CONFIRM_SAMPLES);
+    let placed = |enough| {
+        placed(
+            &sizes(vec![15.5; 3]),
+            64,
+            band,
+            enough,
+            CONFIRM_SAMPLES,
+            1.0,
+        )
+    };
     assert_eq!((placed(usize::MAX), placed(0)), (Err(256), Ok(64)));
+}
+
+/// Where the CPU, a Mac or an APU goes from 8 units: each size has to earn 15 %
+/// per doubling over every smaller one, by more than the rates scatter (1 %).
+/// Elsewhere the best rate counts.
+#[test]
+fn a_size_on_shared_ram_is_left_only_for_fifteen_percent_a_doubling() {
+    let band = KNEE_MAX_BUCKET_DISPERSION;
+    let near = |rate: f64| (0..12).map(move |n| rate * (0.99 + 0.02 * f64::from(n) / 11.0));
+    for (rates, shared, own) in [
+        ([100.0, 120.0, 126.0], 16, 16),
+        ([100.0, 110.0, 121.0], 8, 32),
+        ([100.0, 105.0, 147.0], 32, 32),
+        ([100.0, 116.0, 116.0], 8, 16),
+    ] {
+        let sizes: Vec<(u64, Vec<f64>)> = std::iter::zip([8, 16, 32], rates)
+            .map(|(size, rate)| (size, near(rate).collect()))
+            .collect();
+        let placed = |gain| placed(&sizes, 8, band, 0, CONFIRM_SAMPLES, gain);
+        let ends = (placed(SHARED_RAM_GAIN), placed(1.0));
+        assert_eq!(ends, (Ok(shared), Ok(own)), "{rates:?}");
+    }
+}
+
+/// CLIP's rates on an M3 Max, taken by a card with its own memory and by the
+/// CPU: 16 units are 11 % faster than 8. That is too little to go up from 8 on
+/// the CPU, and too much to come down from 16 on either.
+#[test]
+fn a_cpu_replica_grows_only_for_fifteen_percent() {
+    let settles = |ledger: Arc<VramLedger>, handle: TelemetryHandle, seed| {
+        let admission = register_item_worker(&ledger, "g/a", seed, &handle).unwrap();
+        admission.note_remaining_items(Some(u64::MAX));
+        push_memory(&handle, 40_000, 1000);
+        for _ in 0..80 {
+            window_leaving_warm(
+                &handle,
+                &admission,
+                |_| 2,
+                |units| ladder_rate(&CLIP_M3_MAX, units),
+            );
+        }
+        ledger.health()[0].workers[0].knee_units
+    };
+    for (seed, shared, own) in [(4, 8, 16), (64, 16, 16)] {
+        assert_eq!(
+            settles(cpu_ledger(no_margin()), loaded_cpu(None), seed),
+            Some(shared)
+        );
+        assert_eq!(
+            settles(
+                ledger(200_000, no_margin()),
+                loaded(Some(1000), Some(0)),
+                seed
+            ),
+            Some(own)
+        );
+    }
 }
 
 /// A rate that stops rising at the seed's size. The first trial runs one
@@ -1557,7 +1623,7 @@ fn a_recheck_takes_separate_live_windows() {
         ..rate(budget, if budget == 64 { 8.0 } else { 12.0 }, 1)[0]
     };
     let mut ring = VecDeque::new();
-    assert_eq!(repeated_gain(&ring, 64, 128), Err(64));
+    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Err(64));
     ring.push_back(sample(1, 1, 64));
     ring.extend([sample(2, 3, 128); 12]);
     ring.push_back(ThroughputSample {
@@ -1567,13 +1633,13 @@ fn a_recheck_takes_separate_live_windows() {
     ring.push_back(sample(3, 3, 64));
     ring.extend(rate(64, 8.0, 12));
     ring.push_back(sample(4, 4, 128));
-    assert_eq!(repeated_gain(&ring, 64, 128), Err(64));
+    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Err(64));
     ring.push_back(sample(5, 5, 64));
-    assert_eq!(repeated_gain(&ring, 64, 128), Err(128));
+    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Err(128));
     ring.push_back(sample(6, 6, 128));
-    assert_eq!(repeated_gain(&ring, 64, 128), Err(64));
+    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Err(64));
     ring.push_back(sample(7, 7, 64));
-    assert_eq!(repeated_gain(&ring, 64, 128), Ok(true));
+    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Ok(true));
 }
 
 /// A working size whose own rate moves, here to half at window 200, is not
@@ -1722,6 +1788,7 @@ fn a_mac_batch_without_a_gain_grows_only_until_it_is_long_enough() {
 /// 40 ms and 5 ms an input: at 100 ms a batch is still a third slower than
 /// the fastest. A size stored here before, with a long wait for the next
 /// trial, is doubled, and the trial after that opens at once and is quick.
+/// It ends at 32 inputs, since 64 are only 11 % faster.
 #[test]
 fn a_mac_batch_goes_on_growing_by_trial_after_the_short_ones() {
     let ledger = mps_ledger();
@@ -1742,7 +1809,7 @@ fn a_mac_batch_goes_on_growing_by_trial_after_the_short_ones() {
         .collect();
     assert_eq!(budgets[..4], [4, 4, 8, 16]);
     let size = ledger.health()[0].workers[0].knee_units;
-    assert!(size >= Some(64), "{size:?} {budgets:?}");
+    assert_eq!(size, Some(32), "{budgets:?}");
 }
 
 /// A short batch doubled to a size that fails: the size before is kept, and
@@ -2448,14 +2515,17 @@ fn the_working_size_is_left_only_on_a_clear_difference() {
         (64, scattered(100.0)),
         (128, scattered(107.0)),
     ];
-    assert_eq!(placed(&sizes[1..], 64, band, 0, CONFIRM_SAMPLES), Ok(64));
     assert_eq!(
-        placed(&sizes[1..], 64, band, usize::MAX, CONFIRM_SAMPLES),
+        placed(&sizes[1..], 64, band, 0, CONFIRM_SAMPLES, 1.0),
+        Ok(64)
+    );
+    assert_eq!(
+        placed(&sizes[1..], 64, band, usize::MAX, CONFIRM_SAMPLES, 1.0),
         Err(128)
     );
-    assert_eq!(placed(&sizes, 32, band, 0, CONFIRM_SAMPLES), Ok(64));
+    assert_eq!(placed(&sizes, 32, band, 0, CONFIRM_SAMPLES, 1.0), Ok(64));
     let quiet = [(64, vec![100.0; 12]), (128, vec![107.0; 12])];
-    assert_eq!(placed(&quiet, 64, band, 0, CONFIRM_SAMPLES), Ok(128));
+    assert_eq!(placed(&quiet, 64, band, 0, CONFIRM_SAMPLES, 1.0), Ok(128));
 
     for (half, settled) in [(0.96, 64), (1.0, 32)] {
         let (ledger, handle, admission) = ramping_from_seed(64);

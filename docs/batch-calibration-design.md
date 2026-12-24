@@ -161,6 +161,14 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   must be 1.03× faster to be kept. A size less than 1.11× the one below it
   is the same size (`SAME_SIZE_RATIO`), and a step the ratchet, not memory,
   trimmed to a full batch of the size asked ran that size.
+- **15 % per doubling where memory is shared.** On the CPU device, a Mac and
+  an APU a batch takes RAM the rest of the machine could use. There `W` is
+  left for a larger size only if that size is faster by `SHARED_RAM_GAIN`
+  (1.15) for each doubling between them. Sizes are judged in pairs: +20 %
+  then +5 % ends at `2 W`, +10 % per doubling stays at `W`. In the rules above
+  the band `(1 / KNEE_RATIO) ^ d` becomes 1.15 per doubling, and `best` is the
+  fastest size after dividing each rate by that. The step down keeps the 5 %
+  band, so a size between the two rules is neither left nor returned to.
 - **One doubling of look-ahead.** Some curves dip or stay flat for one
   doubling and rise beyond it. A doubling shown to gain nothing is passed
   once; the size beyond it has to be clearly faster than the last size that

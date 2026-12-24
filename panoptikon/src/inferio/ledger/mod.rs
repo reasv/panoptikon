@@ -179,6 +179,11 @@ pub const MIN_FIT_SAMPLES: usize = 3;
 /// smallest such size.
 pub const KNEE_RATIO: f64 = 0.95;
 
+/// How much faster each doubling must be for a larger working size on a
+/// device whose memory is host RAM (the CPU, a Mac, an AMD APU), which other
+/// programs need too. Moving to a smaller size takes [`KNEE_RATIO`] alone.
+pub const SHARED_RAM_GAIN: f64 = 1.15;
+
 /// A batch counts as one of a batch size when that size is at least this
 /// fraction of it: up to 1.11x larger is the same size.
 pub const SAME_SIZE_RATIO: f64 = 0.9;

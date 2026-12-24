@@ -869,7 +869,9 @@ established a working size, it checks that a speedup repeats before
 increasing that size. You may see the worker alternate between its usual
 batch size and a larger one. This helps distinguish a real gain from a
 brief change in system load. Other applications can still skew timings,
-so compare performance under similar load.
+so compare performance under similar load. On the CPU, a Mac and an AMD APU a
+batch grows only if that is at least 15 % faster per doubling, because it uses
+RAM that other programs need.
 
 When Panoptikon can monitor system RAM, Auto reserves it for each discrete
 GPU worker before loading, even on the first load after a restart. Multiple
