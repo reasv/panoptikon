@@ -10,6 +10,7 @@ use crate::media_tools::transcode::presets::TranscodeProfileConfig;
 pub const MAX_DB_NAME_LEN: usize = 64;
 pub const MAX_USERNAME_LEN: usize = 64;
 pub const CONFIG_PATH_ENV: &str = "PANOPTIKON_CONFIG_PATH";
+pub const ROOT_ENV: &str = "PANOPTIKON_ROOT";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -52,6 +53,15 @@ pub struct Settings {
     pub policies: Vec<PolicyConfig>,
     #[serde(default)]
     pub inference_local: InferenceLocalConfig,
+    /// Values load clamped rather than rejected, replayed by
+    /// [`Settings::log_warnings`] once logging exists.
+    #[serde(skip)]
+    clamped: Vec<String>,
+    /// An explicitly named config file (`--config` or
+    /// `PANOPTIKON_CONFIG_PATH`) that does not exist, so the built-in
+    /// defaults were loaded instead; replayed by [`Settings::log_warnings`].
+    #[serde(skip)]
+    missing_config: Option<PathBuf>,
 }
 
 fn default_data_folder() -> PathBuf {
@@ -180,6 +190,17 @@ pub struct InferenceLocalConfig {
     /// TTL sweeper period in seconds (Python: 10).
     #[serde(default = "default_inference_sweep_interval_secs")]
     pub sweep_interval_secs: u64,
+    /// How many models may stream their weights into **one GPU** at a time;
+    /// default 1, and 0 is read as 1. See docs/inferio-worker-protocol.md.
+    #[serde(default = "default_max_concurrent_loads")]
+    pub max_concurrent_loads: usize,
+    /// First window of the per-model load-failure cooldown, in seconds, which
+    /// doubles per consecutive failure. Default 2; **0 disables it**.
+    #[serde(default = "default_load_failure_cooldown_secs")]
+    pub load_failure_cooldown_secs: u64,
+    /// Ceiling on that window, in seconds. Default: 300.
+    #[serde(default = "default_load_failure_cooldown_max_secs")]
+    pub load_failure_cooldown_max_secs: u64,
     /// Optional worker lifecycle deadline overrides (protocol doc defaults:
     /// handshake 30 s, load 600 s, unload grace 10 s, terminate grace 5 s).
     /// The unload grace also bounds how long an unload waits for in-flight
@@ -202,6 +223,9 @@ pub struct InferenceLocalConfig {
     /// per impl class; no TTL by design).
     #[serde(default)]
     pub prewarm: PrewarmSettings,
+    /// `[inference_local.vram]`: the per-GPU admission budget levers.
+    #[serde(default)]
+    pub vram: VramConfig,
     /// `[inference_local.python_env]`: managed-venv policy for
     /// `panoptikon setup` (accelerator choice, startup auto-setup).
     #[serde(default)]
@@ -215,8 +239,8 @@ pub struct InferenceLocalConfig {
 /// never touched (setup refuses to operate on any other path).
 #[derive(Debug, Clone, Deserialize)]
 pub struct PythonEnvConfig {
-    /// Accelerator variant for the locked sync: "auto" (detect CUDA/ROCm at
-    /// setup time), "cuda", "rocm", or "cpu". Default: "auto".
+    /// Accelerator for the locked sync: "auto" (default), "cuda", "rocm",
+    /// "mps" or "cpu".
     #[serde(default)]
     pub accelerator: Accelerator,
     /// Run `panoptikon setup` automatically at startup (gateway and
@@ -243,13 +267,14 @@ impl Default for PythonEnvConfig {
 #[serde(rename_all = "lowercase")]
 pub enum Accelerator {
     /// Detect at setup time: CUDA if an NVIDIA driver is present, ROCm on
-    /// Linux with a ROCm install, otherwise CPU (macOS always uses the
-    /// default PyPI wheels, which include MPS on Apple Silicon).
+    /// Linux with a ROCm install, MPS on Apple Silicon, otherwise CPU.
     #[default]
     Auto,
     Cuda,
     Rocm,
     Cpu,
+    /// Apple Silicon's Metal backend (installs the same wheels as `cpu`).
+    Mps,
 }
 
 /// `[inference_local.prewarm]` (design §8, policy decided 2026-07-05).
@@ -268,6 +293,93 @@ pub struct PrewarmSettings {
     /// have no index DBs. Default: empty.
     #[serde(default)]
     pub always_warm: Vec<String>,
+}
+
+/// Widest honoured `[inference_local.vram] margin` (withhold other processes'
+/// usage once more). Larger values are clamped at load, not rejected, so an
+/// upgrade never stops a server over a value that loaded before.
+pub const MAX_VRAM_MARGIN: f64 = 1.0;
+
+/// What a larger batch size has to gain before it is kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchSizing {
+    /// 5 % per doubling on a GPU, 15 % where models share the RAM with
+    /// everything else. A test runs at most twice the current size.
+    #[default]
+    Balanced,
+    /// 2 % per doubling, on every device.
+    Throughput,
+}
+
+/// `[inference_local.vram]`: how much of each GPU the orchestrator may admit
+/// work into. See panoptikon/README.md "VRAM budgets".
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VramConfig {
+    /// Headroom over other processes' usage; default 0.10, but absent is not
+    /// the same as a written `0.10` (see panoptikon/README.md).
+    #[serde(default)]
+    pub margin: Option<f64>,
+    /// Fraction of capacity used for admission. Physical usage can exceed it.
+    #[serde(default)]
+    pub cap_fraction: Option<f64>,
+    /// The throughput knee's bucket-dispersion band; absent takes the default
+    /// for the device kind.
+    #[serde(default)]
+    pub knee_max_bucket_dispersion: Option<f64>,
+    #[serde(default)]
+    pub batch_sizing: BatchSizing,
+    /// Per-GPU overrides keyed by GPU UUID; absent keys inherit. A server-wide
+    /// `cap_fraction` cannot be turned off for one GPU (TOML has no `null`).
+    #[serde(default)]
+    pub gpu: BTreeMap<String, VramOverride>,
+}
+
+/// One GPU's overrides of `[inference_local.vram]`; absent fields inherit.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VramOverride {
+    #[serde(default)]
+    pub margin: Option<f64>,
+    #[serde(default)]
+    pub cap_fraction: Option<f64>,
+    #[serde(default)]
+    pub knee_max_bucket_dispersion: Option<f64>,
+    #[serde(default)]
+    pub batch_sizing: Option<BatchSizing>,
+}
+
+impl VramConfig {
+    /// One GPU's overrides. UUID matching ignores case but is otherwise exact.
+    fn overrides(&self, uuid: &str) -> Option<&VramOverride> {
+        self.gpu.get(uuid).or_else(|| {
+            self.gpu
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(uuid))
+                .map(|(_, value)| value)
+        })
+    }
+
+    pub fn batch_sizing_for(&self, uuid: &str) -> BatchSizing {
+        let own = self.overrides(uuid).and_then(|over| over.batch_sizing);
+        own.unwrap_or(self.batch_sizing)
+    }
+
+    /// The `(margin, cap_fraction, knee_max_bucket_dispersion)` for one GPU.
+    pub fn for_gpu(&self, uuid: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
+        match self.overrides(uuid) {
+            Some(over) => (
+                over.margin.or(self.margin),
+                over.cap_fraction.or(self.cap_fraction),
+                over.knee_max_bucket_dispersion
+                    .or(self.knee_max_bucket_dispersion),
+            ),
+            None => (
+                self.margin,
+                self.cap_fraction,
+                self.knee_max_bucket_dispersion,
+            ),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -292,6 +404,18 @@ fn default_inference_sweep_interval_secs() -> u64 {
     10
 }
 
+fn default_max_concurrent_loads() -> usize {
+    1
+}
+
+fn default_load_failure_cooldown_secs() -> u64 {
+    2
+}
+
+fn default_load_failure_cooldown_max_secs() -> u64 {
+    300
+}
+
 impl Default for InferenceLocalConfig {
     fn default() -> Self {
         Self {
@@ -302,12 +426,16 @@ impl Default for InferenceLocalConfig {
             pythonpath: Vec::new(),
             default_max_batch: default_inference_max_batch(),
             sweep_interval_secs: default_inference_sweep_interval_secs(),
+            max_concurrent_loads: default_max_concurrent_loads(),
+            load_failure_cooldown_secs: default_load_failure_cooldown_secs(),
+            load_failure_cooldown_max_secs: default_load_failure_cooldown_max_secs(),
             handshake_secs: None,
             load_secs: None,
             unload_grace_secs: None,
             terminate_grace_secs: None,
             port: None,
             prewarm: PrewarmSettings::default(),
+            vram: VramConfig::default(),
             python_env: PythonEnvConfig::default(),
         }
     }
@@ -428,7 +556,9 @@ fn default_loader_concurrency() -> usize {
 }
 
 fn default_intermediate_data_budget_mb() -> u64 {
-    1024
+    // At most two encoded windows on a small gateway. An explicit [jobs]
+    // budget bypasses this default, including values above the default cap.
+    (2 * crate::inferio::dispatch::max_window_bytes() as u64 / (1024 * 1024)).min(1024)
 }
 
 fn default_image_decode_memory_limit_mb() -> u64 {
@@ -1065,10 +1195,15 @@ impl MethodsSpec {
 
 impl Settings {
     pub fn load(config_path: Option<PathBuf>) -> Result<Self> {
-        let config_path = match config_path {
-            Some(path) => path,
-            None => default_config_path()?,
-        };
+        match config_path {
+            Some(path) => Self::load_file(path, true),
+            None => Self::load_file(default_config_path()?, false),
+        }
+    }
+
+    /// `explicit`: the path was asked for rather than defaulted, so its
+    /// absence is reported once logging is up.
+    fn load_file(config_path: PathBuf, explicit: bool) -> Result<Self> {
         let mut builder = config::Config::builder()
             .set_default("server.host", "127.0.0.1")?
             .set_default("server.port", 6342)?
@@ -1087,19 +1222,26 @@ impl Settings {
                 "search.cache_size_max_mb",
                 default_search_cache_size_max_mb() as i64,
             )?;
-        // A missing config file is fine (defaults only), matching the old
-        // `required(false)` behavior. There is no env override layer: env
-        // vars influence configuration exclusively through `${VAR}`
+        // A missing config file loads the defaults only, matching the old
+        // `required(false)` behavior; an explicit one also warns. There is
+        // no env override layer: env vars influence configuration
+        // exclusively through `${VAR}`
         // templating inside the file's string values — including
         // numeric/boolean keys, via whole-value templates like
         // `port = "${PORT:-6342}"` (the config crate coerces the
         // substituted string at deserialization; regression-tested below).
-        if let Some(source) = templated_file_source(&config_path)? {
+        let source = templated_file_source(&config_path)?;
+        let missing = source.is_none();
+        if let Some(source) = source {
             builder = builder.add_source(source);
         }
 
         let mut settings: Settings = builder.build()?.try_deserialize()?;
+        if explicit && missing {
+            settings.missing_config = Some(config_path);
+        }
         settings.normalize_empty_paths();
+        settings.clamp_vram_margins();
         let loopback_synthesized = settings.apply_inference_default();
         settings.validate(loopback_synthesized)?;
         Ok(settings)
@@ -1194,6 +1336,7 @@ impl Settings {
         self.validate_rulesets()?;
         self.validate_policies()?;
         self.validate_inference_endpoints()?;
+        self.validate_inference_vram()?;
         self.validate_ui()?;
         self.validate_transcode()?;
         if loopback_synthesized {
@@ -1206,6 +1349,19 @@ impl Settings {
     /// is initialized (logging needs the settings, so tracing events emitted
     /// during `Settings::load` itself would be dropped).
     pub fn log_warnings(&self) {
+        if let Some(path) = &self.missing_config {
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            tracing::warn!(
+                "config file '{}' (from --config or {CONFIG_PATH_ENV}) does not exist; \
+                 running on built-in defaults: listening on {} with no access policies, \
+                 so requests are refused (403 no_policy)",
+                path.display(),
+                self.listen_addr()
+            );
+        }
+        for message in &self.clamped {
+            tracing::warn!("{message}");
+        }
         self.warn_inference_local();
     }
 
@@ -1289,6 +1445,98 @@ impl Settings {
                     endpoint.port
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Clamps every `margin` above [`MAX_VRAM_MARGIN`] to it, recording one
+    /// warning per key (typically a `margin = 10` meant as 10 %).
+    fn clamp_vram_margins(&mut self) {
+        let mut clamped = Vec::new();
+        let mut clamp = |where_: &str, margin: &mut Option<f64>| {
+            let Some(value) = *margin else { return };
+            if !value.is_finite() || value <= MAX_VRAM_MARGIN {
+                return;
+            }
+            clamped.push(format!(
+                "{where_} margin {value} is above the maximum {MAX_VRAM_MARGIN} and was \
+                 clamped to it; it is a fraction of other processes' VRAM usage, e.g. 0.10 \
+                 for 10% — to reserve a share of the whole card use cap_fraction"
+            ));
+            *margin = Some(MAX_VRAM_MARGIN);
+        };
+        clamp(
+            "inference_local.vram",
+            &mut self.inference_local.vram.margin,
+        );
+        for (uuid, over) in &mut self.inference_local.vram.gpu {
+            clamp(
+                &format!("inference_local.vram.gpu.\"{uuid}\""),
+                &mut over.margin,
+            );
+        }
+        self.clamped = clamped;
+    }
+
+    /// `[inference_local.vram]`: a number that is not a fraction at all is
+    /// rejected; a too-wide margin is clamped by [`Self::clamp_vram_margins`].
+    fn validate_inference_vram(&self) -> Result<()> {
+        let vram = &self.inference_local.vram;
+        let check = |where_: &str,
+                     margin: Option<f64>,
+                     cap: Option<f64>,
+                     band: Option<f64>|
+         -> Result<()> {
+            if let Some(margin) = margin
+                && (!margin.is_finite() || margin < 0.0)
+            {
+                anyhow::bail!(
+                    "{where_} margin must be a finite number >= 0 (got {margin}); it is a \
+                     fraction of other processes' VRAM usage, e.g. 0.10 for 10%"
+                );
+            }
+            if let Some(cap) = cap
+                && (!cap.is_finite() || cap <= 0.0 || cap > 1.0)
+            {
+                anyhow::bail!(
+                    "{where_} cap_fraction must be a finite number in (0, 1] (got {cap}); \
+                         it is a fraction of the GPU's total VRAM, e.g. 0.90 for 90%"
+                );
+            }
+            if let Some(band) = band
+                && (!band.is_finite() || band <= 0.0 || band > 1.0)
+            {
+                anyhow::bail!(
+                    "{where_} knee_max_bucket_dispersion must be a finite number in (0, 1] \
+                     (got {band}); it is a relative median absolute deviation of the \
+                     throughput inside one batch-size bucket, e.g. 0.20 for 20%"
+                );
+            }
+            Ok(())
+        };
+        check(
+            "inference_local.vram",
+            vram.margin,
+            vram.cap_fraction,
+            vram.knee_max_bucket_dispersion,
+        )?;
+        // Case-duplicate keys: see `reject_case_duplicate_gpu_keys`.
+        for (uuid, over) in &vram.gpu {
+            if uuid.trim().is_empty() {
+                anyhow::bail!(
+                    "inference_local.vram.gpu keys must be device keys — the ones \
+                     GET /api/inference/health lists ('GPU-…' as nvidia-smi -L prints \
+                     them on CUDA; 'GPU-<16 hex>' or 'GPU-BDF-0000:03:00.0' on ROCm); \
+                     one entry has an empty key"
+                );
+            }
+            check(
+                &format!("inference_local.vram.gpu.\"{uuid}\""),
+                over.margin.or(vram.margin),
+                over.cap_fraction.or(vram.cap_fraction),
+                over.knee_max_bucket_dispersion
+                    .or(vram.knee_max_bucket_dispersion),
+            )?;
         }
         Ok(())
     }
@@ -1629,8 +1877,9 @@ fn templated_file_source(
                 .with_context(|| format!("failed to read config file {}", path.display()));
         }
     };
-    let mut value: toml::Value = toml::from_str(&text)
-        .with_context(|| format!("failed to parse config file {}", path.display()))?;
+    let mut value: toml::Value =
+        toml::from_str(&text).map_err(|err| toml_parse_error(path, &text, &err))?;
+    reject_case_duplicate_gpu_keys(&value, path)?;
     crate::env_template::substitute_toml_value(&mut value, path)?;
     // Re-serialize the substituted tree: the TOML serializer escapes
     // whatever the env values contained (backslashes, quotes), so this can
@@ -1641,6 +1890,58 @@ fn templated_file_source(
         &substituted,
         config::FileFormat::Toml,
     )))
+}
+
+/// A TOML syntax error by position only. `toml`'s own `Display` quotes the
+/// offending line, which may hold a secret such as `policy_token_key`.
+fn toml_parse_error(path: &std::path::Path, text: &str, err: &toml::de::Error) -> anyhow::Error {
+    let message = err.message().trim_end();
+    let Some(span) = err.span() else {
+        return anyhow::anyhow!("failed to parse config file {}: {message}", path.display());
+    };
+    let before = text.get(..span.start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    anyhow::anyhow!(
+        "failed to parse config file {} at line {line}, column {column}: {message}",
+        path.display()
+    )
+}
+
+/// Reject two `[inference_local.vram.gpu."…"]` tables naming one GPU in
+/// different cases. Checked on the raw document, because the `config` crate
+/// folds key case before a `Settings` exists.
+fn reject_case_duplicate_gpu_keys(value: &toml::Value, path: &std::path::Path) -> Result<()> {
+    // The config loader also folds the enclosing table names. Collect
+    // every spelling so two overrides cannot meet only after validation.
+    fn sections<'a>(
+        parent: &'a toml::Value,
+        name: &'static str,
+    ) -> impl Iterator<Item = &'a toml::Value> {
+        parent
+            .as_table()
+            .into_iter()
+            .flatten()
+            .filter_map(move |(key, child)| key.eq_ignore_ascii_case(name).then_some(child))
+    }
+
+    let keys = sections(value, "inference_local")
+        .flat_map(|local| sections(local, "vram"))
+        .flat_map(|vram| sections(vram, "gpu"))
+        .filter_map(toml::Value::as_table)
+        .flat_map(|gpu| gpu.keys());
+    let mut folded: BTreeMap<String, &String> = BTreeMap::new();
+    for key in keys {
+        if let Some(first) = folded.insert(key.to_ascii_lowercase(), key) {
+            anyhow::bail!(
+                "{}: inference_local.vram.gpu has two entries for the same GPU \
+                 (\"{first}\" and \"{key}\") under paths differing only in case. \
+                 Table names and device keys are case-insensitive. Keep a single budget.",
+                path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn validate_db_policy(label: &str, policy: &DbPolicy) -> Result<()> {
@@ -2106,6 +2407,402 @@ base_url = "http://127.0.0.1:6342"
         assert!(Settings::load(Some(path)).is_err());
     }
 
+    /// A base config with no `[inference_local.vram]` section, for the budget
+    /// tests below.
+    fn vram_base() -> &'static str {
+        r#"
+[server]
+host = "127.0.0.1"
+port = 9155
+
+[upstreams.ui]
+base_url = "http://127.0.0.1:6339"
+
+[upstreams.api]
+base_url = "http://127.0.0.1:6342"
+"#
+    }
+
+    /// `[inference_local.vram]` parsing: absent stays absent (the ledger's
+    /// default fraction and its 1 GiB reserve cap then apply), live values
+    /// override, and per-GPU entries inherit whatever they do not state.
+    ///
+    /// The distinction matters as much as the overrides here: the shipped
+    /// TOMLs carry these keys as *comments only* precisely so a future change
+    /// to the default reaches existing users, which only works while absence
+    /// resolves to `None` rather than to a number indistinguishable from one
+    /// the user wrote.
+    #[test]
+    fn vram_config_defaults_live_values_and_per_gpu_inheritance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.toml");
+        let base = vram_base();
+
+        std::fs::write(&path, base).unwrap();
+        let vram = Settings::load(Some(path.clone()))
+            .unwrap()
+            .inference_local
+            .vram;
+        assert_eq!(vram.margin, None, "absent section states no opinion");
+        assert_eq!(
+            vram.cap_fraction, None,
+            "the server lever is off by default"
+        );
+        assert!(vram.gpu.is_empty());
+        assert_eq!(vram.for_gpu("GPU-anything"), (None, None, None));
+
+        std::fs::write(
+            &path,
+            format!(
+                "{base}\n[inference_local.vram]\nmargin = 0.25\ncap_fraction = 0.90\n\
+                 \n[inference_local.vram.gpu.\"GPU-aaaa\"]\nmargin = 0.5\n\
+                 batch_sizing = \"throughput\"\n\
+                 \n[inference_local.vram.gpu.\"GPU-bbbb\"]\ncap_fraction = 0.5\n\
+                 \n[inference_local.vram.gpu.\"GPU-dddd\"]\n\
+                 knee_max_bucket_dispersion = 0.35\n"
+            ),
+        )
+        .unwrap();
+        let vram = Settings::load(Some(path.clone()))
+            .unwrap()
+            .inference_local
+            .vram;
+        assert_eq!(
+            vram.for_gpu("GPU-cccc"),
+            (Some(0.25), Some(0.90), None),
+            "no override"
+        );
+        assert_eq!(
+            vram.for_gpu("GPU-aaaa"),
+            (Some(0.5), Some(0.90), None),
+            "margin overridden, cap_fraction inherited"
+        );
+        assert_eq!(
+            vram.for_gpu("GPU-bbbb"),
+            (Some(0.25), Some(0.5), None),
+            "cap_fraction overridden, margin inherited"
+        );
+        assert_eq!(
+            vram.for_gpu("gpu-AAAA"),
+            (Some(0.5), Some(0.90), None),
+            "UUID matching is case-insensitive: NVML prints lower-case hex and a \
+             user pasting an upper-case copy must not silently get the default"
+        );
+        assert_eq!(
+            vram.for_gpu("GPU-dddd"),
+            (Some(0.25), Some(0.90), Some(0.35)),
+            "the knee band overrides and inherits on the same rule as the rest"
+        );
+        assert_eq!(vram.batch_sizing_for("gpu-AAAA"), BatchSizing::Throughput);
+        assert_eq!(vram.batch_sizing_for("GPU-bbbb"), BatchSizing::Balanced);
+
+        // margin = 0 is a legitimate setting (a headless box, or a card the
+        // ledger has to itself) and must survive as 0 rather than falling back
+        // to the default.
+        std::fs::write(
+            &path,
+            format!("{base}\n[inference_local.vram]\nmargin = 0.0\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::load(Some(path))
+                .unwrap()
+                .inference_local
+                .vram
+                .for_gpu("GPU-aaaa"),
+            (Some(0.0), None, None),
+            "and a written 0 is a written 0, not an absent margin: it takes the \
+             uncapped user-margin rule, which reserves nothing at all"
+        );
+    }
+
+    /// A value that is not a fraction at all is rejected at config load —
+    /// including inside a per-GPU override, which is the easier place to
+    /// typo. A margin that is merely too wide is clamped instead, below.
+    #[test]
+    fn vram_config_rejects_impossible_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.toml");
+        let base = vram_base();
+        for bad in [
+            "[inference_local.vram]\nmargin = -0.1\n",
+            "[inference_local.vram]\nmargin = nan\n",
+            "[inference_local.vram]\ncap_fraction = 0.0\n",
+            "[inference_local.vram]\ncap_fraction = 1.5\n",
+            "[inference_local.vram]\ncap_fraction = -0.5\n",
+            "[inference_local.vram]\ncap_fraction = inf\n",
+            "[inference_local.vram.gpu.\"GPU-aaaa\"]\nmargin = -1.0\n",
+            "[inference_local.vram.gpu.\"GPU-aaaa\"]\ncap_fraction = 2.0\n",
+            "[inference_local.vram]\nknee_max_bucket_dispersion = 0.0\n",
+            "[inference_local.vram]\nknee_max_bucket_dispersion = 1.5\n",
+            "[inference_local.vram]\nknee_max_bucket_dispersion = nan\n",
+            "[inference_local.vram.gpu.\"GPU-aaaa\"]\nknee_max_bucket_dispersion = -0.2\n",
+        ] {
+            std::fs::write(&path, format!("{base}\n{bad}")).unwrap();
+            let err =
+                Settings::load(Some(path.clone())).expect_err(&format!("{bad} should be rejected"));
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("inference_local.vram"),
+                "the error must name the offending key: {message}"
+            );
+        }
+        // Both boundaries are legal: "all of it", and "withhold as much again
+        // as the other processes are using".
+        std::fs::write(
+            &path,
+            format!("{base}\n[inference_local.vram]\ncap_fraction = 1.0\nmargin = 1.0\n"),
+        )
+        .unwrap();
+        Settings::load(Some(path)).expect("the boundaries are the widest legal values");
+    }
+
+    /// "10 %" written as 10 withholds eleven times what other processes use,
+    /// which floors the limit at 0 on every GPU — and escapes the default
+    /// reserve cap, the key being present. It is still a value that loaded
+    /// yesterday, so it is clamped with a warning naming the key and the
+    /// bound, never rejected: no upgrade may stop a server starting.
+    #[test]
+    fn a_margin_above_the_bound_is_clamped_not_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.toml");
+        let base = vram_base();
+        std::fs::write(
+            &path,
+            format!(
+                "{base}\n[inference_local.vram]\nmargin = 10\n\
+                 [inference_local.vram.gpu.\"GPU-aaaa\"]\nmargin = 2.0\n"
+            ),
+        )
+        .unwrap();
+
+        let settings = Settings::load(Some(path)).expect("a wide margin must still start");
+
+        assert_eq!(settings.inference_local.vram.margin, Some(MAX_VRAM_MARGIN));
+        assert_eq!(
+            settings.inference_local.vram.gpu["gpu-aaaa"].margin,
+            Some(MAX_VRAM_MARGIN)
+        );
+        assert_eq!(settings.clamped.len(), 2, "one warning per clamped key");
+        assert!(
+            settings.clamped.iter().any(|warning| {
+                warning.starts_with("inference_local.vram margin 10")
+                    && warning.contains(&format!("maximum {MAX_VRAM_MARGIN}"))
+            }),
+            "the warning must name the key, the value and the bound: {:?}",
+            settings.clamped
+        );
+        assert!(
+            settings.clamped.iter().any(
+                |warning| warning.starts_with("inference_local.vram.gpu.\"gpu-aaaa\" margin 2")
+            ),
+            "a per-GPU override is clamped and named too: {:?}",
+            settings.clamped
+        );
+    }
+
+    /// Two keys naming the same GPU with different cases are a config error,
+    /// not a race. `for_gpu` folds case, so both entries claim the same
+    /// GPU; picking one by map order would silently ignore the other and the
+    /// user would have no way to tell which budget is in force.
+    #[test]
+    fn vram_config_rejects_case_duplicate_device_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n[inference_local.vram.gpu.\"GPU-aaaa\"]\nmargin = 0.2\n\
+                 \n[inference_local.vram.gpu.\"GPU-AAAA\"]\nmargin = 0.4\n",
+                vram_base()
+            ),
+        )
+        .unwrap();
+        let message = format!(
+            "{:#}",
+            Settings::load(Some(path.clone())).expect_err("the duplicate must be rejected")
+        );
+        assert!(
+            message.contains("differing only in case"),
+            "the error must explain the collision: {message}"
+        );
+        // Two genuinely different GPUs are of course fine.
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n[inference_local.vram.gpu.\"GPU-aaaa\"]\nmargin = 0.2\n\
+                 \n[inference_local.vram.gpu.\"GPU-bbbb\"]\nmargin = 0.4\n",
+                vram_base()
+            ),
+        )
+        .unwrap();
+        Settings::load(Some(path)).expect("two distinct GPUs are not a duplicate");
+    }
+
+    /// Alternate spellings of parent tables must not hide a duplicate
+    /// device. Distinct devices still merge across those tables, including
+    /// a quoted ROCm PCI identifier with a dot in its name.
+    #[test]
+    fn vram_config_folds_enclosing_tables_when_checking_duplicates() {
+        for (first, second) in [
+            ("inference_local.vram.GPU", "inference_local.vram.GPU"),
+            ("INFERENCE_LOCAL.vram.gpu", "inference_local.vram.gpu"),
+            ("inference_local.VRAM.gpu", "inference_local.vram.gpu"),
+            ("inference_local.vram.GPU", "inference_local.vram.gpu"),
+        ] {
+            let err = load_from(&format!(
+                "[{first}.\"GPU-A\"]\nmargin = 0.1\n[{second}.\"gpu-a\"]\nmargin = 0.5\n"
+            ))
+            .expect_err("the two paths identify the same device");
+            assert!(
+                err.to_string().contains("differing only in case"),
+                "{err:#}"
+            );
+        }
+        let settings = load_from(
+            "[INFERENCE_LOCAL.VRAM.GPU.\"GPU-BDF-0000:03:00.0\"]\nmargin = 0.2\n\
+             [inference_local.vram.gpu.\"GPU-B\"]\ncap_fraction = 0.5\n",
+        )
+        .unwrap();
+        let budgets = settings.inference_local.vram;
+        assert_eq!(
+            budgets.for_gpu("GPU-BDF-0000:03:00.0"),
+            (Some(0.2), None, None)
+        );
+        assert_eq!(budgets.for_gpu("GPU-B"), (None, Some(0.5), None));
+    }
+
+    /// The `[inference_local.vram]` block in every shipped profile, checked two
+    /// ways.
+    ///
+    /// **As shipped**: the table header is live and the table is empty, so
+    /// every key resolves to its `#[serde(default)]` — which is the whole
+    /// reason the keys are comments (a live line would freeze on the user's
+    /// disk forever, per CLAUDE.md's config-authoring rules). The live *header*
+    /// freezes nothing and is what stops a user's half-uncommented `margin =`
+    /// from landing in whichever table happens to precede it.
+    ///
+    /// **With the examples uncommented**: each key lands in the section it was
+    /// written under and parses to the value the comment advertises. Comment
+    /// blocks drift silently; this is what makes them fail loudly instead.
+    #[test]
+    fn shipped_profiles_ship_a_live_empty_vram_table_with_working_examples() {
+        /// The `[inference_local.vram]` sub-tree of a raw profile.
+        fn vram_of(text: &str, name: &str) -> VramConfig {
+            let doc: toml::Value =
+                toml::from_str(text).unwrap_or_else(|err| panic!("{name}.toml is not TOML: {err}"));
+            doc.get("inference_local")
+                .and_then(|local| local.get("vram"))
+                .unwrap_or_else(|| panic!("{name}.toml has no [inference_local.vram] table"))
+                .clone()
+                .try_into()
+                .unwrap_or_else(|err| panic!("{name}.toml's vram table is unusable: {err}"))
+        }
+
+        for name in ["default", "desktop", "desktop-dev", "docker", "nixos"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("config")
+                .join("server")
+                .join(format!("{name}.toml"));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
+            assert!(
+                text.lines()
+                    .any(|line| line.trim() == "[inference_local.vram]"),
+                "{name}.toml must carry the table header as a LIVE line"
+            );
+
+            let shipped = vram_of(&text, name);
+            assert_eq!(
+                shipped.margin, None,
+                "{name}.toml as shipped must state no margin, so the code's \
+                 default fraction and its reserve cap both apply"
+            );
+            assert_eq!(shipped.cap_fraction, None, "{name}.toml: cap is off");
+            assert_eq!(
+                shipped.knee_max_bucket_dispersion, None,
+                "{name}.toml states no knee band, so the shipped per-device-kind \
+                 one applies and can be changed centrally"
+            );
+            assert!(shipped.gpu.is_empty(), "{name}.toml ships no GPU override");
+
+            // Now uncomment exactly the example keys — what a user does — and
+            // check each one lands where its comment says it does.
+            let mut in_block = false;
+            let uncommented: Vec<String> = text
+                .lines()
+                .map(|line| {
+                    if line.trim() == "[inference_local.vram]" {
+                        in_block = true;
+                        return line.to_owned();
+                    }
+                    if line.starts_with('[') {
+                        // Any other live table header ends the block, so a
+                        // `# margin = …` belonging to some unrelated section
+                        // further down the file is never touched.
+                        in_block = false;
+                        return line.to_owned();
+                    }
+                    let Some(rest) = line.strip_prefix("# ") else {
+                        return line.to_owned();
+                    };
+                    let example = rest.starts_with("margin = ")
+                        || rest.starts_with("cap_fraction = ")
+                        || rest.starts_with("knee_max_bucket_dispersion = ")
+                        || rest.starts_with("batch_sizing = ")
+                        || rest.starts_with("[inference_local.vram.gpu.");
+                    if in_block && example {
+                        rest.to_owned()
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect();
+            let vram = vram_of(&uncommented.join("\n"), name);
+            assert_eq!(vram.margin, Some(0.10), "{name}.toml: the margin example");
+            assert_eq!(
+                vram.cap_fraction,
+                Some(0.90),
+                "{name}.toml: the cap_fraction example"
+            );
+            assert_eq!(
+                vram.knee_max_bucket_dispersion,
+                Some(0.20),
+                "{name}.toml: the knee band example"
+            );
+            assert_eq!(
+                vram.gpu.len(),
+                2,
+                "{name}.toml: exactly two per-device examples, and neither \
+                 leaked into the section above them"
+            );
+            let (uuid, over) = vram
+                .gpu
+                .iter()
+                .find(|(key, _)| key.starts_with("GPU-"))
+                .unwrap_or_else(|| panic!("{name}.toml: no GPU-UUID example key"));
+            assert_eq!(
+                over.margin,
+                Some(0.25),
+                "{name}.toml: the per-GPU example margin"
+            );
+            assert_eq!(
+                vram.for_gpu(uuid),
+                (Some(0.25), Some(0.90), Some(0.20)),
+                "{name}.toml: the override inherits the section's cap_fraction"
+            );
+            // The CPU example is the one a CPU-only host needs: it widens that
+            // device's band alone, where the section key above would have
+            // narrowed it to the accelerator's 0.20.
+            assert_eq!(
+                vram.for_gpu("CPU"),
+                (Some(0.10), Some(0.90), Some(0.35)),
+                "{name}.toml: the CPU example moves the band on that device only"
+            );
+        }
+    }
+
     /// A synthesized loopback inference upstream must be reachable through
     /// the policy layer: binding a LAN address while only localhost-only
     /// policies exist fails config load with the offending host named
@@ -2401,6 +3098,79 @@ base_url = "http://127.0.0.1:6342"
         Settings::load(Some(path))
     }
 
+    fn warnings(settings: &Settings) -> Vec<String> {
+        crate::test_utils::captured_logs(|| settings.log_warnings())
+            .into_iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .map(|(_, message)| message)
+            .collect()
+    }
+
+    /// An explicit config path that does not exist still starts on the
+    /// defaults, but warns with the path as resolved and the defaulted
+    /// listener. An absent default path, or an existing file, stays silent.
+    #[test]
+    fn an_absent_explicit_config_warns_with_its_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.toml");
+        let settings = Settings::load(Some(path.clone())).unwrap();
+        let warned = warnings(&settings);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].starts_with(&format!("config file '{}' ", path.display()))
+                && warned[0].contains("listening on 127.0.0.1:6342 with no access policies"),
+            "{}",
+            warned[0]
+        );
+
+        // A relative path is named as resolved under the root (cwd).
+        let relative = PathBuf::from(format!("absent-{}.toml", std::process::id()));
+        assert!(!relative.exists());
+        let warned = warnings(&Settings::load(Some(relative.clone())).unwrap());
+        let resolved = std::path::absolute(&relative).unwrap();
+        assert!(
+            warned[0].starts_with(&format!("config file '{}' ", resolved.display())),
+            "{warned:?}"
+        );
+
+        assert!(warnings(&Settings::load_file(path.clone(), false).unwrap()).is_empty());
+        std::fs::write(&path, "").unwrap();
+        assert!(warnings(&Settings::load(Some(path)).unwrap()).is_empty());
+    }
+
+    /// A syntax error names the file and position, never the offending line,
+    /// which may hold a secret.
+    #[test]
+    fn a_toml_syntax_error_does_not_quote_the_file() {
+        let err = load_from("[server]\npolicy_token_key = \"hunter2-secret\" trailing\n")
+            .expect_err("invalid TOML must not load");
+        for shown in [format!("{err:#}"), format!("{err:?}")] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(
+                shown.contains("failed to parse config file")
+                    && shown.contains(" at line 2, column "),
+                "{shown}"
+            );
+        }
+    }
+
+    /// A config path that exists but cannot be read as text fails as a read
+    /// error, distinct from both absence and a syntax error.
+    #[test]
+    fn an_unreadable_config_is_a_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_utf8 = dir.path().join("binary.toml");
+        std::fs::write(&not_utf8, [0xff, 0xfe, b'\n']).unwrap();
+        for path in [dir.path().to_path_buf(), not_utf8] {
+            let err = Settings::load(Some(path.clone())).expect_err("unreadable config must fail");
+            let shown = format!("{err:#}");
+            assert!(
+                shown.starts_with(&format!("failed to read config file {}: ", path.display())),
+                "{shown}"
+            );
+        }
+    }
+
     use crate::test_utils::env_lock;
 
     /// `[[server.endpoints]]` parse (host defaults to `server.host`), and
@@ -2615,6 +3385,7 @@ folder_command = "explorer {{folder}}"
 
 [jobs]
 atomic_extraction_jobs = true
+intermediate_data_budget_mb = 1536
 image_decode_memory_limit_mb = 2048
 "#
         ))
@@ -2632,6 +3403,7 @@ image_decode_memory_limit_mb = 2048
             Some("explorer {folder}")
         );
         assert!(settings.jobs.atomic_extraction_jobs);
+        assert_eq!(settings.jobs.intermediate_data_budget_mb, 1536);
         assert_eq!(settings.jobs.image_decode_memory_limit_mb, 2048);
 
         let runtime = settings.runtime_config();

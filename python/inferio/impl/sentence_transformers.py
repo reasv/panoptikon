@@ -1,7 +1,13 @@
+import json
 import logging
 from typing import Dict, List, Sequence, Type
 
-from inferio.impl.utils import clear_cache, get_device, serialize_array
+from inferio.impl.utils import (
+    clear_cache,
+    get_device,
+    run_with_oom_retry,
+    serialize_array,
+)
 from inferio.model import InferenceModel
 from inferio.inferio_types import PredictionInput
 
@@ -23,6 +29,8 @@ class SentenceTransformersModel(InferenceModel):
         self.query_prompt_name = query_prompt_name_map
         self.combine_threshold = combine_threshold
         self._model_loaded: bool = False
+        # Token counts of the window being priced, reused by `predict`.
+        self._token_counts: Dict[str, int] = {}
 
     @classmethod
     def name(cls) -> str:
@@ -30,14 +38,21 @@ class SentenceTransformersModel(InferenceModel):
 
     def load(self) -> None:
         from sentence_transformers import SentenceTransformer
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         if self._model_loaded:
             return
 
         self.devices = get_device()
+        # Use the resolved device rather than SentenceTransformer's own probe;
+        # an explicit `init_args.device` still wins.
+        init_args = dict(self.init_args)
+        init_args.setdefault("device", str(self.devices[0]))
         self.model = SentenceTransformer(
             model_name_or_path=self.model_name,
-            **self.init_args,
+            **init_args,
         )
         self.pool = None
         # if len(self.devices) > 1:
@@ -45,6 +60,27 @@ class SentenceTransformersModel(InferenceModel):
         self._model_loaded = True
 
     def predict(self, inputs: Sequence[PredictionInput]) -> List[bytes]:
+        # One batch can hold a search (`task`, so a prompt) and a job's texts.
+        groups: dict[str, List[int]] = {}
+        for idx, inp in enumerate(inputs):
+            assert isinstance(
+                inp.data, dict
+            ), f"Input must be dict, got {inp.data}"
+            settings = [inp.data.get("task"), inp.data.get("args", {})]
+            groups.setdefault(
+                json.dumps(settings, sort_keys=True, default=repr), []
+            ).append(idx)
+        if len(groups) <= 1:
+            return self._predict_group(inputs)
+        outputs: List[bytes] = [b""] * len(inputs)
+        for members in groups.values():
+            results = self._predict_group([inputs[idx] for idx in members])
+            for idx, result in zip(members, results):
+                outputs[idx] = result
+        return outputs
+
+    def _predict_group(self, inputs: Sequence[PredictionInput]) -> List[bytes]:
+        """Embed inputs that share their `task` and `args`."""
         import numpy as np
 
         # Ensure the model is loaded
@@ -67,6 +103,7 @@ class SentenceTransformersModel(InferenceModel):
 
         batch_args = batch_config.get("args", {})
         assert isinstance(batch_args, dict), "Batch args must be dict"
+        batch_args = dict(batch_args)
 
         if batch_config.get("task") in self.query_prompt_name:
             task = batch_config.get("task")
@@ -85,9 +122,9 @@ class SentenceTransformersModel(InferenceModel):
         )  # Keeps track of which original text each chunk belongs to
 
         # Split texts that exceed the max_seq_length into chunks
+        token_counts = self._count_tokens(input_strings)
         for idx, text in enumerate(input_strings):
-            tokens = tokenizer.encode(text, truncation=False)
-            if len(tokens) <= max_seq_length:
+            if token_counts[idx] <= max_seq_length:
                 all_chunks.append(text)
                 chunk_map.append(idx)
             else:
@@ -106,13 +143,32 @@ class SentenceTransformersModel(InferenceModel):
                 **batch_args,
             )
         else:
-            embeddings = self.model.encode(
-                all_chunks,
-                normalize_embeddings=False,
-                batch_size=len(input_strings),
-                **self.inf_args,
-                **batch_args,
+            # `encode` sorts by length to limit padding. Sort here too, so
+            # slicing into batches leaves each batch as it would form it.
+            order = sorted(
+                range(len(all_chunks)), key=lambda i: -len(all_chunks[i])
             )
+
+            def encode(batch: List[int]) -> list:
+                return list(
+                    self.model.encode(
+                        [all_chunks[i] for i in batch],
+                        normalize_embeddings=False,
+                        batch_size=len(batch),
+                        **self.inf_args,
+                        **batch_args,
+                    )
+                )
+
+            encoded = run_with_oom_retry(
+                encode,
+                order,
+                initial_chunk_size=len(input_strings),
+                logger=logger,
+            )
+            embeddings = [None] * len(all_chunks)
+            for i, embedding in zip(order, encoded):
+                embeddings[i] = embedding
 
         # Initialize a list of lists to collect embeddings for each input text
         aggregated_embeddings = [[] for _ in input_strings]
@@ -142,6 +198,39 @@ class SentenceTransformersModel(InferenceModel):
             input_strings
         ), "Mismatch in input and output sizes"
         return final_embeddings
+
+    def processed_tokens(
+        self, inputs: Sequence[PredictionInput]
+    ) -> List[int | None]:
+        """Each text's padded length, up to the model's window, or None. Byte
+        prices undercount dense text (digits, OCR noise) by up to 4x."""
+        lengths: List[int | None] = [None] * len(inputs)
+        if not self._model_loaded:
+            return lengths
+        texts = {
+            idx: inp.data["text"]
+            for idx, inp in enumerate(inputs)
+            if isinstance(inp.data, dict)
+            and isinstance(inp.data.get("text"), str)
+        }
+        if not texts:
+            return lengths
+        self._token_counts = {}
+        counts = self._count_tokens(list(texts.values()))
+        self._token_counts = dict(zip(texts.values(), counts))
+        for idx, count in zip(texts, counts):
+            lengths[idx] = min(count, self.model.max_seq_length)
+        return lengths
+
+    def _count_tokens(self, texts: List[str]) -> List[int]:
+        known = self._token_counts
+        new = [text for text in dict.fromkeys(texts) if text not in known]
+        if new:
+            encoded = self.model.tokenizer(
+                new, truncation=False, verbose=False
+            )["input_ids"]
+            known = {**known, **dict(zip(new, map(len, encoded)))}
+        return [known[text] for text in texts]
 
     def unload(self) -> None:
         if self._model_loaded:

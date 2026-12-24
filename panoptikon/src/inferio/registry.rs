@@ -1,9 +1,7 @@
 //! Model registry: parses the inferio inference TOML registry and resolves
 //! per-inference-id spawn specs (impl class + constructor kwargs).
 //!
-//! This is a faithful port of the legacy Python `inferio/config.py`
-//! (python-legacy branch). The semantics that
-//! matter (verified against the Python source, cited by line):
+//! A port of the legacy Python `inferio/config.py`. The semantics that matter:
 //!
 //! - Config folders are scanned for `*.toml` in alphabetical order, built-in
 //!   folder first, then the user folder (`load_config`, config.py:100-101).
@@ -24,7 +22,8 @@
 //!   metadata (config.py:71-76); redefinition (when allowed) replaces both.
 //! - `/metadata` returns, per group, `group_metadata` and a map of id ->
 //!   id-level metadata only (`list_inference_ids`, config.py:105-118).
-//!   `impl_class`/`config` never leak into the metadata output.
+//!   For CLAP audio tracks we fill an omitted per-id decoder rate after
+//!   merging all files. `impl_class` and worker kwargs stay private.
 //! - Reload is mtime-triggered: reuse the cached snapshot only when the max
 //!   mtime over all `*.toml` files is <= the recorded mtime (config.py:90).
 //!   Python's check is `if config and mtime and latest <= mtime`, so an
@@ -37,20 +36,21 @@
 //! (`clean_dict` is a no-op for TOML-derived plain data). `ray_config` is
 //! therefore *not* forwarded to workers, matching Python.
 //!
-//! Rust-orchestrator extension (design §8, Phase 3): `config.replicas` and
-//! `config.devices` configure the per-model WorkerSet. Both are stripped
-//! from spawn kwargs exactly like `ray_config` (they are orchestrator
-//! directives, not impl constructor arguments) and, being ordinary config
-//! keys, inherit from group config like everything else. Resolution
+//! Rust-orchestrator extension (design §8): `config.replicas` and
+//! `config.devices` configure the per-model WorkerSet; both inherit from group
+//! config and are stripped from spawn kwargs like `ray_config`. Resolution
 //! (`resolve_device_pins`):
-//! - `devices = ["3", "7"]` -> 2 replicas, replica i pinned
-//!   `CUDA_VISIBLE_DEVICES=devices[i]`;
+//! - `devices = ["3", "7"]` -> 2 replicas, replica i pinned to `devices[i]`;
 //! - `replicas = N` alone -> N replicas pinned `"0"`..`"N-1"`;
 //! - neither -> 1 replica, no pin (today's behavior);
-//! - both with mismatched lengths, a non-positive/non-integer `replicas`,
-//!   or a non-array-of-strings/empty `devices` -> **registry load error**
-//!   (explicit beats silent), validated per id at load time against the
-//!   merged config so the error names the offending inference id.
+//! - mismatched lengths or invalid values -> registry load error naming the id.
+//!
+//! A `devices` index is a row of the GPU inventory: on CUDA a position in
+//! nvidia-smi order, on ROCm in the openable KFD-node order that HIP
+//! enumerates. On a host with different NVIDIA cards, or under an index mask,
+//! it is CUDA's own number. `gpu.rs` resolves it to the backend's pin form
+//! (see docs/batch-calibration-design.md, "Every worker is pinned to exactly
+//! one GPU").
 //!
 //! JSON object key order IS semantic here: Python dicts preserve insertion
 //! order, FastAPI serializes `/metadata` in that order, and the web UI
@@ -156,9 +156,8 @@ pub struct SpawnSpec {
     /// and the orchestrator-only `replicas`/`devices` keys
     /// (process_model.py:209-211 for the Python-parity part).
     pub config_kwargs: JsonValue,
-    /// Per-replica `CUDA_VISIBLE_DEVICES` pins (design §8): one entry per
-    /// replica to spawn, `None` = no pin (inherit the parent env). Always
-    /// non-empty; `vec![None]` is the single-replica default.
+    /// One device pin per replica as written in the registry (`None` = no
+    /// pin); never empty.
     pub device_pins: Vec<Option<String>>,
     /// Declared environment-backed external inputs, resolved immediately
     /// before this worker is spawned and applied explicitly to the child.
@@ -178,8 +177,27 @@ impl Registry {
         for dir in &config.config_dirs {
             load_folder(dir, &mut external_inputs, &mut groups)?;
         }
-        for (group_name, group) in &groups {
-            for (inference_id, entry) in &group.inference_ids {
+        for (group_name, group) in &mut groups {
+            for (inference_id, entry) in &mut group.inference_ids {
+                // A later file can still change group input metadata. Supply
+                // the default only on this id, since siblings can use another
+                // impl or checkpoint.
+                let model = format!("{group_name}/{inference_id}");
+                if let Some(rate) = clap_decoder_default(
+                    &model,
+                    &group.group_metadata,
+                    &entry.metadata,
+                    &entry.config,
+                    true,
+                )
+                .with_context(|| format!("invalid audio config for '{model}'"))?
+                {
+                    let spec = entry
+                        .metadata
+                        .entry("input_spec")
+                        .or_insert_with(|| serde_json::json!({}));
+                    spec["opts"]["sample_rate"] = rate.into();
+                }
                 for input_id in entry.external_inputs.keys() {
                     if !external_inputs.contains_key(input_id) {
                         bail!(
@@ -290,15 +308,29 @@ impl Registry {
                 format!("failed to resolve config for inference id '{full_inference_id}'")
             })?;
         let mut kwargs = kwargs.as_object().cloned().unwrap_or_default();
+        // A template can select CLAP or change the declared rate at spawn.
+        // It is too late to change the metadata an extractor already read.
+        if clap_decoder_default(
+            full_inference_id,
+            &group.group_metadata,
+            &entry.metadata,
+            &kwargs,
+            false,
+        )
+        .with_context(|| format!("invalid audio config for '{full_inference_id}'"))?
+        .is_some()
+        {
+            bail!(
+                "inference id '{full_inference_id}' resolved to clap at spawn. Set \
+                 metadata.input_spec.opts.sample_rate to match config.sample_rate (default 48000)"
+            );
+        }
         let impl_class = kwargs.remove("impl_class");
         // ray_config rode along in the merged config for the dropped Ray
         // mode; Python strips it before instantiation (process_model.py:211)
         // and it is NOT forwarded to workers.
         kwargs.remove("ray_config");
-        // replicas/devices are orchestrator directives (WorkerSet shape,
-        // design §8), stripped from kwargs exactly like ray_config. Load
-        // already validated them; this re-resolution can only fail if the
-        // registry was constructed without going through load().
+        // Validated at load; fails only for a Registry built without load().
         let device_pins = resolve_device_pins(&kwargs).with_context(|| {
             format!("invalid replicas/devices config for inference id '{full_inference_id}'")
         })?;
@@ -361,14 +393,82 @@ impl Registry {
     }
 }
 
+/// Bare .npy tracks carry no rate. ClapModel declares config.sample_rate
+/// (default 48 kHz) to the processor, so audio_tracks must decode at that
+/// rate. Return the rate to set where none or, at load, another one is set.
+fn clap_decoder_default(
+    model: &str,
+    group: &JsonMap<String, JsonValue>,
+    id: &JsonMap<String, JsonValue>,
+    config: &JsonMap<String, JsonValue>,
+    at_load: bool,
+) -> Result<Option<u32>> {
+    if config.get("impl_class").and_then(JsonValue::as_str) != Some("clap") {
+        return Ok(None);
+    }
+    // Extraction deep-merges input_spec, including individual opts keys.
+    let group = group.get("input_spec");
+    let id = id.get("input_spec");
+    let handler = id
+        .and_then(|s| s.get("handler"))
+        .or_else(|| group?.get("handler"));
+    if handler.and_then(JsonValue::as_str) != Some("audio_tracks") {
+        return Ok(None);
+    }
+    let group_opts = group.and_then(|s| s.get("opts"));
+    let id_opts = id.and_then(|s| s.get("opts"));
+    if id.is_some_and(|s| !s.is_object()) || id_opts.or(group_opts).is_some_and(|v| !v.is_object())
+    {
+        bail!("clap audio_tracks requires metadata.input_spec and its opts to be tables");
+    }
+    const DEFAULT_RATE: u32 = 48_000;
+    let expected = match config.get("sample_rate") {
+        None => Some(DEFAULT_RATE),
+        // Keep environment values private. Check the resolved rate at spawn.
+        Some(rate) if at_load && json_contains_template(rate) => None,
+        Some(rate) => Some(
+            rate.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| rate.as_str()?.trim().parse::<u32>().ok())
+                .filter(|n| *n > 0)
+                .context("clap config.sample_rate must be a positive integer in Hz")?,
+        ),
+    };
+    let decoder = id_opts
+        .and_then(|o| o.get("sample_rate"))
+        .or_else(|| group_opts?.get("sample_rate"));
+    let Some(rate) = decoder else {
+        return Ok(Some(expected.unwrap_or(DEFAULT_RATE)));
+    };
+    // The Rust handler accepts an integer only. A quoted rate would fall
+    // through to its 16 kHz default even if the worker accepted the string.
+    let rate = rate
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .context("clap metadata.input_spec.opts.sample_rate must be a positive integer in Hz")?;
+    let Some(expected) = expected.filter(|n| *n != rate) else {
+        return Ok(None);
+    };
+    if !at_load {
+        bail!(
+            "clap metadata.input_spec.opts.sample_rate ({rate}) must match config.sample_rate \
+             (default 48000). Set both to the checkpoint's rate in Hz"
+        );
+    }
+    tracing::warn!(
+        model,
+        "clap metadata.input_spec.opts.sample_rate ({rate}) differs from config.sample_rate; \
+         decoding audio at the model's {expected} Hz. Set both to the checkpoint's rate in Hz"
+    );
+    Ok(Some(expected))
+}
+
 /// Resolve the WorkerSet shape from a merged id config (design §8; see the
-/// module docs for the rules). Returns one entry per replica: the
-/// `CUDA_VISIBLE_DEVICES` value to pin at spawn, or `None` for no pin.
+/// module docs for the rules): one device pin (or `None`) per replica.
 fn resolve_device_pins(config: &JsonMap<String, JsonValue>) -> Result<Vec<Option<String>>> {
     // Hard ceiling on the WorkerSet size: each replica is a full Python
-    // process, so anything past this is a config typo, and the pin vector is
-    // materialized eagerly at registry load (an unbounded value would OOM at
-    // boot instead of producing a load error).
+    // process, and an unbounded value would OOM at load instead of failing it.
     const MAX_REPLICAS: usize = 64;
     let replicas = match config.get("replicas") {
         None => None,
@@ -863,6 +963,198 @@ mod tests {
             .open(path)
             .expect("open fixture file");
         file.set_modified(mtime).expect("set fixture mtime");
+    }
+
+    #[test]
+    fn clap_audio_tracks_defaults_reach_extraction_without_changing_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "a.toml",
+            r#"
+[group.custom]
+config.impl_class = "clap"
+metadata.input_spec.handler = "audio_tracks"
+metadata.input_spec.opts.max_duration = 600
+
+[group.custom.inference_ids.htsat]
+config.model_name = "laion/clap-htsat-unfused"
+
+[group.custom.inference_ids.other_rate]
+config.sample_rate = 32000
+metadata.input_spec.opts.max_tracks = 2
+
+[group.custom.inference_ids.speech]
+config.impl_class = "faster_whisper"
+
+[group.custom.inference_ids.text]
+metadata.input_spec.handler = "extracted_text"
+
+[group.clap]
+config.impl_class = "custom_audio"
+metadata.input_spec.handler = "audio_tracks"
+[group.clap.inference_ids.other]
+"#,
+        );
+        let registry = registry_for(&[dir.path()]).unwrap();
+        let metadata = registry.metadata_json();
+        let resolve = |id| crate::jobs::extraction::resolve_model_metadata(&metadata, id).unwrap();
+        assert_eq!(
+            JsonValue::Object(resolve("custom/htsat").input_handler_opts),
+            json!({"sample_rate":48000, "max_duration":600})
+        );
+        let other = resolve("custom/other_rate");
+        assert_eq!(other.input_handler_opts["sample_rate"], 32000);
+        assert_eq!(other.input_handler_opts["max_duration"], 600);
+        assert_eq!(other.input_handler_opts["max_tracks"], 2);
+        for id in ["custom/speech", "custom/text", "clap/other"] {
+            assert!(
+                !resolve(id).input_handler_opts.contains_key("sample_rate"),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            registry.spawn_spec("custom/htsat").unwrap().config_kwargs,
+            json!({"model_name":"laion/clap-htsat-unfused"})
+        );
+        assert_eq!(
+            metadata["custom"]["inference_ids"]["htsat"],
+            json!({"input_spec":{"opts":{"sample_rate":48000}}})
+        );
+    }
+
+    #[test]
+    fn clap_audio_tracks_use_final_metadata_and_effective_id_config() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "a.toml",
+            r#"
+[group.g]
+config.impl_class = "clap"
+[group.g.inference_ids.old]
+metadata.input_spec.opts.max_tracks = 2
+"#,
+        );
+        write_file(
+            dir.path(),
+            "b.toml",
+            r#"
+[group.g]
+config.sample_rate = 32000
+metadata.input_spec.handler = "audio_tracks"
+metadata.input_spec.opts.sample_rate = 48000
+[group.g.inference_ids.new]
+metadata.input_spec.opts.sample_rate = 32000
+"#,
+        );
+        let registry = registry_for(&[dir.path()]).unwrap();
+        let metadata = registry.metadata_json();
+        let old = crate::jobs::extraction::resolve_model_metadata(&metadata, "g/old").unwrap();
+        assert_eq!(old.input_handler_opts["sample_rate"], 48000);
+        assert_eq!(old.input_handler_opts["max_tracks"], 2);
+        let new = crate::jobs::extraction::resolve_model_metadata(&metadata, "g/new").unwrap();
+        assert_eq!(new.input_handler_opts["sample_rate"], 32000);
+        assert_eq!(
+            registry.spawn_spec("g/new").unwrap().config_kwargs["sample_rate"],
+            32000
+        );
+    }
+
+    /// One such entry in a user's own file must not disable every model.
+    #[test]
+    fn a_clap_rate_that_is_not_the_models_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "a.toml",
+            r#"
+[group.g]
+config.impl_class = "clap"
+metadata.input_spec.handler = "audio_tracks"
+metadata.input_spec.opts.sample_rate = 16000
+[group.g.inference_ids.default]
+[group.g.inference_ids.own]
+config.sample_rate = 32000
+metadata.input_spec.opts.sample_rate = 48000
+"#,
+        );
+        let registry = registry_for(&[dir.path()]).unwrap();
+        let metadata = registry.metadata_json();
+        for (id, rate) in [("g/default", 48000), ("g/own", 32000)] {
+            let model = crate::jobs::extraction::resolve_model_metadata(&metadata, id).unwrap();
+            assert_eq!(model.input_handler_opts["sample_rate"], rate, "{id}");
+            registry.spawn_spec(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn clap_audio_tracks_reject_invalid_rates() {
+        for invalid in [
+            "metadata.input_spec.opts.sample_rate = '48000'",
+            "metadata.input_spec.opts.sample_rate = 0",
+            "metadata.input_spec.opts.sample_rate = 4294967296",
+            "metadata.input_spec.opts = false",
+            "config.sample_rate = -1",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_file(
+                dir.path(),
+                "a.toml",
+                &format!(
+                    r#"
+[group.g]
+metadata.input_spec.handler = "audio_tracks"
+metadata.input_spec.opts.sample_rate = 48000
+[group.g.inference_ids.bad]
+config.impl_class = "clap"
+{invalid}
+"#
+                ),
+            );
+            let err = registry_for(&[dir.path()]).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("g/bad")
+                    && message.contains("clap")
+                    && (message.contains("sample_rate") || message.contains("opts")),
+                "{invalid}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn clap_audio_tracks_recheck_templated_rates_and_impl_at_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "a.toml",
+            r#"
+[group.g]
+metadata.input_spec.handler = "audio_tracks"
+config.impl_class = "clap"
+[group.g.inference_ids.good]
+config.sample_rate = "${PANOPTIKON_TEST_CLAP_RATE_UNSET:-48000}"
+[group.g.inference_ids.wrong]
+config.sample_rate = "${PANOPTIKON_TEST_CLAP_RATE_UNSET:-16000}"
+[group.g.inference_ids.late]
+config.impl_class = "${PANOPTIKON_TEST_CLAP_IMPL_UNSET:-clap}"
+"#,
+        );
+        let registry = registry_for(&[dir.path()]).unwrap();
+        registry.spawn_spec("g/good").unwrap();
+        for id in ["g/wrong", "g/late"] {
+            let err = registry.spawn_spec(id).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains(id) && message.contains("opts.sample_rate"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("16000"),
+                "resolved environment value leaked"
+            );
+        }
     }
 
     /// Loading the real built-in registry (python/inferio/config) must succeed

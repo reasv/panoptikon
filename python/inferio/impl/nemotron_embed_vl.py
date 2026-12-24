@@ -28,6 +28,10 @@ class NemotronEmbedVLModel(InferenceModel):
     in a text-indexing group: indexed text would be embedded query-side.
     """
 
+    # Every input's tokens are padded to the longest of the batch, and memory
+    # grows almost as fast as the padded length.
+    max_padding = 1.2
+
     def __init__(
         self,
         model_name_or_path: str,
@@ -58,6 +62,9 @@ class NemotronEmbedVLModel(InferenceModel):
         if self._model_loaded:
             return
         from transformers import AutoModel
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         self.device = get_device()[0]
         self.dtype = select_dtype(

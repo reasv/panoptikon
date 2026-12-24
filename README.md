@@ -143,6 +143,10 @@ nix build .#panoptikon   # from a checkout (development)
 
 - **Git**
 - **A Rust toolchain** (stable, via [rustup](https://rustup.rs/))
+- **On Linux: OpenSSL development headers** (`libssl-dev` on Debian/Ubuntu,
+  `openssl-devel` on Fedora/RHEL, `openssl` on Arch) — `native-tls` builds
+  `openssl-sys` against the system OpenSSL, and without them the build fails
+  with "Could not find directory of OpenSSL installation"
 
 That's it — you do **not** need to install Python, uv, or Node.js.
 `panoptikon setup` (below) finds or downloads [uv](https://docs.astral.sh/uv/),
@@ -177,9 +181,12 @@ runs on the Node.js runtime bundled inside that same environment.
    detects your accelerator, creates `python/.venv`, and installs the locked
    dependency set for it. Accelerator selection is automatic — **CUDA** when
    an NVIDIA driver is present, **ROCm** on Linux with ROCm 7.2.x (pytorch.org
-   multi-arch `rocm7.2` wheels), otherwise **CPU**; macOS always gets PyPI wheels
-   (which include MPS support on Apple Silicon). Override it with
-   `--accelerator cuda|rocm|cpu` or pin it in the config
+   multi-arch `rocm7.2` wheels), **MPS** on Apple Silicon, otherwise **CPU**.
+   (macOS always gets the default PyPI wheels either way — `mps` and `cpu`
+   install exactly the same torch there; the difference is that `mps` runs and
+   prices work on the Metal device, and an explicit `accelerator = "cpu"` is
+   the one way to make an Apple Silicon host run unaccelerated.) Override it
+   with `--accelerator cuda|rocm|mps|cpu` or pin it in the config
    (`[inference_local.python_env] accelerator`). `--force` recreates the
    venv from scratch; re-running without it is a fast no-op.
 
@@ -247,18 +254,188 @@ Then open http://127.0.0.1:6342.
   data folder at the same time** — both would schedule cron and extraction
   jobs.
 
-### Running inference on a separate machine
+### Upgrading
 
-A machine that only lends its GPU can run the standalone inference service:
+**Back up first.** Stop Panoptikon, then copy the whole data folder (`data/`
+by default: every index database with its `config.toml`, the user data and
+storage databases, and `inferio/calibration.toml`) together with
+`config/`. In Docker, back up the `panoptikon-data` and `panoptikon-config`
+volumes; for Panoptikon Desktop, its Server root. Copy them while the server
+is stopped, so the databases and their write-ahead logs are consistent.
+
+Things that change when you first start a version with automatic batch
+sizing:
+
+- **Batch sizes become Auto.** A stored batch size is now a maximum, and no
+  number means Auto. Once per index database, Panoptikon removes limits
+  matching a known old default and keeps other positive values as maximums.
+  A cleared model or schedule can inherit a group maximum, even a larger
+  one, starting with the first scheduled run. See
+  "Batch sizes after an upgrade" in
+  [`panoptikon/README.md`](panoptikon/README.md) for the exact rules and how
+  to clear a kept number.
+- **Rebuild CLAP audio embeddings made by earlier releases.** Those releases
+  passed 16 kHz audio to models expecting 48 kHz. Existing results stay
+  searchable and a rescan skips them. In each affected index, open
+  **Scan → CLAP Audio Embeddings**. Select only the CLAP models to rebuild,
+  click **Delete Data From Selected**, then select those models again and
+  click **Run Job(s) for Selected**. The queue runs the deletion first.
+  [See the upgrade notes](panoptikon/README.md#upgrading-clap-audio-embeddings)
+  for backups, schedules and custom models.
+- On the first writable start, Panoptikon must be able to update every
+  database, including its SQLite `-wal` and `-shm` files. If startup fails,
+  stop the server, check permissions on the named path and its directory,
+  and retry. Earlier databases may already have migrated. Keep the backup.
+  Only an extra user database or a linked index folder is skipped with a
+  warning instead.
+- An older version can refuse a writable startup after this upgrade.
+  Read-only access or an already running server can bypass that check.
+  Roll back as described below, not by only starting the older version.
+- If you ever ran an unreleased development build on this data folder, read
+  [`docs/development-index-recovery.md`](docs/development-index-recovery.md)
+  before upgrading. Release-only installations are not affected.
+
+**Rolling back.** Stop Panoptikon, restore the whole backup (databases and
+configuration together), and only then start the older version. Work done
+since the backup, such as new scans, extracted data and bookmarks, is lost.
+
+**Rolling back to v0.1.10 without a backup.** Stop Panoptikon, save this as
+`undo.sql` and run it on every index database, for example with
+`sqlite3 -bail data/index/default/index.db < undo.sql` (SQLite 3.35 or newer).
+Run all of it: with only a part undone, the next upgrade fails.
+
+```sql
+BEGIN;
+DROP TABLE worker_deaths;
+DROP TABLE data_job_failures;
+DROP TABLE batch_auto_migration;
+ALTER TABLE data_log DROP COLUMN outcome;
+ALTER TABLE data_log DROP COLUMN failure_reason;
+DELETE FROM _sqlx_migrations WHERE version IN
+  (20260903120000, 20260904120000, 20261223120000, 20261224120000);
+COMMIT;
+```
+
+Scans, extracted data and bookmarks stay. Not restored: batch sizes the upgrade
+removed from `config.toml`, the lists of failed files, and how a job ended (one
+that was `partial` shows as completed).
+
+### Remote inference
+
+A machine that only lends its GPU can run the standalone inference service,
+and other Panoptikon instances (gateways) send it their inference work:
 
 ```bash
 target/release/panoptikon inferio
 ```
 
-This serves only the inference API (`/api/inference/*`). Point other
-Panoptikon instances at it with an `[[upstreams.inference]]` entry in their
-config — see the configuration reference in
-[`panoptikon/README.md`](panoptikon/README.md).
+This serves only the inference API (`/api/inference/*`). Run the same
+Panoptikon version on the gateway and the inference server.
+
+**Inference server.** The shipped `config/server/default.toml` listens on
+`127.0.0.1` and its policies only allow `localhost`, so a gateway on another
+machine cannot connect, or is refused with a 403. Set these keys in its
+existing `[server]` table:
+
+```toml
+host = "0.0.0.0"                 # or the LAN IP; 127.0.0.1 is unreachable from the LAN
+port = 7777
+trust_forwarded_headers = false
+```
+
+and append this policy at the end of the file (the shipped `localhost`
+policy can stay):
+
+```toml
+[[policies]]
+name = "lan"
+ruleset = "allow_all"
+[policies.match]
+hosts = ["192.168.1.16"]         # the name/IP the gateway puts in its inference base_url
+[policies.index_db]
+default = "default"
+allow = "*"
+[policies.user_data_db]
+default = "default"
+allow = "*"
+```
+
+`hosts` matches the host the request was sent to, not the client's address.
+A refusal's 403 body names the reason: `"reason": "no_policy"` when no policy
+matches the host the gateway dials, `"ruleset_denied"` when the policy's
+ruleset does not allow the route. The server logs the host it evaluated.
+To allow every request that reaches the server's listener instead, use
+`endpoints = ["default"]` in place of `hosts`. `trust_forwarded_headers =
+true` trusts `X-Forwarded-Host` from any client that can reach the port, so
+only enable it behind a reverse proxy you control.
+
+**Gateway.** Set `enabled = false` in its existing `[inference_local]`
+table, and point it at the server:
+
+```toml
+[[upstreams.inference]]
+base_url = "http://192.168.1.16:7777"
+```
+
+**TLS in front of the server.** A reverse proxy that offers HTTP/2 through
+ALPN or only HTTP/1.1 both work. To offer HTTP/2 from nginx, write
+`listen 443 ssl http2;` on nginx 1.24 and earlier, or `listen 443 ssl;` plus
+`http2 on;` on 1.25.1 and later. For a self-signed certificate or a private
+CA, the gateway must trust the issuing CA:
+
+- Linux: start the gateway with `SSL_CERT_FILE=/path/to/ca.pem`. The file
+  must contain the issuing CA; it replaces only the CA bundle file, and the
+  system certificate directory (such as `/etc/ssl/certs`) is still read.
+- Windows: import the CA into the Windows certificate store (Trusted Root
+  Certification Authorities). `SSL_CERT_FILE` has no effect.
+- macOS: add the CA to the Keychain and mark it trusted. `SSL_CERT_FILE` has
+  no effect.
+
+The proxy must pass the `Host` the server's policy matches (Caddy does by
+default; nginx needs `proxy_set_header Host $host;`).
+
+A single inference request can be about 1 GiB (one very large input, such
+as long audio, is sent alone and can be larger). Raise the proxy's body
+limit accordingly: nginx's default `client_max_body_size` is 1 MiB, so set
+`client_max_body_size 0;` (no limit) or `2g`; Caddy has no limit unless a
+`request_body { max_size … }` is set. When the proxy answers 413, the
+gateway splits the request and sends the halves. An input that is refused
+even on its own fails its file for this run, and **Failed Files → Job
+Errors** names the proxy's body limit. The file is not put on the skip
+list: raise the limit and run the job again. (A 413 from the inference
+server's own limit is different: see "Local inference" in
+[`panoptikon/README.md`](panoptikon/README.md).) A 429 from a rate limit is
+retried a few times with a delay; files still refused stay owed, the job
+ends `partial`, and the next run tries them again.
+
+A request can also wait minutes for its answer while the server is
+busy, and nginx's 60 s `proxy_read_timeout` then answers 504: set
+`proxy_read_timeout` and `proxy_send_timeout` to a large value such as
+`1h`. If a prediction gets HTTP 504, Panoptikon stops retrying that item
+for this run. The server may still be working on it. Check **Failed Files →
+Job Errors** for the reason, then run the job again after adjusting the timeout.
+
+A server that stops answering (a frozen process) is noticed through the
+proxy too: once a request has waited 30 s, the gateway checks the server's
+`/api/inference/health`, and after two checks go unanswered (about 50 s) it
+fails the waiting requests and the new ones until the server answers again.
+While it holds the server frozen, the gateway's own `/api/inference/*`
+routes answer 504 at once instead of waiting.
+A running job then ends `partial`, or `failed` if no item had succeeded;
+either way its items are owed, and the next run retries them.
+
+The health check uses a separate connection through the proxy. At its
+connection limit the proxy may queue requests or reject them. If health
+checks cannot reach the server, the gateway can mistake a busy server for
+a frozen one. Reserve capacity for `/api/inference/health` and check that
+the proxy can also handle the prediction traffic. Exempting health checks
+alone still leaves predictions vulnerable to timeouts. Watch for 502 and
+504 responses during a busy job, especially if the proxy converts HTTP/2
+streams into separate HTTP/1.1 connections.
+
+See the configuration reference in
+[`panoptikon/README.md`](panoptikon/README.md) for every
+`[[upstreams.inference]]` key.
 
 ## First Steps
 
@@ -292,7 +469,7 @@ its managed Server root `.env`.
 Numeric and boolean keys can be templated too, as quoted whole-value
 templates (e.g. `port = "${PORT:-6342}"` — coerced to the key's type at
 load). The remaining real environment variables are bootstrap/diagnostic:
-`PANOPTIKON_CONFIG_PATH` and `RUST_LOG`.
+`PANOPTIKON_ROOT`, `PANOPTIKON_CONFIG_PATH` and `RUST_LOG`.
 
 See [`panoptikon/README.md`](panoptikon/README.md) for the full configuration
 reference: every key, the templating syntax, and policies and rulesets.
@@ -302,10 +479,11 @@ reference: every key, the templating syntax, and policies and rulesets.
 The official image (`ghcr.io/reasv/panoptikon`, linux/amd64) packages
 everything in one container: the Rust binary, a native Node.js for the web
 UI, and the Python inference environment — no nginx, no separate UI services.
-Two variants are published: a CPU image (`:latest`) and a **CUDA/GPU image**
-(`:latest-cuda`) — most users want the GPU one, see [GPU (CUDA)](#gpu-cuda)
-below. Both include the optional PDF and HTML renderers (bundled `libpdfium`
-and a headless Chrome).
+Three variants are published: a CPU image (`:latest`), a **CUDA image**
+(`:latest-cuda`) for NVIDIA GPUs and a **ROCm image** (`:latest-rocm`) for
+AMD GPUs — most users want a GPU one, see [GPU (CUDA)](#gpu-cuda) and
+[GPU (AMD ROCm)](#gpu-amd-rocm) below. All include the optional PDF and HTML
+renderers (bundled `libpdfium` and a headless Chrome).
 
 You do **not** need to clone the repository. Download the compose file into
 an empty directory and start it (this uses the CPU image):
@@ -341,6 +519,65 @@ Since the server cannot open files on *your* machine from inside a
 container, pair it with [Panoptikon Relay](https://github.com/reasv/panoptikon-relay)
 on your client (see above).
 
+**Running as another user.** The container runs as the image's `ubuntu` user
+(uid 1000). `/app` and `/home/ubuntu` belong to that user and to group 0 with
+the same permissions, and `HOME` is `/home/ubuntu` in every process the
+container starts. So root (`--user 0`, `user: "0"`, or a host that only runs
+containers as root) and any other uid in group 0 (`--user 1234`, or
+`--user <uid>:0` when you give a group or the uid exists in the image) work
+too, with models on the cache volume (Hugging Face, torch and EasyOCR
+weights, and torch's compile cache; a login session as root keeps its own
+`HOME` but uses the same caches through `/etc/environment`).
+
+What one user writes to the volumes belongs to that user, and no other user
+but root can write to it: a start on another user's database stops with an error
+naming the owner, and model downloads into another user's cache fail. Hand the
+volumes to the user that will run the container. Stop the service and check
+the volume mounts first. Use the following command only for volumes dedicated
+to Panoptikon. It changes ownership of everything under the three paths.
+Replace `ubuntu` with `1234` for `--user 1234`.
+
+```bash
+docker compose run --rm --user 0 --entrypoint chown panoptikon \
+  -R ubuntu /app/data /app/config /home/ubuntu/.cache
+```
+
+Another uid in group 0 works out of the box only on fresh volumes. Files an
+earlier container wrote under a different uid belong to that uid and its own
+group, so recreating the container under a new uid on the same volumes stops
+at startup with an error naming the folder and its owner. Keep one uid for a
+set of volumes, or hand them over with the command above before you switch.
+
+The server reads `config/server/docker.toml` from the config volume. If that
+file is missing, for example because an empty host folder is mounted over
+`/app/config`, the server logs a warning naming the path and starts on
+built-in defaults: it listens on `127.0.0.1` inside the container, so the
+published port and the health check cannot reach it. Mount a folder that
+holds the config, or let the image seed an empty named volume.
+
+The server uses `/app` whatever the working directory, through
+`PANOPTIKON_ROOT` and `PANOPTIKON_CONFIG_PATH`: the image sets both in its
+environment, and in `/etc/environment` for login sessions (SSH on a rented GPU
+host). A shell with neither starts an empty root in its own directory and
+reports no Python environment; pass both there:
+`panoptikon --root /app --config /app/config/server/docker.toml accelerator`.
+A shell with neither whose working directory is `/app` also writes the
+shipped server configs and the example inference registry into the config
+volume wherever they are missing; it never overwrites an existing file.
+`PANOPTIKON_*` values you override with `-e` reach `docker exec` but not always
+SSH sessions, which read `/etc/environment`: pass `--root`/`--config` there too.
+
+**File descriptors.** Local inference is served over loopback HTTP by the same
+process that calls it, so each batch item in flight costs about two sockets;
+container runtimes commonly start a process at a soft `nofile` limit of 1024.
+The server raises its own soft limit to the hard limit at startup, which is
+enough on Docker's defaults (hard limit 524 288) and needs no configuration.
+If you deliberately run with a low **hard** limit, the server bounds how much
+work it keeps in flight to fit — roughly `(hard_limit - 256) / 2` items — so
+batches simply stop growing instead of failing; for full pipelining give it a
+hard limit of at least ~8 500 (`ulimits: nofile:` in compose, `--ulimit
+nofile=` for `docker run`), which is what the shipped 4096-item ceiling needs.
+
 ### GPU (CUDA)
 
 For NVIDIA GPU inference — recommended, and what most users want — use the
@@ -357,9 +594,29 @@ docker compose -f docker-compose.cuda.yml up -d
 The CUDA compose passes the host GPU(s) into the container; everything else
 (ports, volumes, media mounts) matches the CPU compose.
 
+### GPU (AMD ROCm)
+
+For AMD GPUs, use the published ROCm image
+(`ghcr.io/reasv/panoptikon:latest-rocm`). It needs a Linux host with the
+`amdgpu` kernel driver and a GPU that ROCm 7.2 supports; the image carries its
+own ROCm libraries, so nothing ROCm needs to be installed on the host. The
+container user must be in the host's `render` group, whose id differs between
+distributions, so record it in a `.env` file next to the compose file first:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/reasv/panoptikon/master/deploy/docker-compose.rocm.yml
+echo "RENDER_GID=$(getent group render | cut -d: -f3)" > .env
+docker compose -f docker-compose.rocm.yml up -d
+```
+
+The ROCm compose passes `/dev/kfd` and `/dev/dri` (every AMD GPU) into the
+container; everything else matches the CPU compose.
+
 **Building from source instead of pulling** — for development or local
 changes — use the repo-root `docker-compose.yml`, which builds the image with
-the `ACCELERATOR` build arg (`cuda` by default, `cpu` to override):
+the `ACCELERATOR` build arg (`cuda` by default, `cpu` or `rocm` to override;
+for `rocm`, swap its NVIDIA `deploy:` block for the ROCm compose's `devices:`
+and `group_add:`):
 
 ```bash
 git clone --recurse-submodules https://github.com/reasv/panoptikon.git

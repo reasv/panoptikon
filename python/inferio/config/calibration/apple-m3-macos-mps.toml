@@ -1,0 +1,86 @@
+# Measured load footprints and cost fits. See README.md for provenance.
+schema = 3
+
+[[profile]]
+inference_id = "clip/qwen3-vl-embedding-2b"
+epoch = 4
+arch = "apple-m3"
+gpu = "Apple M3 Max (128 GB)"
+platform = "macos"
+backend = "mps"
+torch = "2.7.1"
+dtype = "fp32"
+unit = "pixel"
+aggregation = "sum"
+base_mb = 8428
+base_method = "mps"
+dtype_method = "selected"
+slope_mb_per_unit = 0.0003943810096153846
+samples = 7
+residual_mb = 60.230769230769255
+measured_at = "2026-12-17T03:53:39.342183Z"
+generator = "panoptikon 0.1.10"
+max_units_measured = 1841449
+
+[[profile]]
+inference_id = "clip/qwen3-vl-embedding-8b"
+epoch = 4
+arch = "apple-m3"
+gpu = "Apple M3 Max (128 GB)"
+platform = "macos"
+backend = "mps"
+torch = "2.7.1"
+dtype = "fp32"
+unit = "pixel"
+aggregation = "sum"
+base_mb = 32110
+base_method = "mps"
+dtype_method = "selected"
+slope_mb_per_unit = 0.00042962408685064937
+samples = 7
+residual_mb = 18.7532467532468
+measured_at = "2026-12-17T03:56:34.721931Z"
+generator = "panoptikon 0.1.10"
+max_units_measured = 1841449
+
+[[profile]]
+inference_id = "tclip/qwen3-vl-embedding-2b"
+epoch = 5
+arch = "apple-m3"
+gpu = "Apple M3 Max (128 GB)"
+platform = "macos"
+backend = "mps"
+torch = "2.7.1"
+dtype = "fp32"
+unit = "token"
+aggregation = "max-times-count"
+base_mb = 8428
+base_method = "mps"
+dtype_method = "selected"
+slope_mb_per_unit = 0.1037037037037037
+samples = 10
+residual_mb = 6.055555555555557
+measured_at = "2026-12-17T03:22:03.486186Z"
+generator = "panoptikon 0.1.10"
+max_units_measured = 8192
+
+[[profile]]
+inference_id = "tclip/qwen3-vl-embedding-8b"
+epoch = 5
+arch = "apple-m3"
+gpu = "Apple M3 Max (128 GB)"
+platform = "macos"
+backend = "mps"
+torch = "2.7.1"
+dtype = "fp32"
+unit = "token"
+aggregation = "max-times-count"
+base_mb = 32110
+base_method = "mps"
+dtype_method = "selected"
+slope_mb_per_unit = 0.17544444444444446
+samples = 13
+residual_mb = 16.948333333333338
+measured_at = "2026-12-17T03:55:59.288155Z"
+generator = "panoptikon 0.1.10"
+max_units_measured = 8192

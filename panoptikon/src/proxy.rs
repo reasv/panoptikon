@@ -9,6 +9,7 @@ use axum::{
     response::IntoResponse,
 };
 use hyper::upgrade::OnUpgrade;
+use hyper_tls::HttpsConnector;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
@@ -17,7 +18,9 @@ use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::watch;
 
 use crate::config::Settings;
-use crate::inferio_client::InferenceApiClient;
+use crate::inference_errors::UpstreamFailure;
+use crate::inferio_client::{InferenceApiClient, InferenceTransportHealth, PeerFrozen};
+use crate::log_throttle::LogThrottle;
 use crate::policy::{ListenerEndpoint, PolicyContext};
 use crate::policy_token::{POLICY_TOKEN_HEADER, TokenKey};
 
@@ -40,8 +43,15 @@ impl Upstream {
     }
 }
 
+type ProxyClient = Client<HttpsConnector<HttpConnector>, Body>;
+
 pub struct ProxyState {
-    pub client: Client<HttpConnector, Body>,
+    /// Offers `h2` and `http/1.1` by ALPN on `https://` upstreams; HTTP/1.1
+    /// in the clear.
+    pub client: ProxyClient,
+    /// HTTP/1.1 only, for upgrade (WebSocket) requests: an upgrade does not
+    /// exist on an HTTP/2 connection, so it must never be pooled onto one.
+    upgrade_client: ProxyClient,
     pub ui: Upstream,
     pub api: Upstream,
     pub inference: Upstream,
@@ -57,6 +67,9 @@ pub struct ProxyState {
     /// upgraded connections (hyper hands the raw socket off to the bridge
     /// task), so without this a live WebSocket would outlive cleanup.
     pub shutdown_rx: watch::Receiver<bool>,
+    /// One "upstream request failed" ERROR per upstream per window: while an
+    /// upstream is down every request would log one.
+    upstream_failed: LogThrottle,
 }
 
 impl ProxyState {
@@ -70,10 +83,10 @@ impl ProxyState {
         settings: Arc<Settings>,
         token_key: Arc<TokenKey>,
         shutdown_rx: watch::Receiver<bool>,
-    ) -> Self {
-        let client = Client::builder(TokioExecutor::new()).build_http();
-        Self {
-            client,
+    ) -> Result<Self> {
+        Ok(Self {
+            client: proxy_client(true, &[])?,
+            upgrade_client: proxy_client(false, &[])?,
             ui,
             api,
             inference,
@@ -82,8 +95,31 @@ impl ProxyState {
             settings,
             token_key,
             shutdown_rx,
-        }
+            upstream_failed: LogThrottle::new("upstream request failed", tracing::Level::ERROR),
+        })
     }
+}
+
+/// A client for the proxy's upstreams. An upstream can be `https://`;
+/// `http://` still connects in the clear, as HTTP/1.1. With `alpn` a TLS
+/// upstream picks `h2` or `http/1.1`, so a front that speaks only HTTP/2 is
+/// reachable. Built by hand because `HttpsConnector::new` panics on a TLS
+/// context the platform cannot create, and offers no ALPN. A private CA is
+/// trusted through `SSL_CERT_FILE`; `roots` adds more (tests).
+fn proxy_client(alpn: bool, roots: &[hyper_tls::native_tls::Certificate]) -> Result<ProxyClient> {
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    let mut tls = hyper_tls::native_tls::TlsConnector::builder();
+    if alpn {
+        tls.request_alpns(&["h2", "http/1.1"]);
+    }
+    for root in roots {
+        tls.add_root_certificate(root.clone());
+    }
+    let tls = tls
+        .build()
+        .context("building the gateway's TLS client context")?;
+    Ok(Client::builder(TokioExecutor::new()).build(HttpsConnector::from((http, tls.into()))))
 }
 
 /// A `ProxyState` over stand-in upstreams, for tests that call an API
@@ -120,16 +156,19 @@ base_url = "http://127.0.0.1:9"
 "#,
     )
     .expect("minimal settings");
-    Arc::new(ProxyState::new(
-        upstream.clone(),
-        upstream.clone(),
-        upstream,
-        inference_client,
-        0,
-        Arc::new(settings),
-        Arc::new(TokenKey::random()),
-        watch::channel(false).1,
-    ))
+    Arc::new(
+        ProxyState::new(
+            upstream.clone(),
+            upstream.clone(),
+            upstream,
+            inference_client,
+            0,
+            Arc::new(settings),
+            Arc::new(TokenKey::random()),
+            watch::channel(false).1,
+        )
+        .expect("a TLS client context"),
+    )
 }
 
 pub async fn proxy_ui(
@@ -151,9 +190,135 @@ pub async fn proxy_api(
 pub async fn proxy_inference(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<ProxyState>>,
-    req: Request<Body>,
+    mut req: Request<Body>,
 ) -> impl IntoResponse {
-    proxy_request(addr, state, UpstreamKind::Inference, req).await
+    let client = state.inference_client.clone();
+    // While the server is declared frozen no inference route waits on it: the
+    // request that starts a health check waits for its verdict, the others
+    // get the 504 at once.
+    if client.frozen_after_recheck().await.is_some() {
+        return unanswered_inference(&client, PeerFrozen.to_string());
+    }
+    let health = req.method() == axum::http::Method::GET && req.uri().path() == INFERENCE_HEALTH;
+    if !health {
+        return proxy_request(addr, state, UpstreamKind::Inference, req).await;
+    }
+    // The report is merged below, which needs a body it can parse.
+    req.headers_mut().insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    let deadline = client.health_check_timeout();
+    let proxied = async {
+        with_gateway_clients(proxy_request(addr, state, UpstreamKind::Inference, req).await).await
+    };
+    // A missed deadline, or a proxy's 502-504, is what a health check counts
+    // as a miss: check the server, so a gateway polled only for its health
+    // still reaches a verdict.
+    match tokio::time::timeout(deadline, proxied).await {
+        Ok(response) => {
+            if matches!(response.status().as_u16(), 502..=504) {
+                client.start_health_checks();
+            }
+            response
+        }
+        Err(_) => {
+            client.start_health_checks();
+            unanswered_inference(
+                &client,
+                format!(
+                    "it did not answer GET {INFERENCE_HEALTH} within {} s",
+                    deadline.as_secs()
+                ),
+            )
+        }
+    }
+}
+
+const INFERENCE_HEALTH: &str = "/api/inference/health";
+
+// Also the 504 to every other `/api/inference/*` request while the server is
+// declared frozen. The doc comment below is the OpenAPI schema's description.
+/// The gateway's 504 to `GET /api/inference/health` when the inference server
+/// it forwards to is declared frozen or does not answer in time.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct UnansweredHealth {
+    /// Why the server's report is missing.
+    pub detail: String,
+    /// This gateway's clients; `frozen_since` says whether the server is
+    /// declared frozen.
+    pub inference_clients: Vec<InferenceTransportHealth>,
+}
+
+fn unanswered_inference(client: &InferenceApiClient, reason: String) -> Response<Body> {
+    let failure = UpstreamFailure::Unreachable {
+        reason,
+        timed_out: true,
+    };
+    let body = UnansweredHealth {
+        detail: failure.message(client.base_url()),
+        inference_clients: crate::inferio_client::endpoint_health(),
+    };
+    (failure.status(), axum::Json(body)).into_response()
+}
+
+/// Above any health report the upstream produces.
+const HEALTH_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Where a proxied health report keeps the `inference_clients` of the
+/// gateways and server behind this one, nearest first.
+const UPSTREAM_CLIENTS: &str = "upstream_inference_clients";
+
+/// The upstream's health report with `inference_clients` set to this
+/// gateway's: the clients that talk to the upstream live here. The
+/// upstream's own list moves to the front of [`UPSTREAM_CLIENTS`], so a chain
+/// of gateways reports every hop. Anything but an uncompressed 200 JSON
+/// object passes through unchanged. The body is read here whatever the
+/// status, so the caller's deadline covers it.
+async fn with_gateway_clients(response: Response<Body>) -> Response<Body> {
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, HEALTH_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(error = %err, "reading the upstream health report failed");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let encoded = parts
+        .headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|encoding| encoding != "identity");
+    if parts.status != StatusCode::OK || encoded {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let mut report = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(report)) => report,
+        _ => return Response::from_parts(parts, Body::from(bytes)),
+    };
+    let ours = serde_json::to_value(crate::inferio_client::endpoint_health()).unwrap_or_default();
+    // In place, so the report keeps its key order.
+    match report.get_mut("inference_clients") {
+        Some(slot) => {
+            let theirs = std::mem::replace(slot, ours);
+            match report.get_mut(UPSTREAM_CLIENTS) {
+                Some(serde_json::Value::Array(hops)) => hops.insert(0, theirs),
+                _ => {
+                    report.insert(
+                        UPSTREAM_CLIENTS.to_owned(),
+                        serde_json::Value::Array(vec![theirs]),
+                    );
+                }
+            }
+        }
+        None => {
+            report.insert("inference_clients".to_owned(), ours);
+        }
+    }
+    let Ok(body) = serde_json::to_vec(&report) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,16 +581,31 @@ async fn proxy_request(
         return StatusCode::BAD_GATEWAY.into_response();
     }
 
-    if client_upgrade.is_some() {
-        // The upstream handshake must go out as HTTP/1.1: protocol upgrades
-        // do not exist on h2 connections.
-        *req.version_mut() = Version::HTTP_11;
-    }
+    // The connection decides the version, not the client's request: hyper
+    // refuses an HTTP/2 request on an HTTP/1.1 connection, so an h2c client
+    // would get a 502 from every HTTP/1.1 upstream, and an h2 connection
+    // ignores the field. An upgrade handshake must go out as HTTP/1.1, on a
+    // client that never negotiates h2: protocol upgrades do not exist there.
+    *req.version_mut() = Version::HTTP_11;
+    let client = if client_upgrade.is_some() {
+        &state.upgrade_client
+    } else {
+        &state.client
+    };
 
-    let mut response = match state.client.request(req).await {
+    let mut response = match client.request(req).await {
         Ok(response) => response,
         Err(err) => {
-            tracing::error!(error = %err, upstream = %upstream.name, "upstream request failed");
+            // `{:#}` prints the causes: hyper's own message names only the
+            // layer (`client error (Connect)`).
+            if state.upstream_failed.admit_for(&upstream.name) {
+                tracing::error!(
+                    error = %format_args!("{:#}", anyhow::Error::new(err)),
+                    upstream = %upstream.name,
+                    path = %path_and_query,
+                    "upstream request failed"
+                );
+            }
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
@@ -587,16 +767,19 @@ base_url = "http://127.0.0.1:6342"
             false,
         )
         .unwrap();
-        Arc::new(ProxyState::new(
-            upstream.clone(),
-            upstream.clone(),
-            upstream,
-            inference_client,
-            0,
-            test_settings(),
-            Arc::new(TokenKey::random()),
-            watch::channel(false).1,
-        ))
+        Arc::new(
+            ProxyState::new(
+                upstream.clone(),
+                upstream.clone(),
+                upstream,
+                inference_client,
+                0,
+                test_settings(),
+                Arc::new(TokenKey::random()),
+                watch::channel(false).1,
+            )
+            .expect("a TLS client context"),
+        )
     }
 
     // Regression test for the /api self-proxy recursion (2026-07-07): an
@@ -1102,16 +1285,19 @@ allow = "*"
         let inference_client =
             InferenceApiClient::new_with_metadata_cache(format!("http://{upstream_addr}"), false)
                 .unwrap();
-        let state = Arc::new(ProxyState::new(
-            upstream.clone(),
-            upstream.clone(),
-            upstream,
-            inference_client,
-            0,
-            Arc::clone(&settings),
-            Arc::clone(&token_key),
-            watch::channel(false).1,
-        ));
+        let state = Arc::new(
+            ProxyState::new(
+                upstream.clone(),
+                upstream.clone(),
+                upstream,
+                inference_client,
+                0,
+                Arc::clone(&settings),
+                Arc::clone(&token_key),
+                watch::channel(false).1,
+            )
+            .expect("a TLS client context"),
+        );
         let app = axum::Router::new()
             .route("/api/{*path}", any(proxy_api))
             .fallback(any(proxy_ui))
@@ -1218,6 +1404,797 @@ allow = "*"
         let mut echo = [0u8; 13];
         client.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"policy-bridge");
+    }
+
+    /// With inference remote, `/api/inference/health` is the upstream's report
+    /// carrying this gateway's own client section: the upstream's is about
+    /// its clients, and the ones dialing it live here.
+    #[tokio::test]
+    async fn the_proxied_health_report_carries_this_gateways_clients() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_app = axum::Router::new()
+            .route(
+                "/api/inference/health",
+                any(|| async {
+                    axum::Json(serde_json::json!({"status": "ok", "inference_clients": []}))
+                }),
+            )
+            .route(
+                "/api/inference/metadata",
+                any(|| async { axum::Json(serde_json::json!({"inference_clients": []})) }),
+            );
+        tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+        let upstream = Upstream::parse("inference", &format!("http://{upstream_addr}")).unwrap();
+        let state = test_state(upstream);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/api/inference/{*path}", any(proxy_inference))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+
+        let get = async |path: &str| -> serde_json::Value {
+            reqwest::get(format!("http://{gateway}{path}"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        };
+        let health = get("/api/inference/health").await;
+        assert_eq!(health["status"], "ok", "the upstream's report: {health}");
+        let ours = format!("http://{upstream_addr}/api/inference");
+        let clients = health["inference_clients"].as_array().unwrap();
+        assert!(
+            clients
+                .iter()
+                .any(|client| client["base_url"] == ours.as_str()),
+            "this gateway's client for the upstream: {health}"
+        );
+        let metadata = get("/api/inference/metadata").await;
+        assert_eq!(metadata["inference_clients"], serde_json::json!([]));
+    }
+
+    /// `/api/inference/health` through the gateway answers 504 at its deadline
+    /// when the server hangs, at once while the gateway holds it frozen, and
+    /// the server's report again once it answers a health check.
+    #[tokio::test]
+    async fn the_proxied_health_report_does_not_wait_on_a_frozen_server() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let answers = Arc::new(AtomicBool::new(false));
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let health = {
+            let answers = Arc::clone(&answers);
+            move || async move {
+                if !answers.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                axum::Json(serde_json::json!({"status": "ok"}))
+            }
+        };
+        let upstream_app = axum::Router::new()
+            .route("/api/inference/health", any(health))
+            .route("/api/inference/metadata", any(std::future::pending::<()>));
+        tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+        let url = format!("http://{upstream_addr}");
+        let client = crate::inferio_client::tests::health_checked_client(
+            &url,
+            crate::inferio_client::Transport::Http11,
+        )
+        .await;
+        let deadline = client.health_check_timeout();
+        let state = test_state(Upstream::parse("inference", &url).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/api/inference/{*path}", any(proxy_inference))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        let ours = format!("{url}/api/inference");
+        let get_health = async || {
+            let started = std::time::Instant::now();
+            let request = reqwest::get(format!("http://{gateway}/api/inference/health"));
+            let response = tokio::time::timeout(3 * deadline, request)
+                .await
+                .expect("answered")
+                .unwrap();
+            let status = response.status();
+            let body: serde_json::Value = response.json().await.unwrap();
+            let frozen_since = body["inference_clients"]
+                .as_array()
+                .and_then(|clients| clients.iter().find(|c| c["base_url"] == ours.as_str()))
+                .map(|ours| ours["frozen_since"].clone());
+            (status, body, frozen_since, started.elapsed())
+        };
+
+        let (status, body, frozen_since, elapsed) = get_health().await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert_eq!(
+            body["detail"],
+            format!(
+                "Could not reach the inference server at {url}: it did not answer \
+                 GET /api/inference/health within {} s",
+                deadline.as_secs()
+            )
+        );
+        assert_eq!(frozen_since, Some(serde_json::Value::Null), "{body}");
+        assert!(elapsed >= deadline && elapsed < 2 * deadline, "{elapsed:?}");
+
+        // Polling the health route alone is enough for the gateway to check
+        // the server and find it frozen (KL-kl2-C4-health): no other request
+        // stalls on it.
+        let frozen_detail = format!("Could not reach the inference server at {url}: {PeerFrozen}");
+        let mut polls = 0;
+        loop {
+            let (status, body, frozen_since, _) = get_health().await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+            if body["detail"] == frozen_detail.as_str() {
+                assert!(
+                    frozen_since.is_some_and(|since| since.is_string()),
+                    "{body}"
+                );
+                break;
+            }
+            polls += 1;
+            assert!(
+                polls < 10,
+                "health polls alone never found it frozen: {body}"
+            );
+        }
+
+        // While frozen, the poll that starts a check waits for its verdict;
+        // polls and other inference routes meanwhile answer at once
+        // (KL-kl2-poll-while-frozen, KL-kl2-health-only-deadline). The
+        // checker from the verdict above ends first, so the next poll starts
+        // a check of its own.
+        tokio::time::sleep(3 * deadline).await;
+        let starter = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let response = reqwest::get(format!("http://{gateway}/api/inference/health"))
+                .await
+                .unwrap();
+            (response.status(), started.elapsed())
+        });
+        tokio::time::sleep(deadline / 5).await;
+        let (status, body, frozen_since, elapsed) = get_health().await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert_eq!(body["detail"], frozen_detail.as_str());
+        assert!(
+            frozen_since.is_some_and(|since| since.is_string()),
+            "{body}"
+        );
+        assert!(elapsed < deadline / 2, "at once: {elapsed:?}");
+        let started = std::time::Instant::now();
+        let response = reqwest::Client::new()
+            .post(format!("http://{gateway}/api/inference/predict/g/model"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["detail"], frozen_detail.as_str());
+        assert!(
+            elapsed < deadline / 2,
+            "a predict fails at once: {elapsed:?}"
+        );
+        let (status, elapsed) = starter.await.unwrap();
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            elapsed >= deadline / 2,
+            "the poll that started the check waited for it: {elapsed:?}"
+        );
+
+        // Once the server answers, the poll that starts a check gets the
+        // server's report, not a 504 from before the check.
+        tokio::time::sleep(3 * deadline).await;
+        answers.store(true, Ordering::SeqCst);
+        let (status, body, frozen_since, elapsed) = get_health().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ok", "{body}");
+        assert_eq!(frozen_since, Some(serde_json::Value::Null), "{body}");
+        assert!(elapsed < 2 * deadline, "{elapsed:?}");
+    }
+
+    /// Through two gateways, the outer report carries every hop's clients:
+    /// its own in `inference_clients`, then the inner gateway's and the
+    /// server's in `upstream_inference_clients` (KL-kl1-G8). Each hop asks
+    /// for an uncompressed report, so a server that compresses when allowed
+    /// to still gets merged.
+    #[tokio::test]
+    async fn a_gateway_chain_reports_every_hops_clients_uncompressed() {
+        use std::io::Write;
+        let seen_encodings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = server_listener.local_addr().unwrap();
+        let health = {
+            let seen = Arc::clone(&seen_encodings);
+            move |headers: HeaderMap| async move {
+                let accept = headers
+                    .get(header::ACCEPT_ENCODING)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                seen.lock().unwrap().push(accept.clone());
+                let report = serde_json::json!({
+                    "status": "ok",
+                    "inference_clients": [{"base_url": "server-side"}],
+                    "model_count": 0,
+                });
+                let body = serde_json::to_vec(&report).unwrap();
+                if accept.contains("gzip") {
+                    let mut gz =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    gz.write_all(&body).unwrap();
+                    let compressed = gz.finish().unwrap();
+                    return Response::builder()
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CONTENT_ENCODING, "gzip")
+                        .body(Body::from(compressed))
+                        .unwrap();
+                }
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        };
+        let server_app = axum::Router::new().route("/api/inference/health", any(health));
+        tokio::spawn(async move { axum::serve(server_listener, server_app).await });
+
+        let gateway_to = async |upstream: SocketAddr| -> SocketAddr {
+            let state =
+                test_state(Upstream::parse("inference", &format!("http://{upstream}")).unwrap());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new()
+                .route("/api/inference/{*path}", any(proxy_inference))
+                .with_state(state);
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            });
+            addr
+        };
+        let inner = gateway_to(server).await;
+        let outer = gateway_to(inner).await;
+
+        let response = reqwest::Client::new()
+            .get(format!("http://{outer}/api/inference/health"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        let report: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(report["status"], "ok", "{report}");
+        let names = |clients: &serde_json::Value, base: SocketAddr| {
+            let base = format!("http://{base}/api/inference");
+            clients
+                .as_array()
+                .is_some_and(|clients| clients.iter().any(|c| c["base_url"] == base.as_str()))
+        };
+        assert!(names(&report["inference_clients"], inner), "{report}");
+        let hops = report["upstream_inference_clients"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{report}"));
+        assert_eq!(hops.len(), 2, "{report}");
+        assert!(names(&hops[0], server), "the inner gateway's: {report}");
+        assert_eq!(
+            hops[1],
+            serde_json::json!([{"base_url": "server-side"}]),
+            "the server's own: {report}"
+        );
+        let keys: Vec<_> = report.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            [
+                "status",
+                "inference_clients",
+                "model_count",
+                "upstream_inference_clients"
+            ],
+            "the report keeps its key order"
+        );
+        assert_eq!(*seen_encodings.lock().unwrap(), ["identity"]);
+    }
+
+    /// server (hung) ← inner gateway ← outer gateway, polling only the outer
+    /// gateway's health route: the outer gateway's own checks miss on the
+    /// inner one's 504s, so it reports the inner gateway frozen instead of
+    /// only ever timing out (KL-kl2-C5-chained).
+    #[tokio::test]
+    async fn a_gateway_behind_a_gateway_reports_its_upstream_frozen() {
+        let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", server_listener.local_addr().unwrap());
+        let server_app =
+            axum::Router::new().route("/api/inference/health", any(std::future::pending::<()>));
+        tokio::spawn(async move { axum::serve(server_listener, server_app).await });
+
+        // Each gateway's client is held so its short check timings stay.
+        let gateway_to = async |upstream: &str| -> (String, InferenceApiClient) {
+            let client = crate::inferio_client::tests::health_checked_client(
+                upstream,
+                crate::inferio_client::Transport::Http11,
+            )
+            .await;
+            let state = test_state(Upstream::parse("inference", upstream).unwrap());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new()
+                .route("/api/inference/{*path}", any(proxy_inference))
+                .with_state(state);
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            });
+            (format!("http://{addr}"), client)
+        };
+        let (inner, _inner_client) = gateway_to(&server).await;
+        let (outer, _outer_client) = gateway_to(&inner).await;
+
+        let frozen = format!("Could not reach the inference server at {inner}: {PeerFrozen}");
+        for _ in 0..10 {
+            let response = reqwest::get(format!("{outer}/api/inference/health"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            let body: serde_json::Value = response.json().await.unwrap();
+            if body["detail"] == frozen.as_str() {
+                return;
+            }
+        }
+        panic!("the outer gateway never found its upstream frozen");
+    }
+
+    /// An upstream that sends the head of its health answer and then stalls
+    /// the body is cut off at the health deadline, whatever its status
+    /// (MUT-M3-health): the gateway answers its own 504 in time.
+    #[tokio::test]
+    async fn a_stalled_health_body_is_cut_off_at_the_deadline() {
+        for head in [
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\n\r\nbusy",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    held.push(stream);
+                }
+            });
+            let client = crate::inferio_client::tests::health_checked_client(
+                &url,
+                crate::inferio_client::Transport::Http11,
+            )
+            .await;
+            let deadline = client.health_check_timeout();
+            let state = test_state(Upstream::parse("inference", &url).unwrap());
+            let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gateway = gateway_listener.local_addr().unwrap();
+            let app = axum::Router::new()
+                .route("/api/inference/{*path}", any(proxy_inference))
+                .with_state(state);
+            tokio::spawn(async move {
+                axum::serve(
+                    gateway_listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            });
+            let started = std::time::Instant::now();
+            let answer = tokio::time::timeout(3 * deadline, async {
+                let response = reqwest::get(format!("http://{gateway}/api/inference/health"))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                (status, response.bytes().await)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{head:?}: no answer within the deadline"));
+            let elapsed = started.elapsed();
+            assert_eq!(answer.0, StatusCode::GATEWAY_TIMEOUT, "{head:?}");
+            assert!(answer.1.is_ok(), "{head:?}: a whole body");
+            assert!(elapsed < 2 * deadline, "{head:?}: {elapsed:?}");
+            drop(client);
+        }
+    }
+
+    /// A client speaking h2c (another gateway's job pool does) reaches an
+    /// HTTP/1.1 upstream: the outgoing request takes the connection's version.
+    /// hyper refuses an HTTP/2 request on an HTTP/1.1 connection, which was a
+    /// 502 on every proxied route.
+    #[tokio::test]
+    async fn an_h2c_client_is_proxied_to_an_http1_upstream() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = upstream_listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/api/inference/metadata",
+            any(|req: Request<Body>| async move { format!("{:?}", req.version()) }),
+        );
+        tokio::spawn(async move { axum::serve(upstream_listener, app).await });
+        let state =
+            test_state(Upstream::parse("inference", &format!("http://{upstream}")).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/api/inference/{*path}", any(proxy_inference))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        let h2c = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let response = h2c
+            .get(format!("http://{gateway}/api/inference/metadata"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "HTTP/1.1");
+    }
+
+    /// TLS upstreams for the ALPN tests: a throwaway certificate and a server
+    /// offering `alpn`. Over h2 it serves a router; otherwise it speaks raw
+    /// HTTP/1.1, answering an upgrade with 101 and echoing. Each request is
+    /// recorded as `"<version> <method> <path> host=<Host> authority=<:authority>"`.
+    #[cfg(target_os = "linux")]
+    mod tls_upstream {
+        use super::*;
+        use tokio_rustls::rustls;
+
+        pub(super) fn certificate() -> &'static (Vec<u8>, Vec<u8>) {
+            static CERT: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+            CERT.get_or_init(|| {
+                use openssl::{asn1, hash, pkey, rsa, x509};
+                let key = pkey::PKey::from_rsa(rsa::Rsa::generate(2048).unwrap()).unwrap();
+                let mut name = x509::X509NameBuilder::new().unwrap();
+                name.append_entry_by_text("CN", "127.0.0.1").unwrap();
+                let name = name.build();
+                let mut cert = x509::X509Builder::new().unwrap();
+                cert.set_version(2).unwrap();
+                cert.set_subject_name(&name).unwrap();
+                cert.set_issuer_name(&name).unwrap();
+                cert.set_pubkey(&key).unwrap();
+                cert.set_not_before(&asn1::Asn1Time::days_from_now(0).unwrap())
+                    .unwrap();
+                cert.set_not_after(&asn1::Asn1Time::days_from_now(1).unwrap())
+                    .unwrap();
+                let san = x509::extension::SubjectAlternativeName::new()
+                    .ip("127.0.0.1")
+                    .build(&cert.x509v3_context(None, None))
+                    .unwrap();
+                cert.append_extension(san).unwrap();
+                cert.sign(&key, hash::MessageDigest::sha256()).unwrap();
+                (
+                    cert.build().to_der().unwrap(),
+                    key.private_key_to_pkcs8().unwrap(),
+                )
+            })
+        }
+
+        /// A gateway proxying UI and API to `upstream`, trusting
+        /// [`certificate`].
+        pub(super) async fn gateway(upstream: &str) -> SocketAddr {
+            let root = hyper_tls::native_tls::Certificate::from_der(&certificate().0).unwrap();
+            let upstream = Upstream::parse("ui", upstream).unwrap();
+            let mut state = ProxyState::new(
+                upstream.clone(),
+                upstream.clone(),
+                upstream,
+                InferenceApiClient::new_with_metadata_cache("http://127.0.0.1:9", false).unwrap(),
+                0,
+                test_settings(),
+                Arc::new(TokenKey::random()),
+                watch::channel(false).1,
+            )
+            .unwrap();
+            state.client = proxy_client(true, std::slice::from_ref(&root)).unwrap();
+            state.upgrade_client = proxy_client(false, &[root]).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new()
+                .route("/api/{*path}", any(proxy_api))
+                .fallback(any(proxy_ui))
+                .with_state(Arc::new(state));
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            });
+            addr
+        }
+
+        pub(super) type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
+        pub(super) async fn spawn(alpn: &[&[u8]]) -> (String, Seen) {
+            let (cert, key) = certificate();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.clone().into()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key.clone()).into(),
+                )
+                .unwrap();
+            config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Seen::default();
+            let record = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let (acceptor, record) = (acceptor.clone(), Arc::clone(&record));
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(socket).await else {
+                            return;
+                        };
+                        if tls.get_ref().1.alpn_protocol() == Some(&b"h2"[..]) {
+                            serve_h2(tls, record).await;
+                        } else {
+                            serve_h1(tls, record).await;
+                        }
+                    });
+                }
+            });
+            (format!("https://{addr}"), seen)
+        }
+
+        async fn serve_h2(tls: tokio_rustls::server::TlsStream<TcpStream>, record: Seen) {
+            let service =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let record = Arc::clone(&record);
+                    async move {
+                        let host = req
+                            .headers()
+                            .get(header::HOST)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("-")
+                            .to_owned();
+                        let authority = req
+                            .uri()
+                            .authority()
+                            .map_or("-".to_owned(), ToString::to_string);
+                        record.lock().unwrap().push(format!(
+                            "{:?} {} {} host={host} authority={authority}",
+                            req.version(),
+                            req.method(),
+                            req.uri().path()
+                        ));
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(axum::body::Bytes::from_static(b"ok")),
+                        ))
+                    }
+                });
+            let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service)
+                .await;
+        }
+
+        async fn serve_h1(mut tls: tokio_rustls::server::TlsStream<TcpStream>, record: Seen) {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if tls.read(&mut byte).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let line = head.lines().next().unwrap_or("").to_owned();
+            let host = head
+                .lines()
+                .find_map(|line| line.strip_prefix("host: "))
+                .unwrap_or("-")
+                .to_owned();
+            record
+                .lock()
+                .unwrap()
+                .push(format!("h1 {line} host={host}"));
+            if !head.contains("upgrade: websocket") {
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = tls.shutdown().await;
+                return;
+            }
+            tls.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                match tls.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if tls.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An `https://` upstream that offers only h2 by ALPN (Caddy
+    /// `protocols h2`) is reached over HTTP/2 with its authority as both
+    /// `:authority` and `Host`; one offering only HTTP/1.1 is still reached
+    /// over HTTP/1.1 (F1 of the proxy harness: every proxied route was 502).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_tls_upstream_is_reached_over_the_protocol_it_offers() {
+        for (alpn, expected) in [
+            (&[b"h2".as_slice()][..], "HTTP/2.0 GET /api/items"),
+            (&[b"http/1.1".as_slice()][..], "h1 get /api/items http/1.1"),
+            (
+                &[b"h2".as_slice(), b"http/1.1".as_slice()][..],
+                "HTTP/2.0 GET /api/items",
+            ),
+        ] {
+            let (upstream, seen) = tls_upstream::spawn(alpn).await;
+            let authority = upstream.trim_start_matches("https://").to_owned();
+            let gateway = tls_upstream::gateway(&upstream).await;
+            let response = reqwest::get(format!("http://{gateway}/api/items"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{alpn:?}");
+            assert_eq!(response.text().await.unwrap(), "ok", "{alpn:?}");
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{alpn:?}: {seen:?}");
+            assert!(seen[0].starts_with(expected), "{alpn:?}: {seen:?}");
+            assert!(
+                seen[0].contains(&format!("host={authority}")),
+                "{alpn:?}: the upstream's own authority: {seen:?}"
+            );
+            if expected.starts_with("HTTP/2") {
+                assert!(
+                    seen[0].ends_with(&format!("authority={authority}")),
+                    "{seen:?}"
+                );
+            }
+        }
+    }
+
+    /// Against a TLS upstream that would pick h2, an upgrade still goes out
+    /// as an HTTP/1.1 handshake and is bridged: upgrades never use the
+    /// h2-capable client.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_upgrade_to_an_h2_capable_tls_upstream_stays_http1() {
+        let (upstream, seen) =
+            tls_upstream::spawn(&[b"h2".as_slice(), b"http/1.1".as_slice()]).await;
+        let gateway = tls_upstream::gateway(&upstream).await;
+        let mut client = TcpStream::connect(gateway).await.unwrap();
+        client
+            .write_all(
+                b"GET /hmr HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Connection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let head = read_http_head(&mut client).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        client.write_all(b"over-tls").await.unwrap();
+        let mut echo = [0u8; 8];
+        client.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"over-tls");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with("h1 get /hmr http/1.1"), "{seen:?}");
+    }
+
+    /// While an upstream is down, its "upstream request failed" ERROR is
+    /// logged once per window, not once per request (WP4-3f).
+    #[tokio::test]
+    async fn an_unreachable_upstream_logs_one_error_per_window() {
+        use tracing_subscriber::layer::SubscriberExt;
+        #[derive(Clone, Default)]
+        struct Errors(Arc<std::sync::Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::ERROR {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(event.metadata().target().to_owned());
+                }
+            }
+        }
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let state = test_state(Upstream::parse("api", &format!("http://{addr}")).unwrap());
+        let errors = Errors::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()));
+        for _ in 0..5 {
+            let request = Request::builder()
+                .uri("/api/items")
+                .body(Body::empty())
+                .unwrap();
+            let response = proxy_request(
+                "127.0.0.1:1".parse().unwrap(),
+                Arc::clone(&state),
+                UpstreamKind::Api,
+                request,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(errors.0.lock().unwrap().len(), 1);
+    }
+
+    /// The `/api/inference/*` routes are proxied on this client, and with
+    /// `inference_local = false` the upstream can be an `https://` TLS front.
+    /// A cleartext-only connector refuses that scheme before a packet leaves,
+    /// which is a 502 on every inference route while the job path works.
+    #[tokio::test]
+    async fn the_proxy_client_dials_an_https_upstream() {
+        let state = test_proxy_state();
+        // Port 1 is below `ip_local_port_range`: nothing answers, so the only
+        // question this asks is which side refused, the connector or the peer.
+        let err = state
+            .client
+            .get("https://127.0.0.1:1/".parse().unwrap())
+            .await
+            .expect_err("nothing is listening on port 1");
+        let chain = format!("{:#}", anyhow::Error::new(err));
+        assert!(
+            !chain.contains("scheme is not http"),
+            "the connector refused the scheme, not the peer: {chain}"
+        );
     }
 
     /// A ruleset-denied upgrade request on an API-surface path is rejected

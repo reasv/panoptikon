@@ -15,7 +15,36 @@ Architecture (current)
 - Config: `panoptikon/src/config.rs` loads TOML + env and validates policies/rulesets. `config/server/default.toml` is the single canonical local configuration: primary loopback port 6342 with the API, inference, and supervised UI enabled.
 - Host tool/asset discovery (`panoptikon/src/host_paths.rs`): thumbnail fonts, Chromium, and pdfium are resolved without baking `/nix/store` paths into config. Prefer explicit config, then PATH + NixOS profile bins (`/run/current-system/sw/bin`), platform browser installs (macOS application bundles; Windows Program Files/per-user installs), fontconfig (`fc-match`) / `XDG_DATA_DIRS` for fonts, managed-venv `pypdfium2_raw` for pdfium, then classic FHS fixed paths. Successful HTML-renderer discovery is cached only while the executable exists; absence is re-probed so installing a browser can heal blocked HTML files without restarting. HTML capture drives the isolated headless browser over an ephemeral loopback-only DevTools endpoint rather than Chromium's unreliable one-shot `--screenshot` handler; outbound browser traffic remains routed to the dead proxy. Managed-venv PDFium candidates are canonicalized before `dlopen` because hardened macOS processes reject relative library paths. Desktop supplies its separately pinned, bundled PDFium through the existing `PDFIUM_PATH`-templated `jobs.pdfium` setting; on macOS Tauri installs and signs the loadable copy in `Contents/Frameworks` for hardened-runtime library validation. Venv `nodejs-wheel` / `static-ffmpeg` binaries are used only when they actually spawn successfully (skips NixOS stub-ld failures so system/PATH tools win).
 - Setup: `panoptikon setup` always re-syncs unless `--if-needed` (skip when the managed venv is complete, the lockfile hash matches, and — with an explicit `--accelerator` — the sentinel's installed extra matches; for idempotent service restarts). `--force` rebuilds the venv and ignores `--if-needed`.
+  Under the setup lock, atomically mark every sync pending before uv can
+  mutate the managed venv. Preserve the last completed `extra=` and resume
+  `pending_extra=` under implicit `auto`. Only publish the completion hash
+  after a successful sync against an unchanged lock. Put the old sentinel
+  back when a same-build sync fails before changing a package. Existing interpreters
+  with a missing or pending sentinel need a locked `--reinstall` of the full
+  selection because uv can leave valid metadata beside partial packages.
+  Keep recovery in the managed venv. Reject linked package directories.
+  A linked venv may be updated, but never deleted or recreated.
+  Inspect duplicate torch, torchvision and torchaudio metadata before
+  publishing completion. Python can select an obsolete empty directory
+  first. Use only nonrecursive removal of empty locked duplicates beside
+  a complete requested replacement. Keep ambiguous cases pending.
+- Per-index settings retain their TOML comments and unknown keys across
+  reordering. Match `job_settings` by group and inference ID, `cron_jobs`
+  by inference ID. Changing an identity removes a row and adds a new one.
+  `PUT /api/jobs/config` accepts repeated `remove_cron_jobs` query values
+  for zero-based positions in the stored schedule. Validate the remaining
+  typed list before writing. A mismatch returns 409. This lets two
+  otherwise identical jobs retain different TOML annotations.
+  The UI echoes the fresh GET's strong `ETag` as `If-Match` on queued
+  writes. On a conflict, return 412 without retrying the stale save.
+  Legacy clients can still omit the precondition. Serialize file updates
+  within the gateway, leaving external editors outside that lock.
+  A read-only gateway must neither create a missing per-index file on
+  load nor accept a save through this API.
 - Config writes: `panoptikon-config` owns lossless TOML/`.env` patching and atomic replacement. Per-index `SystemConfigStore::save` diffs the typed current/requested values into the original document; unchanged comments, order, unknown keys, literal spelling, and absent defaults survive. Desktop uses the same layer for its preferences, Server TOML, file actions, and managed `.env`.
+  - Keep nested headers with the correct array entry when writing policies.
+    A new subtree must use positions from the destination document. Reparse
+    the result in tests and check the values after enabling nearby examples.
 
 Behavior (important)
 
@@ -27,8 +56,30 @@ Behavior (important)
   (`/STACK:8388608` for MSVC, `--stack,8388608` for GNU) to avoid startup stack
   overflows on the default main thread stack; Tokio worker threads are also
   configured with 8MB stacks.
+- File descriptors (`rlimit.rs`): `main` raises the soft `RLIMIT_NOFILE` to the hard limit before the runtime exists (Unix only; failure is logged, never fatal), so every thread and spawned child inherits it, and `jobs/extraction.rs` caps its in-flight unit window at `(soft_nofile - FD_RESERVE) / FDS_PER_IN_FLIGHT_ITEM` because a local predict costs two sockets in this one process.
 - `upstreams.api.local = true` means the gateway owns the databases outright: it serves the full API locally (including `/api/jobs/*` and `/api/db/create`), runs the cron scheduler, and runs startup migrations across all on-disk DBs in `data_folder` (skipped when `readonly = true`, matching Python's READONLY). Do not run the Python server's cron against the same `data_folder` in this mode — it would double-schedule extraction jobs.
-- Graceful shutdown (`shutdown.rs`): first SIGINT/SIGTERM drains HTTP, stops cron + continuous-scan actors, cancels the running job (queued jobs dropped, new enqueues refused), and flushes index DB writers; 10s cleanup grace, 20s hard exit deadline, second signal exits immediately.
+- On the first SIGINT or SIGTERM, `shutdown.rs` closes local inference
+  admission immediately and starts the worker drain. Stop scheduling work,
+  cancel the running job, drop queued jobs, drain output batches and flush
+  the index writers. Give this coordination phase up to 10 seconds. Join
+  workers after the flush with an absolute deadline of 18 seconds from the
+  first signal. The hard exit is at 20 seconds or on a second signal.
+  Linux workers use a pidfd guard for helpers in their own process group
+  when available. Skip it under a PID 1 gateway to avoid unreaped guards.
+  Detached process groups and forced-exit scratch cleanup remain outside
+  this coverage.
+- On glibc, `accelerator_env.rs` defaults each CPU worker malloc threshold
+  (`MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_`) to 16 MiB
+  (16777216 bytes). Respect each operator override separately. Lowering
+  both to 131072 bytes reduced peak RSS but slowed docTR and OpenCLIP.
+  Compare rising and falling batch sizes with separate local profiles
+  for each setting. The calibration key omits allocator settings.
+  CUDA and ROCm workers use a separate arena limit. On discrete GPUs
+  `memory.defers_heap_trim` allows host buffer reuse after the first batch.
+  Trim on a failed prediction, a `trim` request or one second after the last
+  prediction reply. Only a prediction restarts the timer. A grant can
+  count released pages as resident if a trim races the orchestrator's RSS
+  reading. Include `memory.take_trimmed_heap_mb()` in the next host check.
 - Desktop supervision: the hidden `--desktop-managed` flag enables parent
   control over stdin (`shutdown` or EOF use the normal graceful path), exposes
   policy-scoped `desktop_managed` in client config (only when that policy's
@@ -111,9 +162,28 @@ Behavior (important)
   - Job completion flows through a watcher task: it observes the job task ending (return, error, panic, or abort) and sends `JobCompleted` to the runner, which clears its busy state before forwarding `RunnerFinished` to the queue. This ordering means the queue's next `RunJob` can never hit a stale busy state, and a panicking job cannot wedge the queue.
   - Cancellation aborts the job task; extraction item tasks live in a `JoinSet` owned by that task, so they are aborted with it instead of continuing to run and write. Continuous-scan pause/resume uses `JobPauseGuard` (Drop-based), so a cancelled or panicking job cannot leave a DB's continuous scan paused.
   - File scan jobs (`folder_rescan`, `folder_update`) run through `FileScanService` and the index writer actor for writes.
+  - Full scans, backfills and watch jobs share `SCAN_IMAGE_BYTES`. Reserve
+    two rasters for the original image, including a possible orientation copy,
+    before decoding. Keep the reservation with the source pixels. The FIFO
+    budget is four dispatch windows (about 1/8 of detected RAM, up to
+    4 GiB), independent of prediction and extraction. An oversized image
+    takes the entire budget. Keep the decoder's per-image limit in force.
+    Keep the file open while queued, discard the probe decoder, then
+    recheck the admitted decoder's raster size before allocation. If an
+    in-place edit outgrows the permit, report a transient I/O failure.
   - Empty included folders are accepted only when the selected index DB has no indexed file rows beneath them. If rows exist, full scans and continuous-watch startup reject the empty root to protect against a temporarily unavailable drive or network share.
-  - Data extraction jobs stream items concurrently and serialize all DB writes through the index writer actor. Job `batch_size` caps both the number of items in flight and the total number of work units inside in-flight inference requests (shared unit semaphore); items with more work units than `batch_size` (e.g. many-page PDFs) are split into multiple sequential requests and their outputs concatenated in order.
-  - `POST /api/jobs/data/extraction` validates models and resolves effective `batch_size`/`threshold` at enqueue time (mirrors Python): a bad inference ID fails the request, and queue status shows the resolved values.
+  - Data extraction jobs stream items concurrently and serialize all DB writes through the index writer actor. Job `batch_size` is a **user cap only** (`Option`, `None` = auto), and the two meanings the number carried before auto are decoupled (docs/batch-calibration-design.md, "Batch size UX"): core-side request sizing is the `REQUEST_UNIT_BUDGET` constant (extraction.rs) — the shared unit semaphore and the per-request chunk size, so an item with more work units than the budget (e.g. a many-page PDF) is still split into sequential requests whose outputs concatenate in order — while the cap is forwarded verbatim as `max_batch` and only bounds the GPU batches the inference side forms. A capped job chunks at `min(cap, REQUEST_UNIT_BUDGET)`, which only keeps a single request from carrying more items than the far side may process at once; it is not a batch-alignment guarantee (a merged window can still straddle the cap when the cap exceeds the budget, and the worker's packer is what enforces the cap on every batch it forms). The registry's `default_batch_size` takes no part in cap resolution (chain: explicit request value → per-ID `job_settings` → group `job_settings` → auto); its remaining role is the window size on inferio's unpriced path, when no grant can be priced (`unpriced_window_items`, then `[inference_local].default_max_batch`); the first-touch seed is `metadata.cost.seed_units`. A stored `0` is "unset" at every step, so a per-ID `0` no longer overrides a group cap. Cron rows resolve through the same chain: a row with no `batch_size` picks up the per-ID, then the group `job_settings` cap exactly as an interactive request does. `data_log.batch_size` is NOT NULL, so auto logs as 0.
+  - `POST /api/jobs/data/extraction` validates models and resolves the effective cap/`threshold` at enqueue time (mirrors Python): a bad inference ID fails the request, and queue status shows the resolved values — including "no cap", which is queued as `None` rather than materialized into a number.
+  - CLAP checkpoints expect 48 kHz. Earlier releases sent 16 kHz audio
+    under the same setter IDs. On the first writable upgrade, warn for
+    indexes with existing CLAP audio embeddings. Keep data and schedules
+    intact. Rebuilding requires a queued deletion before extraction for
+    each affected model and database. For `impl_class = "clap"` using
+    `audio_tracks`, the registry fills in a missing decoder rate per ID
+    and rejects conflicts with the model's rate, including at spawn
+    when expanding templated values. Check the effective metadata across
+    every endpoint before re-extraction.
+  - The one-time batch-auto migration (`db::batch_auto`, stamp table from `migrations/index/20260903120000_batch_auto_stamp.sql`) is selective: in each index DB's `config.toml` it removes a `job_settings[].default_batch_size` or `cron_jobs[].batch_size` equal to the default that row had before the upgrade, and keeps every other positive number as a max-batch cap at the same scope (nonpositive numbers are removed as unset). Before the upgrade nothing recorded who chose a stored number: the setup wizard and the Scan page wrote the registry default, and scheduling from Scan copied the group's number into the cron entry. Each row is compared on its own against `LEGACY_GROUPS`, frozen from the built-in registries of v0.1.0–v0.1.10 (4 for florence2, vlm and whisper; 5 for tagmatch; 64 for tags, doctr, textembed, clip, tclip and clap; no per-id override in any release) — never the live registry, current defaults or the user's other rows. The group of a per-id row or cron entry is the part of the inference id before the first slash; a custom group, an id no release shipped, or a per-id row whose prefix is not its own group has no known default and keeps its number. Effective cap after the migration: a positive request/cron number, else the per-id setting, else the group setting, else Auto (`jobs::extraction::resolve_job_defaults`), so a removed cron default inherits any retained model or group cap, which may be higher than the job's old limit. It hooks `migrate_path` for `DbKind::Index` only, so it covers both the per-DB open/create path and the startup sweep, including a freshly created DB: one with no `config.toml` is stamped without seeding a file (the decision comes from a direct read, since `SystemConfigStore::load` would seed it), while a restored `config.toml` beside a new DB is migrated like an upgrade. It rewrites the config *before* inserting the stamp row (a crash in between re-runs harmlessly) and stamps *anyway* — after a warning naming the file and saying that every stored number, old defaults included, now acts as a cap — when the config file is itself a symlink or cannot be read, parsed or written, because a retry that lands after the user entered a new cap would delete it. Removed and kept numbers are logged at INFO. A stamped DB is never migrated again, so a cap entered after the upgrade survives even when it equals an old default. It is a no-op in read-only mode, so a read-only process cannot consume the one-shot.
   - Threshold semantics mirror Python: a zero threshold anywhere in the chain (request, job settings) means "unset" and falls back to the model default; a still-unset/zero final value is omitted from inference payloads so the server-side fallback (e.g. mcut for taggers) applies.
   - Extraction input handlers render PDFs natively via the shared pdfium binding (all pages, 2x scale) and HTML via the shared headless-browser screenshot path — the same code the scan pipeline uses for thumbnails. Render failures fail the item and never write a placeholder, but they are classified and recorded now rather than retried on every cron run forever: a missing backend is `blocked` (self-heals when the dependency appears), a document the backend itself rejected is `input` at the two-attempt threshold.
   - Image inputs get a header-level readability check before upload (mirrors Python `is_image_readable`); unreadable files fail the item instead of reaching the inference server where they could fail a coalesced batch. Deliberately only a header parse: PIL (with truncated images enabled) is the arbiter of still images, and a full decode here would make the gateway stricter than the consumer.
@@ -123,6 +193,15 @@ Behavior (important)
   - Both scan-side tables auto-heal `blocked` rows in one pass at scan start, probing only the distinct blockers actually present. HTML renderer absence is not negatively cached, so a newly installed browser can clear waiting HTML rows on the next scan without a gateway restart; other backend cache lifetimes retain their own behavior. Extraction jobs use the same blocker probes for their ledger.
   - Audit surface: `GET /api/jobs/data/failures` and `GET /api/jobs/scan/failures` (filterable by setter/class/stage/mime prefix, paginated, each response carrying the unpaginated total), surfaced as the job page's "Failed files" card. `visual_attempts` has no endpoint yet — a visuals failure is visible only through the `scan_errors` audit row images write and through the logs.
   - Sliced image inputs are re-encoded in their source format (PNG stays PNG with alpha; unknown formats fall back to PNG); JPEG slices keep the quality-85 encoder. PDF pages and HTML screenshots are sliced using their own rendered dimensions, other frames use the item's stored dimensions.
+  - Extraction still images (`image_frames` and `md5_image`, excluding
+    GIFs) reserve the job's intermediate bytes before reading. Keep the
+    loader slot until the byte charge is final. A slice takes the whole
+    budget while preparing. Never wait for more bytes while holding a
+    partial charge. Release the source and reservation first, then retry
+    once on the same handle. Keep the charge with the blocking task and
+    then the shared upload bytes, including retries and cancelled bodies.
+    Other loaders still charge after preparation. Oversized singletons
+    and codec scratch can exceed the budget.
   - Tag output text entries keep Python's ordering: namespaces in first-appearance order, tags confidence-sorted within each namespace. Empty `metadata` objects produce no metadata text entry.
   - `data_log` start and end times use the same local-time format (`db::extraction_write::current_iso_timestamp`), and incomplete-job cleanup runs before the remaining count so `[jobs].atomic_extraction_jobs` cleanup is reflected in it.
   - File scan jobs honor `filescan_filter` (PQL `Match`) during stage-1/2 file filtering and apply `job_filters` entries that include `file_scan` after scans to delete files that violate the rules.
@@ -130,7 +209,7 @@ Behavior (important)
   - Queue cancel can target queued jobs and the running job (best-effort cancellation). Both cancel routes take `run_maintenance` (default true); `false` suppresses only the deferred-maintenance job that *this* cancel's boundary would synthesize — the owed flags survive for the next boundary.
   - Per-DB maintenance (optional VACUUM, tag recount, ANALYZE, WAL checkpoint) is deferred to the job boundary instead of running inside every job. Jobs report a `ChangeSummary { wrote_data, deleted_data, tags_changed }`; the queue ORs it into `owed[index_db]` (`merge_owed` derives `tags_changed` from `deleted_data`, since deletions cascade into `tags_items`). A job that ends without reporting (cancelled, panicked, failed) is assumed pessimistically to have written, and to have deleted when its type cascades deletes (folder rescan/update, data deletion, job-data deletion); `vector_quant_reconcile` is exempt from the pessimistic rule entirely (it writes only quant tables and never owed maintenance). A long job that commits deletions before it can fail — an extraction job's embedded folder resync — reports them mid-flight with `queue::record_owed_now`, so the debt outlives a later failure or cancel. When a job leaves the running slot and no queued or running job targets its DB, the actor synthesizes a `db_maintenance` job at the *back* of the queue and clears the owed flags — visible in queue status, cancellable, and serialized like any other job. Back, not front: maintenance can run for minutes (VACUUM, and a recount that scales with `tags_items`), so at the front it would stall the GPU pipeline mid-drain and outlive the 60 s batch-model TTL; at the back it accumulates at the tail and runs after the last extraction. A drained queue starts it immediately either way. The skip-over-maintenance rule in `next_batch_setter` is kept as belt-and-braces. Cancelling it does not re-own its flags. Owed flags die with the process (the queue is not persistent); shutdown never synthesizes.
   - `db_maintenance` jobs never fail: step failures are logged, matching the contract the in-job maintenance pass always had. Their `metadata` is the owed-flag list (any of `wrote_data`, `deleted_data`, `tags_changed`), which is also what tells the job whether it may VACUUM and whether it must recount.
-  - The tag recount is gated; ANALYZE and the WAL checkpoint still run whenever a maintenance job runs. It runs when the owed `tags_changed` flag is set **or** the DB's durable tags-dirty marker is set (`maintenance_state.tags_dirty`, one row, migration `20260728120000_maintenance_state.sql`, seeded dirty so an upgraded database recounts once). The marker exists because jobs are not atomic: a shutdown mid-tagging job has already committed tags that no surviving in-memory flag remembers. It is set inside the same transaction as the write that dirties the counts, by **every** writer handler that can remove rows the counts depend on: `WriteTagsOutput` (first *content-carrying* write of a writer session — latched in writer state so per-tag writes cost nothing, a respawned writer pays one redundant upsert, and `write_placeholder`'s empty write never marks), `DeleteItemIfOrphan`, `DeleteItemsWithoutFiles`, `DeleteJobData`, `DeleteSetterData` and `RemoveIncompleteJobs` — each only when it actually deleted something. File-only and blob-only deletions (`DeleteFileByPath`, `DeleteUnavailableFiles`, `DeleteFilesNotAllowed`, the folder deletions, `DeleteOrphanedFrames`/`Thumbnails`) never touch `tags_items` and do not mark. On top of that the boundary casts `MarkTagsDirty` when owed `tags_changed` first flips true — a backstop for the pessimistic flags of a job that ended without reporting; it is skipped when that same boundary schedules a pass that will recount anyway, and the `Shutdown` handler writes it *awaited* (2 s timeout) instead of detached, since a task spawned as the runtime tears down is usually never polled. Only a successful `RecountTagItems` clears it, in the same transaction as the rebuild, and that also resets the writer latch. A failed marker read recounts (the pre-gate behavior).
+  - The tag recount is gated; ANALYZE and the WAL checkpoint still run whenever a maintenance job runs. It runs when the owed `tags_changed` flag is set **or** the DB's durable tags-dirty marker is set (`maintenance_state.tags_dirty`, one row, migration `20260728120000_maintenance_state.sql`, seeded dirty so an upgraded database recounts once). The marker exists because jobs are not atomic: a shutdown mid-tagging job has already committed tags that no surviving in-memory flag remembers. It is set inside the same transaction as the write that dirties the counts, by **every** writer handler that can remove rows the counts depend on: `WriteOutputs` (the first group of a writer session carrying a non-empty tag unit — latched in writer state so later groups cost nothing; a rolled-back group does not latch, and the per-item re-run marks with the first item that commits; a respawned writer pays one redundant upsert, and `write_placeholder`'s empty write never marks), `DeleteItemIfOrphan`, `DeleteItemsWithoutFiles`, `DeleteJobData`, `DeleteSetterData` and `RemoveIncompleteJobs` — each only when it actually deleted something. File-only and blob-only deletions (`DeleteFileByPath`, `DeleteUnavailableFiles`, `DeleteFilesNotAllowed`, the folder deletions, `DeleteOrphanedFrames`/`Thumbnails`) never touch `tags_items` and do not mark. On top of that the boundary casts `MarkTagsDirty` when owed `tags_changed` first flips true — a backstop for the pessimistic flags of a job that ended without reporting; it is skipped when that same boundary schedules a pass that will recount anyway, and the `Shutdown` handler writes it *awaited* (2 s timeout) instead of detached, since a task spawned as the runtime tears down is usually never polled. Only a successful `RecountTagItems` clears it, in the same transaction as the rebuild, and that also resets the writer latch. A failed marker read recounts (the pre-gate behavior).
   - `POST /api/jobs/maintenance` enqueues a `db_maintenance` job with every flag set for the selected DB (202 + `JobModel`), at the back of the queue like all maintenance, and clears that DB's owed flags exactly as synthesis does (an all-flag pass covers them; leaving them set would make its own boundary schedule a second full pass). A maintenance job already *queued* for the DB is upgraded in place to all flags and returned instead of adding a second one — a pass the boundary synthesized with only `wrote_data` would not recount, which is what the request asked for. 409 only when one is already *running*, since its flags were read when it started. It reaches the queue through a dedicated `EnqueueMaintenance` actor message, not through `JobRequest` — synthesis and its owed-flag bookkeeping remain the only other way a maintenance job can exist.
   - VACUUM is additionally gated on measured free pages: `PRAGMA freelist_count` / `page_count` on both `main` and the attached `storage` database; it runs only when either has `>=10%` free pages **and** at least 2,500 of them, or at least 250,000 free pages regardless of ratio (~1 GB at 4 KiB pages). The ratio is the primary signal — a bare absolute floor would fire on every deleting job once the database is large. A failed measurement vacuums (the pre-gate behavior). The same gate applies to the continuous scan's periodic maintenance.
   - Batch models survive between extraction jobs. Extraction jobs no longer unload at the end; they report the setter they loaded (`JobSuccess.loaded_model`, `None` on the no-data early return) and the queue tracks it as `batch_loaded` — exact, because batch loads use `lru_size = 1` under cache key `batch`, so loading one setter evicts the previous. At every boundary the queue finds the first queued `data_extraction` job, skipping over synthesized `db_maintenance` jobs **only** (any other job type ends the run — a scan can take hours and the model should not hold VRAM through it), and unloads unless that job's `metadata` matches `batch_loaded`; an empty queue always unloads. The unload is fire-and-forget (`tokio::spawn`), never blocking the actor on an HTTP call, but it is **generation-guarded**: loads run under a shared batch slot (`extraction::lock_batch_slot`) that bumps a load generation, and a spawned unload captures that generation and aborts if a newer load has taken the slot — without it a late unload could land after the next job loaded the same setter and fail everything queued on that dispatcher. An extraction job that ends without reporting (cancel, failure, panic) is assumed to have loaded its `metadata` setter (`setter_name == inference_id == metadata`), so the cancel path gains an explicit unload it never had. Shutdown unloads the cancelled job's model too, awaited with a 2 s timeout instead of detached (a task spawned as the runtime tears down is usually never polled). Every path that loses the call still falls back to the inferio TTL sweep (60 s TTL, 10 s sweeper), which has always been the real guarantee here.
@@ -142,6 +221,15 @@ Behavior (important)
   - `PUT /api/jobs/config` rejects unparseable `cron_schedule` strings with 400 (Python accepts them and fails silently in the ticker). `GET /api/jobs/cronjob/schedule` (additive, not in Python) reports enabled/valid/next_run/last_run.
   - Embedding-model preload (`preload_embedding_models`) runs on the same minute tick, mirroring Python: existing text-embedding/clip setters (excluding `tclip/`) are kept loaded under cache key `preload[<index_db>]` with 1h TTL and renewal ~2 minutes before expiry; disabling clears the inference cache once.
   - System config parses `job_filters` and `filescan_filter` as PQL objects; invalid PQL in config fails to load (mirrors Python).
+- Desktop accelerator setup uses the bundled control window only. Its
+  revision-checked save restarts the same sidecar with a one-shot
+  `--desktop-setup-accelerator` argument. Recheck the effective selection
+  and managed-interpreter policy under the Server root lock. Explicit Auto
+  re-probes even with a complete sentinel. Never infer re-setup from a
+  saved choice or synthesize an HSA override. Desktop reports the backend
+  after setup. Its update status may include `accelerator_notice` and the
+  same-origin POST to `/api/desktop/accelerator-setting/open` only opens
+  the native control. Keep the Desktop platform choices aligned with setup.
 - Accelerator report (`panoptikon/src/accelerator_report.rs`): at server and
   `inferio` startup (and via `panoptikon accelerator`) we always log the
   resolved inference **backend** (`cpu` / `cuda` / `rocm`, extensible) and any
@@ -152,40 +240,281 @@ Behavior (important)
   `${PANOPTIKON_ACCELERATOR:-auto}` template line in the shipped TOML, like
   every other env-bridged setting. GPU stacks
   are pluggable probes (NVIDIA + AMD/ROCm today; add Intel XPU etc. later).
-  ROCm device names prefer `rocm-smi`; fallback `rocminfo` keeps only agents
-  with `Device Type: GPU` (CPU agents also have a Marketing Name and must not
-  be listed as devices). **CPU** backend is logged as using CPU (no warning).
-  A **GPU** backend with no device name yields a **warning**, not a failure.
+  ROCm devices are the KFD topology's GPU nodes, named by ISA (`AMD
+  gfx1100`). A GPU this process cannot open is marked so only on a ROCm
+  backend, because opening can wake a suspended GPU. **CPU** backend is logged as using CPU (no warning).
+  **MPS** is a GPU backend with no stack to probe: it names no device and,
+  like CPU, never warns. A GPU backend that *has* a stack and no device name
+  yields a **warning**, not a failure.
+- HTTP/2 PING starts after 20 seconds of read inactivity on an active
+  connection. The 30 seconds for an answer include waiting to send the
+  PING. Keep JSON and file uploads in known-length chunks of at most
+  16 KiB (`inferio_client::predict_part`). A peer can allow a DATA frame
+  almost 16 MiB long and PING cannot interrupt it. The TCP send queue
+  adds its own delay. Keep the 50-second silence bound and the separate
+  endpoint health checks (30 seconds then two 10-second misses). Successful response heads
+  count as progress while a proxy queues health checks. Health still needs
+  reserved capacity when predictions take longer.
+- Retries for HTTP 429, 502 and ordinary 503 responses use the bounded
+  client backoff. Do not isolate individual inputs for these statuses.
+  The per-item audit uses fixed local guidance on rate limits, proxy
+  connection limits and queue timeouts. A 503 `load_cooldown` supplies a
+  retry time. A job waits out up to 30 seconds, sends each item at most four
+  times, then stops.
+- A predict that receives HTTP 504 may still be running upstream. Keep the
+  client's gateway timeout classification in sync with the endpoint pool and
+  extraction. Skip failover and retries. Do not isolate individual inputs or treat
+  the media as bad. Record a job failure so the next run can try again.
+- Extraction skips per-input isolation for all failures eligible for a
+  whole-item retry, including incomplete uploads and body-budget refusals.
+  A 413 halves the chunk and resends both halves. A single input refused
+  with the server's typed `request_too_large` is a `resource` verdict, on a
+  direct request and during isolation alike. Any other 413 (a reverse
+  proxy's body limit) is a job failure with a fixed local message naming
+  the proxy limit: no ledger row, no re-queue, no resend in the same run.
+  Per-item inference diagnostics omit upstream pages and request URLs.
+  The Job Errors history identifier is `data_log.id` (`log_id`). Its
+  `job_id` identifies the underlying `data_jobs` row and can differ.
+- Read `db::job_failures::JobOutcomeSchema` for the index being queried.
+  A read-only start skips migrations. Before the job-item-failures
+  migration, derive outcomes from the existing log, return a null reason
+  and serve empty per-item failure lists and counts of zero. Recheck the
+  schema on each call so a later writable migration takes effect.
+- Reap completed item tasks throughout extraction and check task errors
+  before classifying the job. On cancellation the runner joins the item
+  tasks, drains that index's output batcher, updates progress and sweeps
+  unfinished jobs before releasing the queue. A late cancellation must
+  preserve a completed result. Retire the crash marker before handing the
+  queue to a successor.
+- Under the exclusive root lock, writable local API startup recovers
+  `runtime/active-extraction.json` after migrations. Publish it atomically
+  after the initial log commit. Use only a discovered index name to open
+  an existing database. Match its UUID, job id, start time, unfinished
+  `data_jobs` row and unset outcome. Stamp only that record cancelled and
+  recount committed files. Preserve the last progress time. The ordinary
+  next-job sweep still owns atomic rollback. Never sweep all unfinished
+  jobs on startup or infer ownership from the in-memory queue.
+- When an implementation recovers from an allocation failure and reports
+  smaller chunks, keep that item cap for the rest of the worker window.
+  The ledger receives the negative sample at settlement. Do not persist
+  the worker cap as a shape ceiling.
+- A possible kill with host RAM booked on a discrete GPU stores the reduced
+  limit alongside local RAM evidence. A matching restart begins the clean
+  window count again. Keep the reduced limit through a tentative doubling
+  and remove it only after confirmation. Preserve the measured anchor and
+  working size. A sibling's ordinary fit update cannot clear the limit.
+- Resolve `metadata.accelerators` on the model before its group. If it
+  omits the host accelerator, default to the CPU only when listed. Respect
+  explicit pins. Whisper runs on CUDA or CPU. A non-scaling CTranslate2
+  worker may report verified CUDA residency through `nvml_process` with
+  zero seed and budget. Keep it visible to other replicas without a grant.
+- While a competing booking blocks even one unit, retry after 10, 25, 50,
+  100 and 200 ms without holding host or device reservations, then run one
+  input anyway. With no competing window, run it at once. Never fail an input
+  or a load on a memory estimate. Six consecutive failures at the minimum
+  under contention, three otherwise, trigger a temporary refusal.
+- The temporary per-device refusal after repeated worker deaths or single-item
+  host allocation failures uses the manager's bounded `cooldown_max`. Carry
+  that duration into both errors. It applies independently of the exponential
+  load cooldown's base. A zero maximum lets the next load try immediately.
+- On CUDA and HIP, the worker probes fused grouped-query attention after
+  pricing the model load. A failed probe, including an allocation failure,
+  selects key/value expansion for that device and dtype. Retry inconclusive
+  probes on the next load. Cache successful probes and kernel rejections.
 - Accelerator env (`panoptikon/src/accelerator_env.rs`): workers get host
   HIP/HSA on `LD_LIBRARY_PATH` only when the **installed** accelerator is
   `rocm` — read from the setup sentinel's `extra=` line
   (`setup::installed_accelerator`), the ground truth for what `uv sync` put
   in the managed venv. Config-based resolution
   (`setup::effective_accelerator`) is only the fallback for user-managed
-  interpreters and legacy venvs (no sentinel); explicit `cpu`/`cuda` never
-  inject. Also sets MIOpen defaults when unset:
+  interpreters and legacy venvs (no sentinel); explicit `cpu` never injects.
+  Installed `cuda` gets its own `LD_LIBRARY_PATH` prepend instead: the spawn
+  interpreter's `site-packages/nvidia/*/lib`, without which CTranslate2
+  (`faster_whisper`) cannot find cuDNN 9 and `SIGABRT`s the worker on load —
+  the loader reads that variable at process start, so the worker cannot set
+  it for itself. Also sets MIOpen defaults when unset:
   `MIOPEN_FIND_MODE=FAST` and cache dirs under
   `$XDG_CACHE_HOME/panoptikon/miopen` (avoids EasyOCR/CRAFT stalls from
   GemmFwdRest workspace=0 solver search). `probe_after_setup` runs post-sync
   checks (ROCm torch HIP probe today; no-op otherwise).
-- Inferio orchestrator (`panoptikon/src/inferio/`), the Rust port of the Python inference server: `registry.rs` parses the inference TOML registry into per-id spawn specs; `worker.rs` supervises `python -m inferio_worker` child processes speaking the framed-msgpack protocol (`docs/inferio-worker-protocol.md` v2) — handshake (worker *identity* only: `protocol_version=2` + `impl_class` + `impl_dirs`, no instantiation; a version echo != 2 is a fatal kill), optional `prewarm` (runs the impl's optional `prepare()` classmethod between handshake and configure; idempotent, errors per-request and non-fatal; uses the LOAD deadline since prepare exists to pay the slow imports early), `configure` (binds a concrete model: instantiates `impl_class(**config)`, exactly once, before load; errors are per-request and do NOT poison the worker), then load/predict/ping/unload (unload valid in every state — a parked prewarmed worker exits 0 the same way). `Worker::spawn` does handshake only; `Worker::spawn_configured` chains spawn+configure for the normal flow (what `manager.rs::spawn_model` uses). Lifecycle deadlines per the protocol doc (handshake deadline covers configure/ping; prewarm gets the load deadline), single outstanding request enforced via `&mut self`, stderr forwarded to tracing with a bounded tail attached to error reports, per-request `error` frames surfaced as downcastable `WorkerError` (worker survives), framing violations/timeouts/exits treated as fatal (worker killed + poisoned), and graceful stop via the unload → terminate → kill ladder. Workers sit under `kill_on_drop` plus the shared kill-on-close Job Object (`panoptikon/src/process_tree.rs`, extracted from `jobs/files.rs` and also used by the HTML-thumbnail browser path).
-  - `manager.rs` ports the legacy Python `inferio/manager.py` (python-legacy branch) exactly (design doc §5): per-cache-key insertion-ordered LRU with `lru_size` enforced on load (oldest evicted first), cache-key refcounts (a model unloads only when its last reference disappears), TTL `>= 0` = now+ttl / negative = never, a sweeper task (config `sweep_interval`, Python: 10 s), and repeated load renewing TTL + LRU position (cron preload depends on this). Predict auto-loads, then pins the model via refcount for its duration (design §5 delta: overlapping predicts can't unpin each other) and restores the requested TTL afterwards. Deliberate deviations (documented in the module docs): failed loads never leave phantom `/cache` ids, `lru_size <= 0` refuses the load instead of leaking a process, explicit unload lets an in-flight batch finish, and the post-predict TTL restore doesn't re-run the full load path. Loads are serialized by an async `load_lock` (mirrors Python's manager-wide lock); bookkeeping lives under a std mutex never held across await. Fatal worker death fails all queued requests, drops the model from all LRUs (generation-guarded), and the next predict respawns.
-  - `dispatch.rs` implements dispatch-time batching (design §6) over a multi-replica WorkerSet (design §8, Phase 3): per model, a plain tokio task + mpsc queue owns N worker replicas serving ONE shared FIFO queue — free replicas sit in a pool, in-flight windows run as `JoinSet` tasks that return their replica to the pool, and whenever any replica is free the queue is drained into a window for it, merged FIFO up to `effective_max_batch` = max over *explicit* `max_batch` values in the window (cap-less requests contribute no opinion — the OOM-recovery property), falling back to registry metadata `default_batch_size` (group overlaid by id) and then the server default (`ManagerConfig::default_max_batch`, replaces `MAX_COMBINED_BATCH`). Request *pickup* is strictly FIFO (windows are queue prefixes); completion order across replicas may differ (per-request oneshot replies). Oversized single requests are split into sequential sub-batches; a merged batch failing with a `WorkerError` falls back to per-request prediction on the same replica (port of `process_model.py::_batch_predict`).
-    - WorkerSet shape comes from the registry TOML: per-id (group-inheritable like any config key) `config.devices = ["3", "7"]` → one replica per entry, pinned `CUDA_VISIBLE_DEVICES=devices[i]` at spawn; `config.replicas = N` alone → N replicas pinned `"0"`..`"N-1"`; neither → 1 replica, no pin. Both keys are stripped from spawn kwargs like `ray_config`; both given with mismatched lengths (or malformed values) is a registry *load* error. `spawn_model` spawns+handshakes+configures+loads all replicas concurrently — any replica failing kills the others (whole-set load atomicity, no partial sets).
-    - Death policy (deliberate Phase 3 choice; degradation to a smaller set is future work): ANY replica fatal → the whole model dies — queued requests failed, in-flight windows on other replicas aborted (their callers error; dropped workers reaped by kill_on_drop + Job Object), idle replicas killed ladder-less, `handle_worker_death` once under the generation guard. Unload/shutdown runs the graceful unload → terminate → kill ladder on all replicas concurrently after in-flight windows finish.
-    - Test fixtures for manager behavior live in `python/tests/inferio_worker/fixture_impls/` (`slow_test`, `batchsize_test`, `failbatch_test`, `dying_test`, `device_test` — echoes its `CUDA_VISIBLE_DEVICES`, `external_env_test` — echoes a declared just-in-time worker env value, `dieflag_test` — hard-exits on `{"die": true}` input, else sleeps 1s and echoes; v2 protocol fixtures: `prepare_test` — prepare() classmethod sets a module flag + stderr marker, predict reports the flag, `prepare_fail_test` — prepare() raises). `python/tests/inferio_worker/fake_v1_harness/` holds a fake stale harness (answers the handshake with protocol_version 1) used by worker.rs' version-mismatch kill test via a PYTHONPATH prepend.
+- Inferio orchestrator (`panoptikon/src/inferio/`), the Rust port of the Python inference server: `registry.rs` parses the inference TOML registry into per-id spawn specs; `worker.rs` supervises `python -m inferio_worker` child processes speaking the framed-msgpack protocol (`docs/inferio-worker-protocol.md` v2) — handshake (worker *identity* only: `protocol_version=2` + `impl_class` + `impl_dirs`, no instantiation; a version echo != 2 is a fatal kill), optional `prewarm` (runs the impl's optional `prepare()` classmethod between handshake and configure; idempotent, errors per-request and non-fatal; uses the LOAD deadline since prepare exists to pay the slow imports early), `configure` (binds a concrete model: instantiates `impl_class(**config)`, exactly once, before load; errors are per-request and do NOT poison the worker), then load/predict/trim/ping/unload (unload valid in every state — a parked prewarmed worker exits 0 the same way; `trim` is the orchestrator-initiated `empty_cache()` for an idle resident whose retained allocator pool is squeezing a neighbour — valid in every state, never an error path on the worker side, fixed 60 s deadline **not** floored by the configured handshake deadline — freeing a multi-GB pool is a `cudaFree` per block, not the milliseconds an idle `empty_cache()` costs, while the handshake deadline is about spawn liveness — and it replies with a fresh memory sample so the ledger stops charging the released slack; a trim that dies fatally logs a `warn!` naming itself before the teardown, since nobody asked for it and the model's death would otherwise have no visible cause). `Worker::spawn` does handshake only; `Worker::spawn_configured` chains spawn+configure for the normal flow (what `manager.rs::spawn_model` uses). Lifecycle deadlines per the protocol doc (handshake deadline covers configure/ping; prewarm gets the load deadline), single outstanding request enforced via `&mut self`, stderr forwarded to tracing with a bounded tail attached to error reports, per-request `error` frames surfaced as downcastable `WorkerError` (worker survives), framing violations/timeouts/exits treated as fatal (worker killed + poisoned), and graceful stop via the unload → terminate → kill ladder. Workers sit under `kill_on_drop` plus the shared kill-on-close Job Object (`panoptikon/src/process_tree.rs`, extracted from `jobs/files.rs` and also used by the HTML-thumbnail browser path). **Every `die_with_parent`-armed spawn (worker, ffmpeg, `next start`, uv) goes through `process_tree::spawn_supervised{,_tokio}`, one dedicated thread that never exits** — Linux delivers `PR_SET_PDEATHSIG` when the *forking thread* exits, and tokio retires threads under us (multi-thread workers are blocking-pool threads; a `block_in_place` demotes one back into the pool, which reaps it after a 10 s idle keep-alive), so a worker forked on a demoted thread would be SIGKILLed by the kernel ~10 s later, mid-inference, with no traceback. The tokio flavour spawns inside the caller runtime's `Handle::enter()` so SIGCHLD reaping stays with the runtime that waits on the child. The demotion that triggered it is gone too: the ledger's load-path host probe (`refresh_external_for_load`) now `spawn_blocking`s and awaits the join instead of `block_in_place`, so **the gateway contains no `block_in_place` at all** — keep it that way, and if one is ever added, note that it retires the thread it runs on.
+  - Extraction forwards a positive `remaining_items` estimate through predict
+    and retries. Dispatch takes the largest estimate in the window and queue.
+    Compare with 16 windows of requests before opening or resuming a trial.
+    When opening, scale the current request count to the first trial size
+    (twice the working size). Without a count use completed demand since
+    the queue last ran dry.
+    Keep the estimate out of memory accounting and Python worker frames.
+  - In `ledger/ramp.rs`, keep exploration separate from changing the working
+    size. A full comparison without a gain ends the opening shortcut. Before
+    moving an established size up, require two visits to the fastest size,
+    each bracketed by the working size, within the current comparison's
+    window limit. Use comparable live grants in order. A grant issued before
+    the previous side settled cannot prove a return, and stored rates cannot
+    supply a visit. Keep this check on both paths through `keep_earned`.
+  - Keep Linux host memory readings in cpu.rs and inferio_worker/memory.py
+    aligned. Walk visible cgroup v2 ancestors from /proc/self/cgroup to the
+    mount root. Take the smallest capacity and the smallest remaining room
+    separately. A parent slice can have less room than a smaller scope.
+    Subtract reclaimable file pages from usage at each level. Under strict
+    overcommit (`vm/overcommit_memory` = 2, both values readable) also take
+    `CommitLimit - Committed_AS`, saturating at zero; missing evidence keeps
+    the physical/cgroup bound.
+  - For scaling models on discrete cards with a CPU ledger, refresh host
+    room and reserve both devices under one lock in ledger/load_reservations.rs.
+    Each guard holds the larger of session load RSS and an estimate for
+    staging (1536 MiB plus a positive measured or profiled GPU base, else
+    3072 MiB total). A zero GPU footprint still needs a host claim. Keep
+    CPU, MPS and APUs on their existing shared RAM path. End-of-load RSS
+    can miss the peak. Keep the claim through spawn and release on refusal,
+    cancellation or completion, including partial replica sets.
+    With a numeric CUDA mask the card may only be identifiable after
+    load. Reserve cold host RAM for each unresolved replica when CUDA
+    devices are available for adoption: the cold floor, raised to the
+    largest stored profile (base plus allowance) of any candidate card and
+    to the model's observed load RSS. Leave the mask intact and defer
+    the GPU claim until the worker reports its UUID.
+  - Discrete GPU host RAM history is local to the exact calibration key,
+    torch version and generator. Refit stored peaks with the current estimator.
+    A new replica always supplies its own load RSS and live free RAM reading.
+    The first window with a fitted RAM cost leaves 15% above its variable
+    estimate when sizing against available RAM. Preserve the observed price
+    for booking and the one-unit floor. Send the remaining fixed part
+    (including startup) as `ram_fixed_mb` after applying the same resident
+    credit as for `ram_mb`. The worker scales only the variable part when
+    host RAM or Windows commit falls between admission and execution.
+  - Keep the estimate for the largest input alongside the window total.
+    Size device and host reservations for an input that must run alone,
+    within their limits. Do not raise the worker's packing target for it.
+  - A likely memory kill first halves the budget. A retry allows only one
+    doubling until two full, clean windows succeed at that size. Keep shape,
+    host and pressure limits independent. An ending trial can release sibling
+    pools on the same device. On a discrete GPU below its reserve, ask a
+    free replica to return cached blocks before draining the queue. Price
+    the grant after its reply. When resuming with no window in flight
+    and enough retained memory to trim, refresh stale discrete GPU readings
+    before the pressure check. Respect probe backoff and check for cancelled
+    requests after waiting. Debounce pressure requests separately so a
+    recent trial release cannot delay the first response to a deficit.
+  - On a CUDA GPU that fails a full allocation, a worker releases its pool
+    before a batch larger than any since the last release only when free
+    memory above `device_reserve_mb` is below the batch's price or unread.
+    Otherwise keep the warm pool. After any release before a batch, send the
+    host a sample taken after the release.
+  - Qwen3-VL embedding uses sliced SDPA on MPS. Keep the keys intact and
+    preserve the original causal offset and padding for each query slice.
+    The limit covers attention scores only. Verify vision and mixed text
+    batches when updating transformers. Pure text uses right padding in
+    64-token steps to limit the number of Metal graphs retained by the
+    worker. Keep the prompt, truncation and padding in `processed_tokens`
+    aligned with the processor. For token windows on every device the
+    worker takes the larger of that count and the byte estimate for
+    admission, packing and measurements. Never let it fall below the byte
+    estimate: a batch then never costs fewer units than in stored byte-unit
+    fits (design doc, after "text epoch 5"). Pricing the same peak at a
+    smaller number of units can make the next identical input look too
+    expensive. Sentence-transformers models count the same way, once per
+    window, and reuse the count in `predict`. Impls without the method keep
+    the byte estimate. On the host reserve for a dense single input
+    up to the configured token cap on every device. Keep the byte-based
+    window target. Qwen3-VL wraps `process` in `run_with_oom_retry`
+    off Metal only.
+  - For discrete GPUs, `oom_class.host_ram` and `INFERENCE_OOM_HOST_RAM:`
+    trigger a temporary item cap in `ledger/grants.rs`. Preserve independent
+    GPU negatives. CPU, MPS and unified AMD devices price RAM directly.
+    Keep worker and Rust allocator classification in sync.
+  - On a granted MPS prediction, retire a worker only when a singleton
+    allocator OOM leaves a retained pool above load and zero allocator
+    room despite positive system free memory. Require the retry helper's
+    exception and fresh frame telemetry. Settle the measured OOM, return
+    transient slots for the attempted window without replay, and preserve
+    the restart cap and temporary cooldown across loads. Only untouched
+    queued requests go back for automatic resubmission.
+  - On macOS, mark readings zeroed by paging even on CPU-only inventories.
+    Reprobe before a load when possible. Keep the full estimate for admitted
+    loads until the zero is replaced, and retain the known Metal weight check.
+    Lower the recovery bound only for a full window at the bound (or the
+    smaller size asked) that began paging. Count pool regrowth after a release.
+  - On MPS derive the profile key from the Apple chip name before load.
+    Refuse a known weight footprint only above the machine's capacity, never
+    for what other apps hold: macOS can page those out.
+    The bundled M3 Qwen rows include separate image and text fits for
+    both sizes measured with sliced attention. Keep the four IDs separate.
+    Extraction commits a whole item's outputs together. A transient slot
+    leaves that item eligible for retry. Keep the specific reason in
+    `job_failures`. The UI shows those rows under Failed Files → Job Errors,
+    separately from media verdicts. A class filter omits that history.
+    An item the worker died on and did not finish is counted in
+    `worker_deaths`. The next job for the model runs those items last.
+    Keep the model ID, required memory and available memory in the HTTP
+    load error. The manager's classification context belongs in the log.
+  - Before a positive cost fit exists, price repeat batches after all unit
+    cuts. Keep the contention share for unknown growth. MPS peaks are
+    sampled. Start the Metal pool at 4×. Beyond the largest qualifying
+    pool measurement, keep that allowance on at least the greater of
+    the fitted slope and the largest sampled batch's peak per unit.
+    For growth also allow twice the driver pool per measured unit.
+    Do not credit held Metal heaps toward unmeasured growth. Respect
+    the pre-fit price even on an otherwise idle Mac.
+    The CPU allocator keeps its own initial margin of 1.25.
+    Zero growth above the load baseline cannot confirm a fit,
+    including on import of an older profile. Keep the driver pool charged.
+    ROCm sysfs snapshots use the Linux meminfo and cgroup reader even in
+    fixture tests on other operating systems.
+  - `manager.rs` ports the legacy Python `inferio/manager.py` (python-legacy branch) exactly (design doc §5): per-cache-key insertion-ordered LRU with `lru_size` enforced on load (oldest evicted first), cache-key refcounts (a model unloads only when its last reference disappears), TTL `>= 0` = now+ttl / negative = never, a sweeper task (config `sweep_interval`, Python: 10 s), and repeated load renewing TTL + LRU position (cron preload depends on this). Predict auto-loads, then pins the model via refcount for its duration (design §5 delta: overlapping predicts can't unpin each other) and restores the requested TTL afterwards. Deliberate deviations (documented in the module docs): failed loads never leave phantom `/cache` ids, `lru_size <= 0` refuses the load instead of leaking a process, explicit unload lets an in-flight batch finish, and the post-predict TTL restore doesn't re-run the full load path. Bookkeeping lives under a std mutex never held across await. **Loads take no host-wide lock**: a host-wide load lock would stall every in-flight predict on the host for the full duration of any load. A predict to a resident model now takes nothing but that std mutex; a load takes, in this order, a read guard on the shutdown barrier (`shutdown` write-locks it once, which is the only job the global lock did that was not serialization), that **model's own** load lock (no double load of one model, with a `state.models` re-check inside it making the whole thing a double-checked load), and one permit per distinct **GPU** from the admission gate (`max_concurrent_loads`, default 1 = what the global lock gave each GPU; permits taken in sorted key order, so a multi-GPU set cannot deadlock against another; a replica whose device key does not resolve takes the shared bucket *and* every GPU's permit, since the pin the ledger could not place is still handed to the backend). The lock ordering and its no-deadlock argument are in the `manager.rs` module docs. **Load-failure cooldown**: a load that costs a worker process and fails arms a per-model cooldown of `base x 2^(n-1)` capped at `max` (`load_failure_cooldown_secs` 2, `load_failure_cooldown_max_secs` 300 -> 2, 4, 8 ... 300), cleared by a successful load and pruned once expired for longer than the cap; while it is active, `predict` and `PUT /load` fail fast with 503 + `Retry-After` and a `{"kind": "load_cooldown"}` detail instead of spawning another worker, and the respawn-after-death loop is bounded by the same ladder. Failures resolved out of the registry before any process exists (unknown id, missing external input, broken TOML) are deliberately *not* counted, so a user who fixes the config can retry at once. Fatal worker death fails all queued requests, drops the model from all LRUs (generation-guarded), and the next predict respawns.
+  - `dispatch.rs` implements dispatch-time batching (design §6) over a multi-replica WorkerSet (design §8, Phase 3): per model, a plain tokio task + mpsc queue owns N worker replicas serving ONE shared FIFO queue — free replicas sit in a pool, in-flight windows run as `JoinSet` tasks that return their replica to the pool, and whenever any replica is free the queue is drained into a window for it, merged FIFO against per-window `WindowBounds` (units, items, payload bytes) computed *per replica*, since replicas can sit on different GPUs with different headroom. On the **priced** path the unit bound is the ledger's `window_target_units` (admitted units × `WINDOW_DEPTH_MULTIPLIER`) there is normally no item bound at all — the worker's packing harness splits the window into GPU batches inside the grant, so the dispatcher does not size batches; the ledger's `Grant` (unit budget, MB, cost unit/aggregation, `user_cap_items`) rides the request frame. A request's explicit `max_batch` does add one, `cap × WINDOW_DEPTH_MULTIPLIER`, so a cap of 1 cannot turn a window sized for thousands of units into thousands of one-item batches (which would overflow the telemetry ring and run for minutes before the grant is re-evaluated). On the **unpriced** path (no GPU inventory, `none`-class cost, a ledger that refused the grant) there is no worker-side packer, so the dispatcher bounds the frame itself by item count: the request's explicit `max_batch`, else the model's registry `default_batch_size` (group overlaid by id), else the server default (`ManagerConfig::default_max_batch`, replaces `MAX_COMBINED_BATCH`). Either way a **user cap partitions rather than shrinks**: capped and cap-less requests are not merged into one window, so a cap-1 request never drags a whole window down to one item. Request *pickup* is strictly FIFO (windows are queue prefixes); completion order across replicas may differ (per-request oneshot replies). Oversized single requests are split into sequential sub-batches; a merged batch failing with a `WorkerError` falls back to per-request prediction on the same replica (port of `process_model.py::_batch_predict`).
+    - WorkerSet shape comes from the registry TOML: per-id (group-inheritable like any config key) `config.devices = ["3", "7"]` → one replica per entry, pinned `CUDA_VISIBLE_DEVICES=devices[i]` at spawn (on a ROCm host the pin instead goes to `HIP_VISIBLE_DEVICES` as a HIP device index — device keys in `devices` are translated, non-numeric unresolvables are dropped; `gpu::pin_env_var`, docs/rocm-batch-calibration-parity.md "D2 (G2) — Pinning"); `config.replicas = N` alone → N replicas pinned `"0"`..`"N-1"`; neither → 1 replica, no pin. Both keys are stripped from spawn kwargs like `ray_config`; both given with mismatched lengths (or malformed values) is a registry *load* error. `spawn_model` spawns+handshakes+configures+loads all replicas concurrently — any replica failing kills the others (whole-set load atomicity, no partial sets).
+    - On a fatal worker error, tear down the replica set. Give healthy windows
+      up to `unload_grace` to finish unless a possible OS memory kill calls for
+      immediate release. Hand queued requests back as `Unsent` after teardown
+      so the manager can reload. Skip cancelled callers. Never replay a
+      possibly executed window on this path. Three consecutive fatal
+      predictions on one model and device trigger a temporary refusal,
+      including on the unpriced path. A model that has answered gets ten
+      (`CRASHES_AFTER_WORK`) unless the OS killed it. The manager counts unpriced deaths
+      once per device per lost replica set. A clean prediction clears the
+      count. An idle exit or a queued request supplies no strike.
+    - The optional v2 `request_receipts` handshake distinguishes a worker
+      exit before it received the request header from a crash while handling
+      a predict. Receipt alone proves no model work. With per-batch memory
+      frames, the worker announces actual attempt units and item count.
+      Publish `last_grant_units` and `last_window_items` only after grant
+      waits, at dispatch. The optional worker-reported `process_id` enables
+      live RSS sampling through launchers. Keep the supervisor's child id
+      for process control.
+    - The supervisor creates one private `pan-` directory per worker and
+      sends `worker_temp_dir` at handshake when available. Preserve shared
+      compiler caches. Remove only that directory after verified worker exit.
+      Cleanup can fail after an abrupt exit or a permissions change. Never
+      sweep other workers' directories or change their permissions.
+    - An **idle** replica's death is otherwise invisible (nothing reads its pipe, so no request ever sees EOF): the manager's sweeper sends `DispatchMsg::ReapIdle` to every live model each tick and the dispatcher `try_wait`s its free pool, taking the same fatal route on a replica found gone — but settling no window, so it is never a unified-memory-device memory negative. Every fatal path records a `WorkerDeath` (pid latched at spawn, exit status, Unix signal + core_dumped, cause, stderr tail, and a three-valued `DeathAttribution` sampled immediately before the fatal path's own SIGKILL, since a timeout/desync/failed-unload kills a *live* worker and would otherwise read as a kernel OOM kill) and logs it at WARN with `attribution=` plus a derived `killed_by_gateway=`. The three states are `still_running` (alive with its stdout open when we signalled — ours), `reaped_before_signal` (`try_wait` had the status — outside) and `dying` (already going down but not yet reapable — outside): `waitpid(WNOHANG)` will not report a thread-group leader whose other threads are still unwinding the same SIGKILL (475 ms measured on a CUDA worker), so a plain exited-or-alive check would blame the gateway for exactly the kernel kills it exists to identify. `dying` is inferred from stdout already being at EOF before we signalled, or on Linux from `/proc/<pid>/stat` showing the leader as a zombie. Deliberate kills that leave no death record (`Worker::kill`: the unload ladder, handshake/configure failure, whole-set teardown) announce themselves at INFO instead. Unload/shutdown runs the graceful unload → terminate → kill ladder on all replicas concurrently after in-flight windows finish.
+    - Test fixtures for manager behavior live in `python/tests/inferio_worker/fixture_impls/` (`slow_test`, `batchsize_test`, `failbatch_test`, `dying_test`, `device_test` — echoes its `CUDA_VISIBLE_DEVICES`, `external_env_test` — echoes a declared just-in-time worker env value, `dieflag_test` — hard-exits on `{"die": true}` input, else sleeps 1s and echoes, `idle_death_test` — a daemon thread `os._exit(9)`s `config.die_after_seconds` after load, so the worker dies *idle* with nothing reading its pipe (the liveness-sweep fixture), `slow_load_test` — sleeps `config.load_seconds` (default 3) inside `load()`, the fixture for proving a load blocks no other model's predicts; v2 protocol fixtures: `prepare_test` — prepare() classmethod sets a module flag + stderr marker, predict reports the flag, `prepare_fail_test` — prepare() raises). `python/tests/inferio_worker/fake_v1_harness/` holds a fake stale harness (answers the handshake with protocol_version 1) used by worker.rs' version-mismatch kill test via a PYTHONPATH prepend.
   - `http.rs` is the wire-compatible HTTP surface (port of the legacy Python `inferio/router.py` + `utils.py`, design §7), gated by `[inference_local].enabled` in gateway config (default false):
     - Routes (mounted via `nest_service` under `/api/inference`, behind the same policy layer): predict/load/cache, `GET /metadata`, additive `GET /external-inputs` (reusable declarations, per-ID requiredness, presence only), and additive `GET /health`. Registry `config` templates remain raw until `spawn_spec`; external-input declarations, not template discovery, drive validation. Models with declared worker env do not claim generic prewarmed processes. See `docs/inferio-external-inputs.md`.
-    - `GET /health` (design §7) returns `ModelManager::health()`'s `HealthReport`: top-level `status` ("ok"/"shutting_down"), `shutting_down`, `registry_ok` (cheapest correct check: mtime-gated `RegistryCache::get()` — a stat scan unless a config file actually changed; broken TOML shows `false` without disturbing loaded models), `model_count`, and `models[]` sorted by id with `inference_id`, `generation`, `cache_keys` (sorted), `replicas {total, free}`, `queue_depth`, `in_flight_windows`, `last_effective_cap` (null until the first window dispatches), `total_predict_requests`, `total_batches`. Backed by per-model `ModelStats` (dispatch.rs): Relaxed atomics shared dispatcher (writer) / manager (reader) — the hot path pays one uncontended store per event, no locks; readings are advisory snapshots. Plus a `prewarm` section: `{enabled, lazy, warm: [{impl_class, state}]}` with state `"warm"` (parked), `"spawning"` (background warm-up in flight), or `"failed_prepare"` (parked but `prepare()` raised — claims still work, load pays the imports).
+    - `GET /health` (design §7) returns `ModelManager::health()`'s `HealthReport`: top-level `status` ("ok"/"shutting_down"), `shutting_down`, `registry_ok` (cheapest correct check: mtime-gated `RegistryCache::get()` — a stat scan unless a config file actually changed; broken TOML shows `false` without disturbing loaded models), `model_count`, and `models[]` sorted by id with `inference_id`, `generation`, `cache_keys` (sorted), `replicas {total, free}`, `queue_depth`, `in_flight_windows`, `last_grant_units` (the unit budget of the last window's grant; 0 on the unpriced path) and `last_window_items` (how many inputs that window carried), both null until the first window dispatches, `total_predict_requests`, `total_batches`. Plus `load_cooldowns[]` (the load-failure cooldown), sorted by id: `{inference_id, failures, last_error, retry_at, retry_after_secs, window_secs}` for every model whose loads are failing — which is the only place that state is visible, since such a model is by construction not in `models[]`. Backed by per-model `ModelStats` (dispatch.rs): Relaxed atomics shared dispatcher (writer) / manager (reader) — the hot path pays one uncontended store per event, no locks; readings are advisory snapshots. Plus a `prewarm` section: `{enabled, lazy, warm: [{impl_class, state}]}` with state `"warm"` (parked), `"spawning"` (background warm-up in flight), or `"failed_prepare"` (parked but `prepare()` raised — claims still work, load pays the imports).
     - Wire formats are byte-parity with Python: predict request is multipart form (`data` = JSON string `{"inputs": [...]}`, `files` parts named by integer batch index in the filename); predict response is `application/octet-stream` for a single binary output, `multipart/mixed; boundary=multipart-boundary` with Python's literal part framing for all-binary outputs, else JSON `{"outputs": [...]}` with bytes wrapped as `{"__type__": "base64", "content": ...}`. `GET /cache/{key}` renders ttl -1 as `9999-12-31T23:59:59.999999` (Python `datetime.max`). Errors use FastAPI's `{"detail": ...}` shape with router.py's exact 500 detail strings ("Failed to load model", "Prediction failed"). The body limit is disabled on these routes (the proxy path had no cap). The round-trip test in `http.rs` drives the routes with the gateway's own `InferenceApiClient`, which is the parity oracle.
-    - Config `[inference_local]`: `enabled` (default false), `python` (default auto-detect the managed venv `python/.venv/Scripts/python.exe` / `python/.venv/bin/python` relative to CWD, falling back to the legacy root `.venv`; missing interpreter is a load-time *warning* — workers spawn lazily), `impl_dirs` (default `["python/inferio/impl", "inferio_custom"]`; the config key is the only override — the old env fallbacks are gone. There is no local-mode analogue of `INFERIO_ALLOW_BUILT_IN_OVERRIDE`: dirs are searched in order, built-ins first, customs later), `config_dirs` (default `["python/inferio/config", "config/inference"]`; registry TOMLs are env-templated on every load/reload), `pythonpath` (default `["python"]`), `default_max_batch` (32), `sweep_interval_secs` (10), optional worker deadline overrides (`handshake_secs`, `load_secs`, `unload_grace_secs`, `terminate_grace_secs`), `port` (used only by the `inferio` subcommand), and the `[inference_local.prewarm]` sub-section: `enabled` (default true), `lazy` (default true), `always_warm` (impl-class list, default empty).
+    - Config `[inference_local]`: `enabled` (default false), `python` (default auto-detect the managed venv `python/.venv/Scripts/python.exe` / `python/.venv/bin/python` relative to CWD, falling back to the legacy root `.venv`; missing interpreter is a load-time *warning* — workers spawn lazily), `impl_dirs` (default `["python/inferio/impl", "inferio_custom"]`; the config key is the only override — the old env fallbacks are gone. There is no local-mode analogue of `INFERIO_ALLOW_BUILT_IN_OVERRIDE`: dirs are searched in order, built-ins first, customs later), `config_dirs` (default `["python/inferio/config", "config/inference"]`; registry TOMLs are env-templated on every load/reload), `pythonpath` (default `["python"]`), `default_max_batch` (32), `sweep_interval_secs` (10), `max_concurrent_loads` (1; loads per **GPU** in flight at once), `load_failure_cooldown_secs` (2; 0 disables) and `load_failure_cooldown_max_secs` (300) for the load-failure cooldown ladder, optional worker deadline overrides (`handshake_secs`, `load_secs`, `unload_grace_secs`, `terminate_grace_secs`), `port` (used only by the `inferio` subcommand), the `[inference_local.prewarm]` sub-section: `enabled` (default true), `lazy` (default true), `always_warm` (impl-class list, default empty), and the `[inference_local.vram]` sub-section (batch-calibration step 2): `margin` (default 0.10, headroom over *other* processes' VRAM — our own workers are measured, never inflated), `cap_fraction` (default off, limits admission as a fraction of capacity with the reserve inside that share and over physical memory, without guaranteeing isolation), `batch_sizing` (default `balanced`; `throughput` keeps a larger batch for less gain), and `[inference_local.vram.gpu."GPU-…"]` per-GPU-**instance** overrides keyed by GPU UUID (never the CUDA index, which is not stable across reboots or `CUDA_VISIBLE_DEVICES` changes; absent override fields inherit). ROCm GPUs carry the same `GPU-` prefix but a different vocabulary — `GPU-<16 hex>` from the KFD `unique_id`, else the synthetic `GPU-BDF-<domain:bus:dev.fn>` (`inferio/rocm.rs::device_key`) — so an override written for one backend can never name a GPU on the other. Both are rejected at config load if out of range (margin finite ≥ 0, cap_fraction finite in (0,1]) rather than clamped, with one exception: a margin above 1.0 is clamped to 1.0 with a WARN naming the key, since rejecting it would stop an existing server starting after an upgrade.
     - Loopback synthesis rule: when `inference_local.enabled = true` and `upstreams.inference` is empty, a loopback self entry (`http://127.0.0.1:{server.port}`, IPv4 wildcard hosts mapped to 127.0.0.1, IPv6 wildcards to `[::1]`) is synthesized so jobs/PQL/cron-preload/UI work with zero config — they talk HTTP to the gateway itself, *through the policy layer*: config load verifies a policy matches the synthesized host and admits the inference routes (predict/load/metadata), failing fast with remedies instead of letting every self-call 403 at runtime. When `upstreams.inference` is non-empty it is left untouched (mixing local + remote endpoints is allowed; entry order still decides who serves search/metadata and jobs). When local inference is disabled the old default applies (API upstream).
     - Subcommand: `panoptikon inferio [--config ...]` starts ONLY the inference service (design §3 GPU-lender mode): `/api/inference/*` (including `/api/inference/health`) plus bare `GET /health` (same handler/shape as `/api/inference/health` — kept so existing probes of the subcommand path keep working; the old `{"status": "ok", "loaded": {...}}` body is superseded by the `HealthReport` shape), same config load and policy layer, no proxy/local API/jobs/cron/migrations. `inference_local.enabled` is implied; `[inference_local].port` overrides the listen port (default `server.port`). `--config` is a global clap arg so it works after the subcommand.
     - Prewarm pool (`prewarm.rs`, design §8, policy decided 2026-07-05): one parked worker per **impl class** (spawned, v2 identity handshake, `prewarm` sent — a failed `prepare()` parks anyway), owned by `ModelManager`, no TTL ever (its purpose is to outlive the loaded model's TTL). Claim happens in `spawn_model` for at most one replica per set (the first *unpinned* one — pooled workers spawn without `CUDA_VISIBLE_DEVICES`): pool slot removed → `ping` → alive: `configure` + `load` it; ping-dead: discard + fresh `spawn_configured` (a fatal error *between* ping and configure also falls back to a fresh spawn; a `WorkerError` from configure propagates — a fresh spawn would fail identically). Lazy rule: after any successful model load (claim or fresh), if master+lazy switches are on and the request's `prewarm` hint != false, a background warm worker of that class is (re)spawned — respawn-on-claim is this same rule. Eager set: `prewarm::run_eager_prewarm_loop` (spawned by main.rs in gateway mode only, when `inference_local.enabled && prewarm.enabled`) enumerates index DBs at startup + every 60s; per DB with `SystemConfig::prewarm_embedding_models` (default true, Rust-only field like `continuous_filescan`), selects search-usable embedding setters WITH DATA via the shared `db::extraction_log::get_search_embedding_setters` (the exact cron-preload filter: text-embedding/clip, excluding `tclip/`), maps setter → impl class via the registry, unions `always_warm`, and ensures warm workers; per-DB failures log + skip. `always_warm` warms at `ModelManager::new` in every mode — it is the only eager mechanism in the `inferio` subcommand (no DB scan there). Pool ops never run under the manager state mutex (own mutex, background spawn tasks); parked workers get the graceful unload ladder during `ModelManager::shutdown`, concurrently with dispatcher drains (in-flight warm-up tasks are aborted; their children reaped by kill_on_drop + Job Object).
-    - Shutdown: `ModelManager::shutdown` (refuse new loads, fail queued predicts, per-worker unload → terminate → kill ladder) is hooked into `shutdown.rs` cleanup after the job queue stops (jobs are the main predict callers) and after the index-writer flush (the predict path writes nothing to index DBs once the queue is stopped, and a wedged GPU batch must not starve the flush), inside the 10s cleanup grace; a wedged worker past the 20s hard exit is still reaped by the kill-on-close Job Object. The `inferio` subcommand uses a reduced cleanup (`run_inferio_cleanup`) with the same grace/force-exit envelope.
+    - `ModelManager::begin_shutdown` refuses new loads and signals
+      dispatchers before job cleanup. A window still waiting for a grant
+      checks the stop flag before worker dispatch. Only a typed
+      `Unattempted::unloaded` refusal can produce HTTP 503
+      `model_unloaded` with `Retry-After: 1`. Preserve the answer or failure
+      of a predict already sent to a worker. During shutdown skip HTTP
+      unloads to this gateway's closed listener and keep remote unloads
+      bounded. `ModelManager::shutdown` joins live and parked workers after
+      the writer flush. Standalone `inferio` has no writers to drain.
 - Local DB migrations:
   - SQLx migrations live in `panoptikon/migrations/index`, `panoptikon/migrations/storage`, and `panoptikon/migrations/user_data`.
   - `db::migrations::migrate_databases` can create or update on-disk DBs and supports in-memory DBs for tests.
+  - On Unix, check the permissions needed for startup before opening SQLite
+    for writes. Report the affected files and directories. A symlink target
+    may be outside the application tree, so avoid advice to take ownership
+    of a directory recursively.
+  - The startup sweep (`migrate_all_databases_on_disk`) follows a symlinked `index/<name>` folder, as `db_lists` and the ownership check already do; a dangling link or a file is skipped.
+  - Never reuse a released migration version. Two unreleased builds did, and their databases skip a released migration silently; the operator recovery is `docs/development-index-recovery.md`. The server never rewrites `_sqlx_migrations` itself.
   - Existing Python-created DBs without `_sqlx_migrations` are baselined to the first migration so future migrations can apply. Baselining is guarded: the DB's `alembic_version` must equal the head revision the init snapshot was taken from (constants in `migrations.rs`), otherwise startup fails with an explicit error. Freshly created DBs get the alembic head stamped into `alembic_version` so Python can still manage them during the transition.
 - Local PQL search:
   - `/api/search/pql` compiles queries via the Rust PQL builder and executes them locally.
@@ -207,6 +536,11 @@ Tests
 - When adding policy/DB rules, add unit tests there using `axum::http::Request` to validate query rewriting and response filtering.
 - When adding local routes, add focused tests for handler outputs plus policy layer behavior if it transforms responses.
 - All tests must include a descriptive comment above each test explaining expected behavior and outcomes.
+- `test_utils.rs` installs the process-wide tracing subscriber at test binary
+  startup so that each thread can capture its own events even if another
+  thread reaches the callsite first. Use a thread-local subscriber for
+  captures. Avoid `set_global_default` or `logging::init` in tests. A capture
+  on the calling thread cannot rule out events from a different thread.
 
 When you change behavior
 

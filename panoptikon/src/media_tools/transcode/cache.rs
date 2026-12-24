@@ -182,6 +182,23 @@ impl TranscodeCache {
         // consumers and the relay's mapping hints, which expect plain paths.
         let dir = std::path::absolute(&dir)
             .with_context(|| format!("failed to absolutize the cache dir {}", dir.display()))?;
+        // The cache is optional: a folder another user owns fails the open
+        // when SQLite cannot open it at all, and is a warning when it opens
+        // for reading only.
+        let problem = || crate::ownership::database_problem(&dir, DB_FILE_NAME);
+        let cache = Self::open_absolute(dir.clone(), budget_mb, limit_mb)
+            .await
+            .map_err(|err| match problem() {
+                Some(reason) => err.context(reason),
+                None => err,
+            })?;
+        if let Some(reason) = problem() {
+            tracing::warn!("new renditions cannot be stored in the transcode cache: {reason}");
+        }
+        Ok(cache)
+    }
+
+    async fn open_absolute(dir: PathBuf, budget_mb: u64, limit_mb: u64) -> Result<Self> {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create transcode cache dir {}", dir.display()))?;
         let options = SqliteConnectOptions::new()
@@ -1172,6 +1189,70 @@ mod tests {
         let cache = TranscodeCache::open(dir.to_path_buf(), 1, 1).await.unwrap();
         cache.budget_bytes.store(budget_bytes, Ordering::Relaxed);
         cache
+    }
+
+    /// A cache folder another user owns cannot be opened; the error names
+    /// the folder and its owner above the SQLite failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cache_folder_another_user_owns_is_named() {
+        use crate::ownership::tests::{foreign_folder, owned_by_another_user};
+        let Some((folder, owner)) = foreign_folder(false) else {
+            return;
+        };
+        let own = tempfile::tempdir().unwrap();
+        let dir = own.path().join("cache");
+        std::os::unix::fs::symlink(folder, &dir).unwrap();
+        let error = TranscodeCache::open(dir.clone(), 1, 1).await.err().unwrap();
+        let error = format!("{error:#}");
+        let expected = owned_by_another_user(&dir, owner, folder);
+        assert!(error.starts_with(&expected), "{error}");
+        assert!(
+            error.contains("failed to open the transcode cache db"),
+            "{error}"
+        );
+    }
+
+    /// A cache folder SQLite opens but the server may not write in is a
+    /// warning, not a failure: the open warns once, and what is already
+    /// cached is still served.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_cache_folder_warns_and_still_serves_hits() {
+        use crate::ownership::tests::READ_ONLY;
+        // Its own runtime on this thread, because both the capture and the
+        // read-only switch are thread-local.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let dir = own.path().join("cache");
+        let committed = runtime.block_on(async {
+            let cache = TranscodeCache::open(dir.clone(), 64, 1024).await.unwrap();
+            let committed = commit(&cache, "kept", b"0123456789").await;
+            cache.pool.close().await;
+            committed
+        });
+
+        READ_ONLY.set(true);
+        assert!(
+            crate::ownership::database_problem(&dir, DB_FILE_NAME).is_some(),
+            "a read-only filesystem is a problem"
+        );
+        let (logs, capture) = crate::test_utils::LogCounts::capture();
+        let reopened = runtime.block_on(TranscodeCache::open(dir.clone(), 64, 1024));
+        drop(capture);
+        READ_ONLY.set(false);
+
+        let cache = reopened.expect("a folder SQLite can open is no error");
+        let target = "panoptikon::media_tools::transcode::cache";
+        assert_eq!(logs.at(tracing::Level::WARN, target), 1, "one warning");
+        let hit = runtime
+            .block_on(cache.lookup("kept"))
+            .expect("what was cached is still served");
+        assert_eq!((hit.path, hit.sha256), (committed.path, committed.sha256));
+        runtime.block_on(cache.pool.close());
     }
 
     /// Writes `bytes` into `temp` and commits it under `key`, carrying the

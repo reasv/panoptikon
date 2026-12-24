@@ -6,19 +6,46 @@ import json
 import re
 import struct
 from typing import List, Optional, Sequence
+from inferio_worker.packing import OOM_HOST_RAM_PREFIX, exception_chain, oom_evidence
 import numpy as np
 from PIL import Image
 import PIL.Image
 from io import BytesIO
 from typing import Optional
 
-def get_device():
-    import torch
+# The device the orchestrator priced this worker against (RAM-priced: cpu).
+DEVICE_ENV_VAR = "INFERIO_DEVICE"
+_FORCED_DEVICES = frozenset({"cpu"})
 
+
+def forced_device() -> Optional[str]:
+    """The device the orchestrator requires, or None; overrides probing."""
+    value = (os.environ.get(DEVICE_ENV_VAR) or "").strip().lower()
+    if not value:
+        return None
+    if value not in _FORCED_DEVICES:
+        logging.getLogger(__name__).warning(
+            "%s=%r is not a device this worker understands (expected one of "
+            "%s); falling back to probing the hardware",
+            DEVICE_ENV_VAR,
+            value,
+            ", ".join(sorted(_FORCED_DEVICES)),
+        )
+        return None
+    return value
+
+
+def get_device():
     """
     Returns the appropriate torch device based on the available hardware.
-    Supports CUDA, ROCm, MPS (Apple Silicon), and CPU.
+    Supports CUDA, ROCm, MPS (Apple Silicon), and CPU. `forced_device` wins
+    when set.
     """
+    import torch
+
+    forced = forced_device()
+    if forced is not None:
+        return [torch.device(forced)]
     if torch.cuda.is_available():  # This covers both CUDA and ROCm
         num_gpus = torch.cuda.device_count()
         if num_gpus > 1:
@@ -89,7 +116,12 @@ def clear_cache() -> None:
     Clears the torch memory cache if applicable:
     - CUDA (NVIDIA and ROCm): uses torch.cuda.empty_cache()
     - MPS (Apple Silicon): uses torch.mps.empty_cache()
+    Under the worker the release goes through the packing harness instead.
     """
+    packing = sys.modules.get("inferio_worker.packing")
+    if packing is not None and packing.release_pool():
+        return
+
     import torch
 
     if torch.cuda.is_available():
@@ -139,6 +171,14 @@ def _precision_to_dtype(name: str):
     }[canonical]
 
 
+_last_selected_dtype = None
+
+
+def last_selected_dtype():
+    """The dtype the most recent `select_dtype` call returned, or None."""
+    return _last_selected_dtype
+
+
 def select_dtype(
     device,
     preferred: str,
@@ -154,6 +194,18 @@ def select_dtype(
     produce inf/NaN in bf16-trained weights. fp16 runs on every CUDA arch
     we ship kernels for, so it is honoured as-is.
     """
+    dtype = _select_dtype(device, preferred, explicit, logger)
+    global _last_selected_dtype
+    _last_selected_dtype = dtype
+    return dtype
+
+
+def _select_dtype(
+    device,
+    preferred: str,
+    explicit: str | None = None,
+    logger: logging.Logger | None = None,
+) -> "torch.dtype":
     import torch
 
     log = logger or logging.getLogger(__name__)
@@ -199,6 +251,7 @@ def select_ct2_compute_type(
     preferred: str = "float16",
     explicit: str | None = None,
     logger: logging.Logger | None = None,
+    device_kind: str | None = None,
 ) -> str:
     """Pick a CTranslate2 compute type the device actually supports.
 
@@ -208,6 +261,8 @@ def select_ct2_compute_type(
     Any probe failure falls back to float32, which is always supported —
     this also covers ROCm, where torch reports CUDA available but CT2 has
     no HIP backend.
+
+    `device_kind`, the caller's resolved device, overrides probing when given.
     """
     log = logger or logging.getLogger(__name__)
     if explicit is not None:
@@ -216,7 +271,10 @@ def select_ct2_compute_type(
         import ctranslate2
         import torch
 
-        kind = "cuda" if torch.cuda.is_available() else "cpu"
+        if device_kind is not None:
+            kind = "cuda" if device_kind == "cuda" else "cpu"
+        else:
+            kind = "cuda" if torch.cuda.is_available() else "cpu"
         supported = set(ctranslate2.get_supported_compute_types(kind))
     except Exception as err:
         log.warning(
@@ -244,12 +302,73 @@ OOM_BATCH1_PREFIX = "INFERENCE_OOM_BATCH_SIZE_1:"
 
 
 class InferenceOOMError(RuntimeError):
-    """Out of GPU memory on a single input after cache-clearing retries.
+    """Out of memory on a single input after cache-clearing retries.
 
-    str() starts with OOM_BATCH1_PREFIX: the worker's error frame carries
-    only the message string, so the prefix is what the orchestrator (and
-    future dispatch-side classification) can recognise the condition by.
+    str() starts with OOM_BATCH1_PREFIX, or OOM_HOST_RAM_PREFIX when only host
+    RAM ran out: the worker's error frame carries only the message string, so
+    the prefix is what the orchestrator recognises the condition by.
     """
+
+
+_oom_retry_generation = 0
+_last_oom_retry: "tuple[int, int, int] | None" = None
+_total_oom_halvings = 0
+_total_host_ram_halvings = 0
+
+
+def total_oom_halvings() -> int:
+    """OOM halvings across every `run_with_oom_retry` call in this process."""
+    return _total_oom_halvings
+
+
+def total_host_ram_halvings() -> int:
+    """The part of `total_oom_halvings` that host RAM caused."""
+    return _total_host_ram_halvings
+
+
+def last_oom_retry():
+    """`(generation, largest_chunk_executed, halvings_performed)` of the most
+    recent `run_with_oom_retry` call, or None."""
+    return _last_oom_retry
+
+
+def looks_like_oom(exc: BaseException) -> bool:
+    """Allow bare OOM wording for retries only. It cannot prove a device OOM."""
+    chain = exception_chain(exc)
+    return oom_evidence(chain) is not None or any(
+        "out of memory" in str(error).lower() for error in chain
+    )
+
+
+# Lower-cased messages of a kernel whose 32-bit index overflowed, or of an MPS
+# array over 2^32 bytes before macOS 15 (not an OOM).
+INDEX_LIMIT_MARKERS = (
+    "integer out of range",
+    "canuse32bitindexmath",
+    "total bytes of ndarray > 2**32",
+)
+
+_total_index_limit_events = 0
+
+
+def total_index_limit_events() -> int:
+    """Batches shrunk by a kernel's 32-bit index ceiling in this process."""
+    return _total_index_limit_events
+
+
+def note_index_limit_event() -> None:
+    """Record a batch shrunk by a kernel's index ceiling: halved or capped."""
+    global _total_index_limit_events
+    _total_index_limit_events += 1
+
+
+def looks_like_index_limit(exc: BaseException) -> bool:
+    """Whether an exception's text is a kernel's 32-bit index ceiling."""
+    for error in exception_chain(exc):
+        lowered = str(error).lower()
+        if any(marker in lowered for marker in INDEX_LIMIT_MARKERS):
+            return True
+    return False
 
 
 def run_with_oom_retry(
@@ -260,24 +379,38 @@ def run_with_oom_retry(
     oom_exceptions=None,
     logger: logging.Logger | None = None,
 ) -> list:
-    """Run `process_chunk` over `items`, halving the chunk size on CUDA OOM.
+    """Run `process_chunk` over `items`, halving the chunk size on OOM.
 
     `process_chunk(chunk)` must return exactly len(chunk) results; results
     are concatenated in input order. On OOM the torch cache is cleared and
     the same position is retried at half the size — never re-grown within
     a call, since the dispatcher forms fresh full batches on the next
-    request anyway. An OOM with a single item raises InferenceOOMError;
-    any other exception propagates untouched.
+    request anyway. An OOM with a single item raises InferenceOOMError,
+    with the host RAM prefix only when no device OOM preceded it in the
+    call; any other exception propagates untouched.
 
+    An OOM is an allocator exception or `looks_like_oom` text. A 32-bit index ceiling also halves but counts as an index-limit
+    event, not an OOM, and propagates at one item.
     `oom_exceptions` overrides the caught types (used by torch-free tests).
     """
+    global _oom_retry_generation, _last_oom_retry, _total_oom_halvings
+    global _total_host_ram_halvings
+
     log = logger or logging.getLogger(__name__)
+    _oom_retry_generation += 1
+    generation = _oom_retry_generation
+    largest = 0
+    halvings = 0
+    device_halvings = 0
+    _last_oom_retry = (generation, largest, halvings)
     if oom_exceptions is None:
         import torch
 
         # Canonical spelling: torch.cuda.OutOfMemoryError; it is the same
         # class as torch.OutOfMemoryError in both shipped torch generations.
         oom_exceptions = (torch.cuda.OutOfMemoryError,)
+    elif not isinstance(oom_exceptions, tuple):
+        oom_exceptions = (oom_exceptions,)
 
     items = list(items)
     if not items:
@@ -285,29 +418,79 @@ def run_with_oom_retry(
     chunk_size = max(1, min(initial_chunk_size or len(items), len(items)))
     results: list = []
     pos = 0
+    release = False
     while pos < len(items):
+        if release:
+            # Only now is the failed attempt unreachable: its traceback
+            # holds every frame's tensors, so a release inside `except`
+            # could free none of them.
+            release = False
+            clear_cache()
         chunk = items[pos : pos + chunk_size]
         try:
             out = list(process_chunk(chunk))
-        except oom_exceptions as err:
-            clear_cache()
+        except Exception as err:
+            chain = exception_chain(err)
+            device = any(isinstance(error, oom_exceptions) for error in chain)
+            evidence = oom_evidence(chain)
+            host_ram = not device and evidence is not None and evidence.host_ram
+            memory_event = device or evidence or any(
+                "out of memory" in str(error).lower() for error in chain
+            )
+            # `err` goes with the `except`; the chain would outlive it.
+            chain = None
+            if not memory_event:
+                if not looks_like_index_limit(err):
+                    raise
+                # Not a memory event: no OOM count, no `clear_cache()`.
+                if len(chunk) == 1:
+                    raise
+                chunk_size = max(1, len(chunk) // 2)
+                note_index_limit_event()
+                log.warning(
+                    "a kernel's 32-bit element index overflowed on a chunk of "
+                    "%d inputs; retrying at %d. This is a shape ceiling, not "
+                    "an out-of-memory condition, and is not reported as one.",
+                    len(chunk),
+                    chunk_size,
+                    exc_info=True,
+                )
+                continue
             if len(chunk) == 1:
+                clear_cache()
+                # A device OOM earlier in the call outranks host RAM here.
+                prefix = (
+                    OOM_HOST_RAM_PREFIX
+                    if host_ram and not device_halvings
+                    else OOM_BATCH1_PREFIX
+                )
+                what = "host RAM" if host_ram else "GPU memory"
                 raise InferenceOOMError(
-                    f"{OOM_BATCH1_PREFIX} out of GPU memory on a single "
-                    f"input: {err}"
+                    f"{prefix} out of {what} on a single input: {err}"
                 ) from err
             chunk_size = max(1, len(chunk) // 2)
+            halvings += 1
+            _total_oom_halvings += 1
+            if host_ram:
+                _total_host_ram_halvings += 1
+            else:
+                device_halvings += 1
+            _last_oom_retry = (generation, largest, halvings)
             log.warning(
-                "GPU OOM on a chunk of %d inputs; retrying at %d.",
+                "out of %s on a chunk of %d inputs; retrying at %d.",
+                "host RAM" if host_ram else "GPU memory",
                 len(chunk),
                 chunk_size,
             )
+            release = True
             continue
         if len(out) != len(chunk):
             raise RuntimeError(
                 f"process_chunk returned {len(out)} results for "
                 f"{len(chunk)} inputs"
             )
+        largest = max(largest, len(chunk))
+        _last_oom_retry = (generation, largest, halvings)
         results.extend(out)
         pos += len(chunk)
     return results

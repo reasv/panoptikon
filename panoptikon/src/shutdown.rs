@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::db::index_writer;
+use crate::db::{index_writer, output_batch};
 use crate::inferio::manager::ModelManager;
 use crate::jobs::{continuous_scan, cron, queue};
 use crate::media_tools::transcode;
@@ -29,6 +29,35 @@ const CLEANUP_GRACE: Duration = Duration::from_secs(10);
 /// that never drain (e.g. a long-lived streaming proxy request) — without it
 /// axum's graceful shutdown would wait on them forever.
 const FORCE_EXIT_AFTER: Duration = Duration::from_secs(20);
+
+/// Leave the final two seconds for aborting workers and draining connections.
+/// The worker's own default drain already takes up to ten seconds on its own.
+const WORKER_DEADLINE: Duration = Duration::from_secs(18);
+const _: () = assert!(WORKER_DEADLINE.as_millis() < FORCE_EXIT_AFTER.as_millis());
+
+/// Give queued writes their full coordination grace before joining worker
+/// shutdown. Bound both together from the first signal. Even if coordination
+/// stalls, inference still gets a chance to stop before the hard exit guard.
+async fn finish_cleanup(coordinate: impl Future<Output = ()>, workers: impl Future<Output = ()>) {
+    let deadline = tokio::time::Instant::now() + WORKER_DEADLINE;
+    let coordinated = tokio::time::timeout(CLEANUP_GRACE, coordinate)
+        .await
+        .is_ok();
+    if !coordinated {
+        tracing::warn!(
+            grace_secs = CLEANUP_GRACE.as_secs(),
+            "background job or database cleanup did not finish in time; stopping inference workers"
+        );
+    }
+    if tokio::time::timeout_at(deadline, workers).await.is_err() {
+        tracing::warn!(
+            deadline_secs = WORKER_DEADLINE.as_secs(),
+            "inference workers did not finish shutdown in time; aborting remaining work"
+        );
+    } else if coordinated {
+        tracing::info!("background work stopped cleanly");
+    }
+}
 
 /// Resolves when the process receives its first termination signal
 /// (SIGINT/SIGTERM on Unix; Ctrl-C/Break/Close/Shutdown on Windows). If no
@@ -115,13 +144,11 @@ async fn wait_for_os_signal() {
 /// returning. `local_api` says whether the job/scan/cron subsystems were
 /// started at all, so cleanup doesn't lazily spawn an actor just to stop it.
 /// `inferio` is the local inference manager when `[inference_local]` is
-/// enabled: its shutdown (refuse new loads, fail queued predicts, run each
-/// worker's graceful unload → terminate → kill ladder — parked prewarmed
-/// workers included, concurrently) runs after the job
-/// queue stops — jobs are the main predict callers — and *after* the writer
-/// flush: the predict path writes nothing to the index DBs once the job
+/// enabled. Close admission immediately so queued predicts cannot start
+/// while the job queue and writers drain. Wait for worker exits only after
+/// the writer flush: the predict path writes nothing to the index DBs once the job
 /// queue is stopped, and a wedged GPU batch must not starve the flush
-/// inside the shared cleanup grace (queued writes committing is the one
+/// inside the coordination grace (queued writes committing is the one
 /// guarantee this function exists for). If a worker wedges past the hard
 /// exit deadline, the kill-on-close Job Object still reaps it on process
 /// exit.
@@ -135,6 +162,9 @@ pub(crate) async fn run_cleanup(
     );
 
     spawn_force_exit_guards();
+    if let Some(manager) = &inferio {
+        manager.begin_shutdown();
+    }
 
     let cleanup = async {
         // The UI server is stateless, so it goes first: stop the restart
@@ -154,22 +184,20 @@ pub(crate) async fn run_cleanup(
         // queued jobs settle as cancelled and running ffmpeg children are
         // killed. No-op when nothing ever asked for a transcode.
         transcode::pool::shutdown_transcode_pool().await;
+        // Hand the group-commit queue to the writer before its barrier below.
+        output_batch::drain_all_batchers().await;
         let flushed = index_writer::flush_all_writers().await;
         if flushed > 0 {
             tracing::info!(writers = flushed, "index DB writers drained");
         }
+    };
+    finish_cleanup(cleanup, async {
         if let Some(manager) = inferio {
             manager.shutdown().await;
             tracing::info!("local inference workers stopped");
         }
-    };
-    match tokio::time::timeout(CLEANUP_GRACE, cleanup).await {
-        Ok(()) => tracing::info!("background work stopped cleanly"),
-        Err(_) => tracing::warn!(
-            grace_secs = CLEANUP_GRACE.as_secs(),
-            "cleanup did not finish within the grace period; exiting anyway"
-        ),
-    }
+    })
+    .await;
 }
 
 /// Cleanup for the standalone `inferio` subcommand: no jobs, cron, scans,
@@ -182,17 +210,13 @@ pub(crate) async fn run_inferio_cleanup(manager: Arc<ModelManager>) {
 
     spawn_force_exit_guards();
 
-    match tokio::time::timeout(CLEANUP_GRACE, manager.shutdown()).await {
-        Ok(()) => tracing::info!("local inference workers stopped"),
-        Err(_) => tracing::warn!(
-            grace_secs = CLEANUP_GRACE.as_secs(),
-            "inference workers did not stop within the grace period; exiting anyway"
-        ),
-    }
+    finish_cleanup(async {}, manager.shutdown()).await;
 }
 
 /// Second-signal immediate exit + hard exit deadline, shared by both
-/// cleanup paths.
+/// cleanup paths. Neither stops workers itself. On Linux the exit fires each
+/// worker's PDEATHSIG, and the worker's group guard then kills the helpers
+/// in that worker's group.
 fn spawn_force_exit_guards() {
     tokio::spawn(async {
         wait_for_signal(false).await;
@@ -206,4 +230,38 @@ fn spawn_force_exit_guards() {
         tracing::warn!("shutdown deadline expired; forcing exit");
         std::process::exit(0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Instant, sleep};
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_shutdown_gets_its_drain_after_the_writer_flush() {
+        let start = Instant::now();
+        let mut stopped = false;
+        finish_cleanup(sleep(Duration::from_secs(3)), async {
+            assert_eq!(start.elapsed(), Duration::from_secs(3));
+            sleep(Duration::from_secs(10)).await;
+            stopped = true;
+        })
+        .await;
+        assert!(stopped, "the default unload grace must fit after the flush");
+        assert_eq!(start.elapsed(), Duration::from_secs(13));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_writer_or_worker_cannot_consume_the_hard_exit_deadline() {
+        let start = Instant::now();
+        let mut attempted = false;
+        finish_cleanup(std::future::pending(), async {
+            assert_eq!(start.elapsed(), CLEANUP_GRACE);
+            attempted = true;
+            std::future::pending().await
+        })
+        .await;
+        assert!(attempted);
+        assert_eq!(start.elapsed(), WORKER_DEADLINE);
+    }
 }

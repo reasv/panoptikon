@@ -3,7 +3,7 @@ use serde_json::Value;
 use crate::api_error::ApiError;
 use crate::inferio::worker::FRAME_INPUT_BYTES_BUDGET;
 use crate::inferio_client::{InferenceFile, InferenceInput};
-use crate::jobs::extraction::{ApiResult, JobInputData, ModelMetadata, PreparedItem};
+use crate::jobs::extraction::{ApiResult, ItemBudget, JobInputData, ModelMetadata, PreparedItem};
 
 mod audio;
 mod extracted_text;
@@ -21,16 +21,20 @@ pub(super) async fn prepare_item(
     model: &ModelMetadata,
     item: JobInputData,
     detect_outros: bool,
+    budget: &mut ItemBudget<'_>,
 ) -> ApiResult<PreparedItem> {
     let inputs = match model.input_handler.as_str() {
         "image_frames" => {
-            image_frames::build_image_frames_inputs(index_db, &item, model, detect_outros).await?
+            image_frames::build_image_frames_inputs(index_db, &item, model, detect_outros, budget)
+                .await?
         }
         "audio_tracks" => audio::build_audio_tracks_inputs(&item, model).await?,
         "audio_files" => audio::build_audio_files_inputs(&item, model).await?,
         "extracted_text" => extracted_text::build_extracted_text_inputs(&item)?,
         "md5" => md5::build_md5_inputs(&item)?,
-        "md5_image" => md5_image::build_md5_image_inputs(index_db, &item, detect_outros).await?,
+        "md5_image" => {
+            md5_image::build_md5_image_inputs(index_db, &item, detect_outros, budget).await?
+        }
         "sha256_md5_path" => sha256_md5_path::build_sha256_md5_path_inputs(&item)?,
         handler => {
             return Err(ApiError::bad_request(format!(
@@ -111,7 +115,10 @@ mod tests {
     #[tokio::test]
     async fn over_budget_single_input_is_a_resource_verdict() {
         let input = |bytes: usize| {
-            InferenceInput::new(json!({}), Some(InferenceFile::Bytes(vec![0u8; bytes])))
+            InferenceInput::new(
+                json!({}),
+                Some(InferenceFile::Bytes(vec![0u8; bytes].into())),
+            )
         };
         assert!(check_frame_budget(&[input(1024)], 4096).await.is_ok());
 

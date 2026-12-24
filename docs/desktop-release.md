@@ -30,7 +30,10 @@ stale pin without gating the binary artifacts. Once that commit is pushed,
 refresh `flake.lock` (`gh workflow run nix.yml --ref master -f update=true`,
 then merge the PR it opens), run the full Nix matrix
 (`gh workflow run nix.yml --ref master`), and wait for it to pass before
-tagging. The tag-time Nix job only reports after the tag exists.
+tagging. The tag-time Nix job only reports after the tag exists. Also run the
+Windows and macOS check (`gh workflow run platforms.yml --ref master`) and
+wait for it to pass: the release workflow is the only other place those
+targets are built.
 
 For a release, push a canonical `vX.Y.Z` tag. The release workflow also
 builds the Nix package matrix (`nix-verify.yml`) from that tag's committed
@@ -40,7 +43,12 @@ extracts the target's PDFium library and redistribution notices from the
 hash-pinned wheel in `contrib/pdfium/pdfium-lock.json`, and builds signed
 Desktop bundles. PDFium is a Desktop runtime resource, independent of the
 managed Python inference environment; `scripts/stage-pdfium.py` must run before
-every Tauri build. On macOS, Tauri installs and signs the dylib under
+every Tauri build. A plain dev-profile `cargo check`, `clippy` or `test` of
+`panoptikon-desktop` needs neither file: it leaves an unstaged sidecar or
+PDFium library out of the build with a cargo warning. A release-profile,
+`tauri/custom-protocol` or `--config` build (`tauri build`, `tauri dev`, the
+Nix package, `cargo build --release`) refuses a missing or zero-byte one and
+names it, so placeholder files can no longer stand in for them. On macOS, Tauri installs and signs the dylib under
 `Contents/Frameworks`; hardened runtime library validation does not permit
 loading the wheel's original resource signature. Verify that the release has
 three Server

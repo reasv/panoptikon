@@ -6,9 +6,10 @@ use sqlx::{
 };
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, Mutex},
 };
 
 // sqlx checksums migration files byte-for-byte, but git autocrlf renders the
@@ -61,6 +62,15 @@ const INDEX_ALEMBIC_HEAD: &str = "b2c3d4e5f6a7";
 const STORAGE_ALEMBIC_HEAD: &str = "31adcda83d69";
 const USER_DATA_ALEMBIC_HEAD: &str = "31adcda83d69";
 
+/// Migrations that add only tables, columns, and indexes on those new tables,
+/// so the statistics of all older tables stay as good as they were.
+const NO_ANALYZE: [i64; 4] = [
+    20260903120000,
+    20260904120000,
+    20261223120000,
+    20261224120000,
+];
+
 #[derive(Debug)]
 pub(crate) struct DbPaths {
     pub index_db: String,
@@ -89,47 +99,67 @@ pub(crate) async fn migrate_databases_on_disk(
     let index_db = index_db.unwrap_or(&default_index).to_string();
     let user_data_db = user_data_db.unwrap_or(&default_user).to_string();
     let paths = db_paths(&index_db, &user_data_db)?;
-    migrate_path(&paths.index_db_file, &INDEX_MIGRATOR, INDEX_ALEMBIC_HEAD).await?;
+    migrate_path(
+        &paths.index_db_file,
+        &INDEX_MIGRATOR,
+        INDEX_ALEMBIC_HEAD,
+        DbKind::Index,
+    )
+    .await?;
     migrate_path(
         &paths.storage_db_file,
         &STORAGE_MIGRATOR,
         STORAGE_ALEMBIC_HEAD,
+        DbKind::Other,
     )
     .await?;
     migrate_path(
         &paths.user_db_file,
         &USER_DATA_MIGRATOR,
         USER_DATA_ALEMBIC_HEAD,
+        DbKind::Other,
     )
     .await?;
     Ok(paths)
 }
 
+/// Which schema a migrated file carries; only index databases run the Rust
+/// post-migration steps (`db::batch_auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DbKind {
+    Index,
+    Other,
+}
+
+/// Databases the server started without, because their migration failed.
+static SKIPPED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Whether `file` may have an old schema, so that nothing may open it.
+pub(crate) fn is_skipped(file: &Path) -> bool {
+    let skipped = SKIPPED.lock().unwrap_or_else(|err| err.into_inner());
+    skipped.contains(file)
+}
+
+/// Migrates every database in the data folder. The server starts without a
+/// user database other than the configured one, or another index linked from
+/// elsewhere, that cannot be migrated; any other failure stops the start.
 pub(crate) async fn migrate_all_databases_on_disk() -> Result<()> {
-    let data_dir = crate::config::runtime().data_folder.clone();
+    migrate_data_folder(&crate::config::runtime().data_folder).await
+}
+
+async fn migrate_data_folder(data_dir: &Path) -> Result<()> {
+    let (default_index, default_user) = db_default_names();
     let index_db_dir = data_dir.join("index");
     let user_data_db_dir = data_dir.join("user_data");
+    let mut found = Vec::new();
 
     if index_db_dir.is_dir() {
-        for entry in fs::read_dir(&index_db_dir)
-            .with_context(|| format!("failed to read index db dir {}", index_db_dir.display()))?
-        {
-            let entry = entry.context("failed to read index db dir entry")?;
-            let file_type = entry
-                .file_type()
-                .context("failed to read index db dir entry file type")?;
-            if !file_type.is_dir() {
-                continue;
-            }
-            let db_dir = entry.path();
-            let index_db_file = db_dir.join("index.db");
-            if index_db_file.is_file() {
-                migrate_path(&index_db_file, &INDEX_MIGRATOR, INDEX_ALEMBIC_HEAD).await?;
-            }
-            let storage_db_file = db_dir.join("storage.db");
-            if storage_db_file.is_file() {
-                migrate_path(&storage_db_file, &STORAGE_MIGRATOR, STORAGE_ALEMBIC_HEAD).await?;
-            }
+        for db_dir in index_folders(&index_db_dir)? {
+            let spare = db_dir.is_symlink() && db_dir != index_db_dir.join(&default_index);
+            let (file, head) = (db_dir.join("index.db"), INDEX_ALEMBIC_HEAD);
+            found.push((file, &INDEX_MIGRATOR, head, DbKind::Index, spare));
+            let (file, head) = (db_dir.join("storage.db"), STORAGE_ALEMBIC_HEAD);
+            found.push((file, &STORAGE_MIGRATOR, head, DbKind::Other, spare));
         }
     }
 
@@ -142,21 +172,75 @@ pub(crate) async fn migrate_all_databases_on_disk() -> Result<()> {
         })? {
             let entry = entry.context("failed to read user data db dir entry")?;
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
             let is_db = path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
-            if !is_db {
-                continue;
+            if is_db {
+                let spare = path != user_data_db_dir.join(format!("{default_user}.db"));
+                let head = USER_DATA_ALEMBIC_HEAD;
+                found.push((path, &USER_DATA_MIGRATOR, head, DbKind::Other, spare));
             }
-            migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD).await?;
+        }
+    }
+
+    for (path, migrator, alembic_head, kind, spare) in found {
+        if !path.is_file() {
+            continue;
+        }
+        // Checked first: opening a read-only file leaves a read-only `-wal`
+        // and `-shm` behind.
+        let writable = match spare {
+            true => crate::ownership::check_database(data_dir, &path),
+            false => Ok(()),
+        };
+        let migrated = match writable {
+            Ok(()) => migrate_path(&path, migrator, alembic_head, kind).await,
+            Err(_) if is_current(&path, migrator).await => continue,
+            refused => refused,
+        };
+        match migrated {
+            Err(err) if spare => {
+                let reason = crate::ownership::explain_migration(err, data_dir);
+                tracing::warn!(
+                    db = %path.display(),
+                    reason = format!("{reason:#}"),
+                    "starting without a database; to use it, fix this and restart the server"
+                );
+                let mut skipped = SKIPPED.lock().unwrap_or_else(|err| err.into_inner());
+                skipped.insert(path);
+            }
+            result => result?,
         }
     }
 
     Ok(())
+}
+
+/// Whether a file the server cannot write needs no migration, so that it can
+/// be read. `immutable` keeps SQLite from creating a `-wal` and a `-shm`.
+async fn is_current(path: &Path, migrator: &Migrator) -> bool {
+    let options = SqliteConnectOptions::new().filename(path).immutable(true);
+    match SqliteConnection::connect_with(&options.read_only(true)).await {
+        Ok(mut conn) => pending_migrations(&mut conn, migrator)
+            .await
+            .is_ok_and(|pending| pending.is_empty()),
+        Err(_) => false,
+    }
+}
+
+/// The folders in `index/`, a symlink to a folder included.
+fn index_folders(index_db_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(index_db_dir)
+        .with_context(|| format!("failed to read index db dir {}", index_db_dir.display()))?
+    {
+        let path = entry.context("failed to read index db dir entry")?.path();
+        if path.is_dir() {
+            folders.push(path);
+        }
+    }
+    Ok(folders)
 }
 
 fn db_default_names() -> (String, String) {
@@ -191,30 +275,57 @@ fn db_paths(index_db: &str, user_data_db: &str) -> Result<DbPaths> {
     })
 }
 
-async fn migrate_path(path: &Path, migrator: &Migrator, expected_alembic_head: &str) -> Result<()> {
+/// The database a migration failed on: the outermost context of every
+/// [`migrate_path`] error.
+#[derive(Debug)]
+pub(crate) struct FailedDatabase(pub(crate) PathBuf);
+
+impl std::fmt::Display for FailedDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to migrate database {}", self.0.display())
+    }
+}
+
+async fn migrate_path(
+    path: &Path,
+    migrator: &Migrator,
+    expected_alembic_head: &str,
+    kind: DbKind,
+) -> Result<()> {
+    migrate_file(path, migrator, expected_alembic_head, kind)
+        .await
+        .map_err(|err| err.context(FailedDatabase(path.to_path_buf())))
+}
+
+async fn migrate_file(
+    path: &Path,
+    migrator: &Migrator,
+    expected_alembic_head: &str,
+    kind: DbKind,
+) -> Result<()> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true);
     let mut conn = SqliteConnection::connect_with(&options)
         .await
-        .with_context(|| format!("failed to open database {}", path.display()))?;
+        .context("failed to open")?;
     let fresh = !has_user_tables(&mut conn).await?;
     ensure_baseline_if_needed(&mut conn, migrator, expected_alembic_head)
         .await
-        .with_context(|| format!("refusing to migrate database {}", path.display()))?;
+        .context("refusing to migrate")?;
     reconcile_recorded_checksums(&mut conn, migrator)
         .await
-        .with_context(|| format!("failed to reconcile checksums in {}", path.display()))?;
-    let applied_before = applied_migration_count(&mut conn).await?;
+        .context("failed to reconcile checksums")?;
+    let pending = pending_migrations(&mut conn, migrator).await?;
     migrator
         .run(&mut conn)
         .await
-        .with_context(|| format!("failed to migrate database {}", path.display()))?;
+        .context("failed to run migrations")?;
     if fresh {
         stamp_alembic_head(&mut conn, expected_alembic_head)
             .await
-            .with_context(|| format!("failed to stamp database {}", path.display()))?;
-    } else if applied_migration_count(&mut conn).await? > applied_before {
+            .context("failed to stamp the alembic head")?;
+    } else if pending.iter().any(|version| !NO_ANALYZE.contains(version)) {
         // A migration ran against existing data. If it created an index,
         // sqlite_stat1 now describes every index EXCEPT the new one, and a
         // planner working from such lopsided stats can pick catastrophic
@@ -225,7 +336,7 @@ async fn migrate_path(path: &Path, migrator: &Migrator, expected_alembic_head: &
         // post-job ANALYZE, so every search in between would hit the bad
         // plan. A full ANALYZE here closes that window for any
         // index-adding migration; it runs once per upgrade (~8s on a 10GB
-        // index), not per boot.
+        // index, 20s per GB with many tags), not per boot.
         tracing::info!(
             db = %path.display(),
             "migrations applied; running ANALYZE to refresh planner statistics"
@@ -234,12 +345,17 @@ async fn migrate_path(path: &Path, migrator: &Migrator, expected_alembic_head: &
         sqlx::query("ANALYZE")
             .execute(&mut conn)
             .await
-            .with_context(|| format!("failed to ANALYZE {} after migration", path.display()))?;
+            .context("failed to ANALYZE after migration")?;
         tracing::info!(
             db = %path.display(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "post-migration ANALYZE complete"
         );
+    }
+    if kind == DbKind::Index {
+        // Rust post-migration step (`db::batch_auto`), here so it covers both
+        // the per-DB open/create path and the startup sweep.
+        crate::db::batch_auto::apply_batch_auto_migration(&mut conn, path).await?;
     }
     // All three databases are read while other connections write them (index
     // and storage by jobs, user_data directly by API handlers). WAL is a
@@ -250,7 +366,7 @@ async fn migrate_path(path: &Path, migrator: &Migrator, expected_alembic_head: &
     sqlx::query("PRAGMA journal_mode=WAL")
         .execute(&mut conn)
         .await
-        .with_context(|| format!("failed to enable WAL on {}", path.display()))?;
+        .context("failed to enable WAL")?;
     Ok(())
 }
 
@@ -260,7 +376,13 @@ async fn migrate_path(path: &Path, migrator: &Migrator, expected_alembic_head: &
 /// paths from the runtime config.
 #[cfg(test)]
 pub(crate) async fn migrate_index_db_file(path: &Path) -> Result<()> {
-    migrate_path(path, &INDEX_MIGRATOR, INDEX_ALEMBIC_HEAD).await
+    migrate_path(path, &INDEX_MIGRATOR, INDEX_ALEMBIC_HEAD, DbKind::Index).await
+}
+
+/// The same for a `storage.db`, used to prove the hook is index-only.
+#[cfg(test)]
+pub(crate) async fn migrate_storage_db_file(path: &Path) -> Result<()> {
+    migrate_path(path, &STORAGE_MIGRATOR, STORAGE_ALEMBIC_HEAD, DbKind::Other).await
 }
 
 /// Applies the user_data migrator to an arbitrary user_data database file.
@@ -269,7 +391,13 @@ pub(crate) async fn migrate_index_db_file(path: &Path) -> Result<()> {
 /// (`setup_test_databases`) cannot provide.
 #[cfg(test)]
 pub(crate) async fn migrate_user_data_db_file(path: &Path) -> Result<()> {
-    migrate_path(path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD).await
+    migrate_path(
+        path,
+        &USER_DATA_MIGRATOR,
+        USER_DATA_ALEMBIC_HEAD,
+        DbKind::Other,
+    )
+    .await
 }
 
 /// Marks a freshly created database as being at the alembic head. init.sql
@@ -465,15 +593,17 @@ async fn reconcile_recorded_checksums(
     Ok(())
 }
 
-async fn applied_migration_count(conn: &mut SqliteConnection) -> Result<i64> {
-    if !table_exists(conn, "_sqlx_migrations").await? {
-        return Ok(0);
+/// The versions `migrator` has yet to apply to this database.
+async fn pending_migrations(conn: &mut SqliteConnection, migrator: &Migrator) -> Result<Vec<i64>> {
+    let mut pending: Vec<i64> = migrator.iter().map(|migration| migration.version).collect();
+    if table_exists(conn, "_sqlx_migrations").await? {
+        let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+            .fetch_all(conn)
+            .await
+            .context("failed to read applied migrations")?;
+        pending.retain(|version| !applied.contains(version));
     }
-    let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
-        .fetch_one(conn)
-        .await
-        .context("failed to count applied migrations")?;
-    Ok(row.0)
+    Ok(pending)
 }
 
 async fn table_exists(conn: &mut SqliteConnection, table_name: &str) -> Result<bool> {
@@ -632,6 +762,83 @@ mod tests {
         conn.close().await.unwrap();
     }
 
+    /// The startup sweep takes every folder in `index/`, a linked one
+    /// included, and nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_sweep_takes_linked_index_folders_too() {
+        let root = tempfile::tempdir().unwrap();
+        let (index, elsewhere) = (root.path().join("index"), root.path().join("elsewhere"));
+        fs::create_dir_all(index.join("real")).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(index.join("notes.txt"), b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, index.join("linked")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("gone"), index.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(index.join("notes.txt"), index.join("file")).unwrap();
+        let mut folders = index_folders(&index).unwrap();
+        folders.sort();
+        assert_eq!(folders, [index.join("linked"), index.join("real")]);
+    }
+
+    /// A linked index and a second user database that cannot be migrated are
+    /// skipped. An index folder that is not a link still stops the start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_startup_sweep_skips_databases_the_server_can_do_without() {
+        let (data, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let linked = data.path().join("index/linked");
+        let spare_user = data.path().join("user_data/spare.db");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        fs::create_dir_all(spare_user.parent().unwrap()).unwrap();
+        fs::write(elsewhere.path().join("index.db"), "not a database").unwrap();
+        fs::write(&spare_user, "not a database").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &linked).unwrap();
+        let backup = data.path().join("user_data/backup.db");
+        let head = USER_DATA_ALEMBIC_HEAD;
+        migrate_path(&backup, &USER_DATA_MIGRATOR, head, DbKind::Other)
+            .await
+            .unwrap();
+        let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o444);
+        fs::set_permissions(&backup, read_only).unwrap();
+
+        migrate_data_folder(data.path()).await.unwrap();
+        assert!(is_skipped(&linked.join("index.db")) && is_skipped(&spare_user));
+        assert!(
+            !is_skipped(&backup),
+            "nothing to migrate, so it is readable"
+        );
+
+        fs::remove_file(&linked).unwrap();
+        fs::rename(&elsewhere, &linked).unwrap();
+        let refused = migrate_data_folder(data.path()).await.unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("index/linked/index.db"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_skipped_database_cannot_be_opened() {
+        let env = crate::test_utils::test_data_dir();
+        migrate_databases_on_disk(None, None).await.unwrap();
+        for file in ["index/skipped/index.db", "user_data/skipped.db"] {
+            SKIPPED.lock().unwrap().insert(env.path().join(file));
+        }
+        let (default_index, _) = db_default_names();
+        for (opened, name) in [
+            (
+                crate::db::open_index_db_write_no_user_data("skipped").await,
+                "index/skipped/index.db",
+            ),
+            (
+                crate::db::open_index_db_read(&default_index, "skipped").await,
+                "skipped.db",
+            ),
+        ] {
+            let error = opened.expect_err(name);
+            assert!(error.detail().contains(name), "{}", error.detail());
+            assert!(error.detail().contains("could not be upgraded"));
+        }
+    }
+
     async fn sqlx_migration_count(path: &Path) -> i64 {
         let mut conn = connect(path).await;
         let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
@@ -660,9 +867,14 @@ mod tests {
         let path = dir.path().join("default.db");
         fake_python_db(&path, Some(USER_DATA_ALEMBIC_HEAD)).await;
 
-        migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD)
-            .await
-            .expect("baseline at head should succeed");
+        migrate_path(
+            &path,
+            &USER_DATA_MIGRATOR,
+            USER_DATA_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .expect("baseline at head should succeed");
 
         assert_eq!(
             sqlx_migration_count(&path).await,
@@ -714,9 +926,14 @@ mod tests {
             conn.close().await.unwrap();
         }
 
-        migrate_path(&path, &STORAGE_MIGRATOR, STORAGE_ALEMBIC_HEAD)
-            .await
-            .expect("an existing storage database must migrate, not be refused");
+        migrate_path(
+            &path,
+            &STORAGE_MIGRATOR,
+            STORAGE_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .expect("an existing storage database must migrate, not be refused");
 
         let mut conn = connect(&path).await;
         let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
@@ -751,23 +968,36 @@ mod tests {
         conn.close().await.unwrap();
 
         // Idempotent: a second start has nothing pending and must not fail.
-        migrate_path(&path, &STORAGE_MIGRATOR, STORAGE_ALEMBIC_HEAD)
-            .await
-            .expect("a migrated storage database must reopen cleanly");
+        migrate_path(
+            &path,
+            &STORAGE_MIGRATOR,
+            STORAGE_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .expect("a migrated storage database must reopen cleanly");
     }
 
     // A Python DB behind head must not be baselined — the init snapshot
-    // assumes columns an older schema doesn't have.
+    // assumes columns an older schema doesn't have. The error names the
+    // database it failed on.
     #[tokio::test]
     async fn baseline_refuses_outdated_alembic_revision() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("default.db");
         fake_python_db(&path, Some("31adcda83d68")).await;
 
-        let err = migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD)
-            .await
-            .expect_err("outdated revision must be refused");
+        let err = migrate_path(
+            &path,
+            &USER_DATA_MIGRATOR,
+            USER_DATA_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .expect_err("outdated revision must be refused");
         assert!(format!("{err:#}").contains("alembic revision"), "{err:#}");
+        let failed = err.downcast_ref::<FailedDatabase>();
+        assert_eq!(failed.map(|failed| &failed.0), Some(&path));
     }
 
     // A non-empty DB without alembic_version is of unknown provenance and
@@ -778,9 +1008,14 @@ mod tests {
         let path = dir.path().join("default.db");
         fake_python_db(&path, None).await;
 
-        let err = migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD)
-            .await
-            .expect_err("missing alembic_version must be refused");
+        let err = migrate_path(
+            &path,
+            &USER_DATA_MIGRATOR,
+            USER_DATA_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .expect_err("missing alembic_version must be refused");
         assert!(format!("{err:#}").contains("no alembic_version"), "{err:#}");
     }
 
@@ -821,9 +1056,14 @@ mod tests {
     async fn crlf_recorded_checksums_are_repaired() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("default.db");
-        migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD)
-            .await
-            .unwrap();
+        migrate_path(
+            &path,
+            &USER_DATA_MIGRATOR,
+            USER_DATA_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .unwrap();
 
         let mut conn = connect(&path).await;
         for migration in USER_DATA_MIGRATOR.iter() {
@@ -839,9 +1079,14 @@ mod tests {
         }
         conn.close().await.unwrap();
 
-        migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD)
-            .await
-            .expect("CRLF-recorded checksums must be repaired, not refused");
+        migrate_path(
+            &path,
+            &USER_DATA_MIGRATOR,
+            USER_DATA_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .expect("CRLF-recorded checksums must be repaired, not refused");
 
         let mut conn = connect(&path).await;
         let rows: Vec<(i64, Vec<u8>)> =
@@ -877,9 +1122,14 @@ mod tests {
     async fn unexplained_checksum_mismatch_is_rerecorded_not_fatal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("default.db");
-        migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD)
-            .await
-            .unwrap();
+        migrate_path(
+            &path,
+            &USER_DATA_MIGRATOR,
+            USER_DATA_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .unwrap();
 
         let mut conn = connect(&path).await;
         sqlx::query("UPDATE _sqlx_migrations SET checksum = ?1 WHERE version = (SELECT MIN(version) FROM _sqlx_migrations)")
@@ -889,9 +1139,14 @@ mod tests {
             .unwrap();
         conn.close().await.unwrap();
 
-        migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD)
-            .await
-            .expect("an applied migration must never fail startup on a checksum");
+        migrate_path(
+            &path,
+            &USER_DATA_MIGRATOR,
+            USER_DATA_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .expect("an applied migration must never fail startup on a checksum");
 
         let mut conn = connect(&path).await;
         let (recorded,): (Vec<u8>,) = sqlx::query_as(
@@ -938,9 +1193,14 @@ mod tests {
         let create_table = migration(1, "CREATE TABLE things (id INTEGER PRIMARY KEY, kind TEXT)");
         let create_index = migration(2, "CREATE INDEX idx_things_kind ON things (kind)");
 
-        migrate_path(&path, &migrator_of(vec![create_table.clone()]), "unused")
-            .await
-            .unwrap();
+        migrate_path(
+            &path,
+            &migrator_of(vec![create_table.clone()]),
+            "unused",
+            DbKind::Other,
+        )
+        .await
+        .unwrap();
 
         let mut conn = connect(&path).await;
         assert!(
@@ -960,6 +1220,7 @@ mod tests {
             &path,
             &migrator_of(vec![create_table.clone(), create_index.clone()]),
             "unused",
+            DbKind::Other,
         )
         .await
         .unwrap();
@@ -974,26 +1235,31 @@ mod tests {
             "migration on existing data must ANALYZE the new index, got {analyzed:?}"
         );
 
-        // With nothing pending, migrate_path must not ANALYZE again.
+        // Neither with nothing pending nor with a migration that leaves the
+        // older tables alone may migrate_path ANALYZE again.
         sqlx::query("DELETE FROM sqlite_stat1")
             .execute(&mut conn)
             .await
             .unwrap();
         conn.close().await.unwrap();
-        migrate_path(
-            &path,
-            &migrator_of(vec![create_table, create_index]),
-            "unused",
-        )
-        .await
-        .unwrap();
-        let mut conn = connect(&path).await;
-        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sqlite_stat1")
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(count.0, 0, "no pending migrations must mean no ANALYZE");
-        conn.close().await.unwrap();
+        let new_table = migration(NO_ANALYZE[0], "CREATE TABLE more (id INTEGER PRIMARY KEY)");
+        for migrations in [
+            vec![create_table.clone(), create_index.clone()],
+            vec![create_table, create_index, new_table],
+        ] {
+            let applied = migrations.len() as i64;
+            migrate_path(&path, &migrator_of(migrations), "unused", DbKind::Other)
+                .await
+                .unwrap();
+            assert_eq!(sqlx_migration_count(&path).await, applied);
+            let mut conn = connect(&path).await;
+            let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sqlite_stat1")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(count.0, 0, "ANALYZE ran");
+            conn.close().await.unwrap();
+        }
     }
 
     // A fresh file gets the real schema from init.sql, including the
@@ -1003,9 +1269,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("default.db");
 
-        migrate_path(&path, &USER_DATA_MIGRATOR, USER_DATA_ALEMBIC_HEAD)
-            .await
-            .expect("fresh database creation should succeed");
+        migrate_path(
+            &path,
+            &USER_DATA_MIGRATOR,
+            USER_DATA_ALEMBIC_HEAD,
+            DbKind::Other,
+        )
+        .await
+        .expect("fresh database creation should succeed");
 
         assert_eq!(
             sqlx_migration_count(&path).await,

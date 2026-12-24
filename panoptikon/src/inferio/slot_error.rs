@@ -15,8 +15,8 @@
 //! {"__error__": {"class": "input" | "transient", "message": "<text>"}}
 //! ```
 //!
-//! Compatibility: absence of error slots is exactly today's protocol, and
-//! nothing in the gateway emits them unless a worker does. A slot carrying
+//! Workers emit these slots. The gateway also emits a transient slot for
+//! each input if memory admission times out before dispatch. A slot carrying
 //! the reserved key but a malformed body is a *protocol violation*, never a
 //! payload: guessing there would silently turn a broken worker into an
 //! "undecodable file" verdict.
@@ -115,6 +115,44 @@ impl std::fmt::Display for ProtocolViolation {
 }
 
 impl std::error::Error for ProtocolViolation {}
+
+/// The request never reached a model (its replica died, the model was
+/// unloaded, or the dispatcher had ended), so its items are untouched and one
+/// re-submission is correct. `http.rs::classify_predict_failure` downcasts
+/// this before falling back to message substrings.
+///
+/// It carries the message rather than wrapping it, so the rendered text is
+/// unchanged. Only a deliberate refusal before dispatch can return a
+/// retryable `model_unloaded` 503. Deaths retain the `worker_died` detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unattempted {
+    pub message: String,
+    pub unloaded: bool,
+}
+
+impl Unattempted {
+    pub fn error(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            message: message.into(),
+            unloaded: false,
+        })
+    }
+
+    pub fn unloaded(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            message: message.into(),
+            unloaded: true,
+        })
+    }
+}
+
+impl std::fmt::Display for Unattempted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Unattempted {}
 
 /// Builds a slot error from the two wire fields, rejecting anything the
 /// protocol does not define. Shared by the msgpack (worker) and JSON (HTTP)

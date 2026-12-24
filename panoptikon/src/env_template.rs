@@ -47,10 +47,12 @@ pub fn capture_inherited_environment() {
 }
 
 /// Load the root `.env` into the process environment (dotenv convention:
-/// variables already set in the inherited environment win). Malformed lines
-/// are skipped, not fatal — one stray line must not disable the file.
-/// Returns the diagnostics for the caller to log later: this runs before
-/// logging init because `.env` may configure logging itself.
+/// variables already set in the inherited environment win). Within the file
+/// the last assignment of a key wins, as in [`EnvironmentSnapshot`] and
+/// Desktop's reading of the same file. Malformed lines are skipped, not
+/// fatal — one stray line must not disable the file. Returns the
+/// diagnostics for the caller to log later: this runs before logging init
+/// because `.env` may configure logging itself.
 pub fn load_process_dotenv() -> Vec<String> {
     let path = Path::new(".env");
     if !path.is_file() {
@@ -61,18 +63,27 @@ pub fn load_process_dotenv() -> Vec<String> {
         Err(error) => return vec![format!("failed to read {}: {error}", path.display())],
     };
     let parsed = panoptikon_config::parse_dotenv(&source);
-    for (key, value) in parsed.values {
-        if std::env::var_os(&key).is_none() {
-            // SAFETY: startup, at the call site the dotenvy loader used to
-            // occupy — nothing reads the environment concurrently yet.
-            unsafe { std::env::set_var(&key, &value) };
-        }
+    for (key, value) in dotenv_assignments(parsed.values, |key| std::env::var_os(key).is_some()) {
+        // SAFETY: startup, at the call site the dotenvy loader used to
+        // occupy — nothing reads the environment concurrently yet.
+        unsafe { std::env::set_var(&key, &value) };
     }
     parsed
         .diagnostics
         .into_iter()
         .map(|diagnostic| format!("{}: {diagnostic}", path.display()))
         .collect()
+}
+
+/// The `.env` values to set: the last assignment of each key, except keys
+/// the inherited environment already sets (`inherited`).
+fn dotenv_assignments(
+    values: Vec<(String, String)>,
+    inherited: impl Fn(&str) -> bool,
+) -> HashMap<String, String> {
+    let mut assignments: HashMap<_, _> = values.into_iter().collect();
+    assignments.retain(|key, _| !inherited(key));
+    assignments
 }
 
 /// Log each unique `.env` diagnostic once per process: the environment
@@ -330,6 +341,31 @@ mod tests {
         fn drop(&mut self) {
             unsafe { std::env::remove_var(self.0) };
         }
+    }
+
+    /// A key assigned twice in `.env` takes its last value at startup, the
+    /// value the just-in-time snapshot and Desktop also read. An inherited
+    /// variable still wins over every assignment.
+    #[test]
+    fn dotenv_duplicates_resolve_last_and_inherited_wins() {
+        let values = vec![
+            ("PANOPTIKON_ACCELERATOR".to_owned(), "cpu".to_owned()),
+            ("HSA_OVERRIDE_GFX_VERSION".to_owned(), "10.3.0".to_owned()),
+            ("PANOPTIKON_ACCELERATOR".to_owned(), "cuda".to_owned()),
+            ("HSA_OVERRIDE_GFX_VERSION".to_owned(), "11.0.0".to_owned()),
+        ];
+        let loaded = dotenv_assignments(values.clone(), |_| false);
+        assert_eq!(loaded["PANOPTIKON_ACCELERATOR"], "cuda");
+        assert_eq!(loaded["HSA_OVERRIDE_GFX_VERSION"], "11.0.0");
+        let snapshot: HashMap<_, _> = values.iter().cloned().collect();
+        assert_eq!(
+            snapshot["PANOPTIKON_ACCELERATOR"],
+            loaded["PANOPTIKON_ACCELERATOR"]
+        );
+
+        let loaded = dotenv_assignments(values, |key| key == "PANOPTIKON_ACCELERATOR");
+        assert!(!loaded.contains_key("PANOPTIKON_ACCELERATOR"));
+        assert_eq!(loaded["HSA_OVERRIDE_GFX_VERSION"], "11.0.0");
     }
 
     /// `${NAME}` substitutes the value; multiple placeholders per string all

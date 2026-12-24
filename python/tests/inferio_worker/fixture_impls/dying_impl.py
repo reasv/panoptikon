@@ -21,6 +21,22 @@ class DyingModel:
         pass
 
     def predict(self, inputs):
+        data = inputs[0].data
+        if isinstance(data, dict):
+            if data.get("leave_temporary_file"):
+                import tempfile
+
+                with tempfile.NamedTemporaryFile(delete=False) as scratch:
+                    scratch.write(b"worker scratch")
+                return [{"created": True}]
+            if data.get("lose_protocol"):
+                # The harness duplicates stdout before redirecting fd 1.
+                import time
+
+                os.closerange(3, 256)
+                time.sleep(30)
+            if data.get("host_memory"):
+                os._exit(4)
         os._exit(3)
 
     def unload(self) -> None:

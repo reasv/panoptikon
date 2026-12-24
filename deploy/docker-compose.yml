@@ -41,7 +41,8 @@ services:
       - panoptikon-data:/app/data
       # Gateway config + custom inference model registries (config/inference/).
       - panoptikon-config:/app/config
-      # Model weights (Hugging Face cache) — survives container updates.
+      # Model weights (Hugging Face, torch and EasyOCR caches) — survive
+      # container updates.
       - panoptikon-cache:/home/ubuntu/.cache
       # YOUR MEDIA: mount every directory you want indexed (read-only), then
       # add the container-side paths (e.g. /media/pictures) as allowed
@@ -55,8 +56,9 @@ services:
     # This file runs the CPU-only image (ghcr.io/reasv/panoptikon:latest).
     # For GPU inference — which is what most users want — use
     # docker-compose.cuda.yml instead: it pulls the published CUDA image
-    # (:latest-cuda) and adds the NVIDIA device reservation. No repo clone
-    # needed for either.
+    # (:latest-cuda) and adds the NVIDIA device reservation. For an AMD GPU,
+    # use docker-compose.rocm.yml (:latest-rocm). No repo clone needed for
+    # any of them.
 
 volumes:
   panoptikon-data:

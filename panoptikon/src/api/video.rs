@@ -1863,16 +1863,19 @@ transcode_presets = ["playback"]
             false,
         )
         .unwrap();
-        Arc::new(ProxyState::new(
-            upstream.clone(),
-            upstream.clone(),
-            upstream,
-            client,
-            0,
-            Arc::clone(settings),
-            Arc::new(crate::policy_token::TokenKey::random()),
-            tokio::sync::watch::channel(false).1,
-        ))
+        Arc::new(
+            ProxyState::new(
+                upstream.clone(),
+                upstream.clone(),
+                upstream,
+                client,
+                0,
+                Arc::clone(settings),
+                Arc::new(crate::policy_token::TokenKey::random()),
+                tokio::sync::watch::channel(false).1,
+            )
+            .expect("a TLS client context"),
+        )
     }
 
     fn test_context(policy: &str) -> PolicyContext {
@@ -3627,12 +3630,13 @@ transcode_presets = ["playback"]
         )
     }
 
-    /// Waits for one job to publish its artifact. Bounded rather than
-    /// unbounded: 4 s is far past a 16 s flat-colour encode, and a regression
+    /// Waits for one job to publish its artifact. Bounded by
+    /// [`HANG_DEADLINE`](crate::test_utils::HANG_DEADLINE), so a regression
     /// fails here instead of hanging the suite.
     async fn settle(id: Uuid) -> ArtifactRef {
         use crate::media_tools::transcode::pool::TranscodeJobEvent;
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + crate::test_utils::HANG_DEADLINE;
+        while std::time::Instant::now() < deadline {
             match pool::job_snapshot(id).await.unwrap().map(|snap| snap.event) {
                 Some(TranscodeJobEvent::Done { artifact }) => return artifact,
                 Some(TranscodeJobEvent::Failed { error, .. }) => {

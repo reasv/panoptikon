@@ -52,11 +52,19 @@ class DotsOCRModel(InferenceModel):
             return
 
         import torch
-        from transformers import AutoModelForCausalLM, AutoProcessor
+        from transformers import (
+            AutoImageProcessor,
+            AutoModelForCausalLM,
+            AutoTokenizer,
+            Qwen2_5_VLProcessor,
+            Qwen2VLVideoProcessor,
+        )
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         # get_device() may drop CUDA devices the torch build has no
-        # kernels for; use_gpu must follow its verdict, or device_map
-        # would place the model on a GPU the guard rejected.
+        # kernels for; use_gpu must follow its verdict.
         dev = (
             get_device()[0]
             if self.gpu and torch.cuda.is_available()
@@ -83,16 +91,23 @@ class DotsOCRModel(InferenceModel):
                 dev, "bf16", explicit=self.dtype, logger=logger
             ),
             attn_implementation="flash_attention_2",
-            device_map="auto" if use_gpu else None,
-        )
+        ).to(dev)
 
-        if not use_gpu:
-            self.model = self.model.to("cpu")
-
-        self.processor = AutoProcessor.from_pretrained(
-            self.model_name, trust_remote_code=True
+        # The model's own processor class passes no video processor, which
+        # current transformers refuses. This builds the same one with it.
+        tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        tokenizer.padding_side = "left"
+        tokenizer.image_token = "<|imgpad|>"
+        tokenizer.image_token_id = tokenizer.convert_tokens_to_ids(
+            tokenizer.image_token
         )
-        self.processor.tokenizer.padding_side = "left"
+        files, _ = Qwen2_5_VLProcessor.get_processor_dict(self.model_name)
+        self.processor = Qwen2_5_VLProcessor(
+            AutoImageProcessor.from_pretrained(self.model_name),
+            tokenizer,
+            Qwen2VLVideoProcessor(),
+            chat_template=files["chat_template"],
+        )
         self.device = self.model.device
 
         self._model_loaded = True

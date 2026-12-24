@@ -10,7 +10,10 @@
 //!
 //! Resolution runs once per process, on first use, and is cached: the
 //! callers are blocking job helpers, so the python probe (and a possible
-//! first-use download) never blocks the async runtime.
+//! first-use download) never blocks the async runtime. A bare-name fallback
+//! that cannot start is resolved again by the blocked auto-heal
+//! ([`ffmpeg_heal_probe`]), so a static-ffmpeg that arrives later (setup
+//! finishing, a download that failed offline) is found without a restart.
 
 /// The animated grid rendition
 /// (docs/grid-scroll-performance-implementation.md §2, step B2): one H.264
@@ -31,7 +34,7 @@ pub(crate) mod transcode;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{PoisonError, RwLock};
 
 /// The marker ffmpeg prints when it could not open an input **at all**, as
 /// distinct from failing partway through one. It is what gates the `cache:`
@@ -199,6 +202,25 @@ pub(crate) fn ffmpeg_inputs_all_exist<S: AsRef<OsStr>>(args: &[S]) -> bool {
     inputs > 0
 }
 
+/// The arguments with `-vsync` for `-fps_mode`, when ffmpeg says it does not
+/// know the latter. ffmpeg 5.1 introduced `-fps_mode` and 9 removed `-vsync`;
+/// a system ffmpeg can be older than 5.1 (Ubuntu 22.04 has 4.4).
+fn args_for_old_ffmpeg(args: &[OsString], stderr: &[u8]) -> Option<Vec<OsString>> {
+    String::from_utf8_lossy(stderr)
+        .contains("Unrecognized option 'fps_mode'")
+        .then(|| {
+            args.iter()
+                .map(|arg| {
+                    if arg == "-fps_mode" {
+                        "-vsync".into()
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect()
+        })
+}
+
 /// Runs ffmpeg to completion with its output captured, retrying once with
 /// [`cache_wrapped_args`] if the first attempt could not open an input that
 /// [`ffmpeg_inputs_all_exist`] says is really there.
@@ -218,7 +240,12 @@ pub(crate) fn ffmpeg_output_with_input_retry(
         configure(&mut command);
         command.output()
     };
-    let first = run(args)?;
+    let mut first = run(args)?;
+    let old_args = args_for_old_ffmpeg(args, &first.stderr);
+    if let Some(args) = &old_args {
+        first = run(args)?;
+    }
+    let args = old_args.as_deref().unwrap_or(args);
     if first.status.success()
         || !String::from_utf8_lossy(&first.stderr).contains(FFMPEG_INPUT_OPEN_FAILURE)
         || !ffmpeg_inputs_all_exist(args)
@@ -279,18 +306,24 @@ pub(crate) fn spawn_error(tool: &str, err: &std::io::Error) -> crate::api_error:
     crate::api_error::ApiError::internal(format!("{tool} failed to start: {err}"))
 }
 
-/// Whether the resolved toolchain can actually be started, for the ledger's
-/// blocked auto-heal. `host_paths::can_spawn` insists on a real file, but the
-/// resolver legitimately hands back a bare name for PATH lookup at spawn
-/// time, so the probe has to be a spawn.
-///
-/// *Both* executables are probed: they are resolved independently (config
-/// override, venv, PATH) and both classification sites record the same
-/// `Blocker::Ffmpeg`. Healing on ffmpeg alone would clear rows that ffprobe
-/// is still blocking, and every job would re-heal, re-fail, and bump the
-/// search-cache epoch for nothing.
+/// Check the pair used by the current process before running a media test.
+#[cfg(test)]
 pub(crate) fn ffmpeg_available() -> bool {
-    can_run(ffmpeg()) && can_run(ffprobe())
+    runs(resolved())
+}
+
+/// Check both tools for blocked-item recovery. The resolver can return a
+/// bare name, so start each tool to check PATH lookup. When either fails,
+/// try resolving from scratch in case the venv now has static-ffmpeg.
+/// Both tools share the same blocker. Checking only one would repeatedly
+/// clear and re-record failures of the other on every scan.
+/// Runs off the async runtime, once per job or scan with blocked items.
+pub(crate) fn ffmpeg_heal_probe() -> bool {
+    reprobe(&RESOLVED, resolve_from_config, runs)
+}
+
+fn runs(pair: &(PathBuf, PathBuf)) -> bool {
+    can_run(pair.0.as_os_str()) && can_run(pair.1.as_os_str())
 }
 
 fn can_run(exe: &OsStr) -> bool {
@@ -304,35 +337,99 @@ fn can_run(exe: &OsStr) -> bool {
         .unwrap_or(false)
 }
 
-fn resolved() -> &'static (PathBuf, PathBuf) {
-    static RESOLVED: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-    RESOLVED.get_or_init(|| {
-        let runtime = crate::config::runtime();
-        let pair = resolve(
-            runtime.ffmpeg.as_deref(),
-            runtime.ffprobe.as_deref(),
-            &runtime.venv_python,
-        );
-        tracing::info!(
-            ffmpeg = %pair.0.display(),
-            ffprobe = %pair.1.display(),
-            "media tools resolved"
-        );
-        pair
-    })
+/// A resolved pair, and whether a tool fell back to its bare name because the
+/// venv probe found nothing.
+#[derive(Clone, Copy)]
+struct Resolution {
+    pair: &'static (PathBuf, PathBuf),
+    fallback: bool,
 }
 
+impl Resolution {
+    /// Pairs are leaked because callers hold the `&'static OsStr` they were
+    /// handed; [`reprobe`] stores at most one more.
+    fn store(((ffmpeg, ffprobe), fallback): ((PathBuf, PathBuf), bool)) -> Self {
+        tracing::info!(
+            ffmpeg = %ffmpeg.display(),
+            ffprobe = %ffprobe.display(),
+            "media tools resolved"
+        );
+        Self {
+            pair: Box::leak(Box::new((ffmpeg, ffprobe))),
+            fallback,
+        }
+    }
+}
+
+/// Set on first use; replaced only by [`reprobe`], when a fallback gives way
+/// to tools without one.
+static RESOLVED: RwLock<Option<Resolution>> = RwLock::new(None);
+
+fn resolved() -> &'static (PathBuf, PathBuf) {
+    if let Some(resolution) = *RESOLVED.read().unwrap_or_else(PoisonError::into_inner) {
+        return resolution.pair;
+    }
+    let mut slot = RESOLVED.write().unwrap_or_else(PoisonError::into_inner);
+    slot.get_or_insert_with(|| Resolution::store(resolve_from_config()))
+        .pair
+}
+
+fn resolve_from_config() -> ((PathBuf, PathBuf), bool) {
+    let runtime = crate::config::runtime();
+    resolve(
+        runtime.ffmpeg.as_deref(),
+        runtime.ffprobe.as_deref(),
+        &runtime.venv_python,
+    )
+}
+
+/// Whether the cached tools run, resolving a fallback that does not run
+/// again. Only a result without a fallback replaces the cache, so once the
+/// venv's tools are found they are never probed for again.
+fn reprobe(
+    slot: &RwLock<Option<Resolution>>,
+    resolve: impl FnOnce() -> ((PathBuf, PathBuf), bool),
+    runs: impl Fn(&(PathBuf, PathBuf)) -> bool,
+) -> bool {
+    let cached = *slot.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(cached) = cached else {
+        let mut slot = slot.write().unwrap_or_else(PoisonError::into_inner);
+        return runs(
+            slot.get_or_insert_with(|| Resolution::store(resolve()))
+                .pair,
+        );
+    };
+    if runs(cached.pair) {
+        return true;
+    }
+    if !cached.fallback {
+        return false;
+    }
+    let (pair, fallback) = resolve();
+    if fallback {
+        tracing::debug!("ffmpeg/ffprobe still unresolved; the heal waits");
+        return false;
+    }
+    let fresh = Resolution::store((pair, fallback));
+    *slot.write().unwrap_or_else(PoisonError::into_inner) = Some(fresh);
+    runs(fresh.pair)
+}
+
+/// The pair, and whether a tool without an override fell back to its bare
+/// name because the venv probe found nothing.
 fn resolve(
     ffmpeg_override: Option<&Path>,
     ffprobe_override: Option<&Path>,
     venv_python: &Path,
-) -> (PathBuf, PathBuf) {
+) -> ((PathBuf, PathBuf), bool) {
     // Only probe the venv when a tool is not explicitly overridden.
-    let venv_pair = if ffmpeg_override.is_none() || ffprobe_override.is_none() {
+    let needs_venv = ffmpeg_override.is_none() || ffprobe_override.is_none();
+    let venv_pair = if needs_venv {
         venv_static_ffmpeg(venv_python)
     } else {
         None
     };
+    let fallback = needs_venv && venv_pair.is_none();
     let ffmpeg = ffmpeg_override
         .map(Path::to_path_buf)
         .or_else(|| venv_pair.as_ref().map(|pair| pair.0.clone()))
@@ -341,7 +438,7 @@ fn resolve(
         .map(Path::to_path_buf)
         .or_else(|| venv_pair.as_ref().map(|pair| pair.1.clone()))
         .unwrap_or_else(|| PathBuf::from("ffprobe"));
-    (ffmpeg, ffprobe)
+    ((ffmpeg, ffprobe), fallback)
 }
 
 /// Ask the venv's static-ffmpeg package for its executables. Any failure
@@ -410,22 +507,81 @@ fn venv_static_ffmpeg(python: &Path) -> Option<(PathBuf, PathBuf)> {
 mod tests {
     use super::*;
 
+    /// The message is what ffmpeg 4.4.2 prints.
+    #[test]
+    fn an_ffmpeg_without_fps_mode_gets_vsync() {
+        let args = ["-i", "a.mp4", "-fps_mode", "vfr", "f_%04d.png"].map(OsString::from);
+        let old = b"Unrecognized option 'fps_mode'.\nError splitting the argument list: Option not found\n";
+        let expected = ["-i", "a.mp4", "-vsync", "vfr", "f_%04d.png"].map(OsString::from);
+        assert_eq!(args_for_old_ffmpeg(&args, old), Some(expected.to_vec()));
+        assert_eq!(args_for_old_ffmpeg(&args, b"Error opening input"), None);
+    }
+
     #[test]
     fn bare_names_are_the_fallback_without_venv_or_overrides() {
         let missing = Path::new("does-not-exist/python");
-        let (ffmpeg, ffprobe) = resolve(None, None, missing);
+        let ((ffmpeg, ffprobe), fallback) = resolve(None, None, missing);
         assert_eq!(ffmpeg, PathBuf::from("ffmpeg"));
         assert_eq!(ffprobe, PathBuf::from("ffprobe"));
+        assert!(fallback);
+        // With both tools overridden there is nothing to fall back from.
+        let (_, fallback) = resolve(Some(Path::new("/a")), Some(Path::new("/b")), missing);
+        assert!(!fallback);
+    }
+
+    fn pair(tool: &str, fallback: bool) -> ((PathBuf, PathBuf), bool) {
+        ((PathBuf::from(tool), PathBuf::from(tool)), fallback)
+    }
+
+    fn resolution(tool: &str, fallback: bool) -> Resolution {
+        Resolution::store(pair(tool, fallback))
+    }
+
+    /// Only the venv's tools run in these tests.
+    fn venv_runs(pair: &(PathBuf, PathBuf)) -> bool {
+        pair.0.starts_with("/venv")
+    }
+
+    /// WP4-7b: a fallback cached at first use, before static-ffmpeg could be
+    /// fetched, is replaced once the venv has it, so blocked items heal
+    /// without a restart. Caching the first answer kept the heal failing.
+    #[test]
+    fn the_heal_probe_resolves_a_fallback_that_does_not_run_again() {
+        let slot = RwLock::new(Some(resolution("ffmpeg", true)));
+        assert!(!reprobe(&slot, || pair("ffmpeg", true), venv_runs));
+        assert!(
+            slot.read().unwrap().unwrap().fallback,
+            "a miss keeps the cache"
+        );
+
+        assert!(reprobe(&slot, || pair("/venv/ffmpeg", false), venv_runs));
+        let cached = slot.read().unwrap().unwrap();
+        assert_eq!(cached.pair.0, PathBuf::from("/venv/ffmpeg"));
+        assert!(!cached.fallback);
+    }
+
+    #[test]
+    fn the_heal_probe_resolves_nothing_that_runs_or_did_not_fall_back() {
+        let never = || -> ((PathBuf, PathBuf), bool) { panic!("resolved again") };
+        // Tools that run, the fallback included, are kept.
+        let slot = RwLock::new(Some(resolution("/venv/ffmpeg", true)));
+        assert!(reprobe(&slot, never, venv_runs));
+        // A configured or venv path that stopped running is not a fallback.
+        let slot = RwLock::new(Some(resolution("/opt/ffmpeg", false)));
+        assert!(!reprobe(&slot, never, venv_runs));
+        // An empty cache resolves once, as a first use does.
+        let slot = RwLock::new(None);
+        assert!(reprobe(&slot, || pair("/venv/ffmpeg", false), venv_runs));
     }
 
     #[test]
     fn explicit_overrides_win_per_tool() {
         let missing = Path::new("does-not-exist/python");
-        let (ffmpeg, ffprobe) = resolve(Some(Path::new("C:/tools/ffmpeg.exe")), None, missing);
+        let ((ffmpeg, ffprobe), _) = resolve(Some(Path::new("C:/tools/ffmpeg.exe")), None, missing);
         assert_eq!(ffmpeg, PathBuf::from("C:/tools/ffmpeg.exe"));
         assert_eq!(ffprobe, PathBuf::from("ffprobe"));
 
-        let (ffmpeg, ffprobe) = resolve(None, Some(Path::new("/opt/ffprobe")), missing);
+        let ((ffmpeg, ffprobe), _) = resolve(None, Some(Path::new("/opt/ffprobe")), missing);
         assert_eq!(ffmpeg, PathBuf::from("ffmpeg"));
         assert_eq!(ffprobe, PathBuf::from("/opt/ffprobe"));
     }

@@ -24,7 +24,8 @@
 //! tiers are JPEG, because the grid is decode-bound and WebP decodes 2.2–2.7x
 //! slower per megapixel; a display rendition follows its source (a lossless
 //! source becomes WebP, a JPEG stays JPEG); pixels with transparency go to
-//! WebP everywhere; and the per-database [`FormatPolicy`] constrains all of it.
+//! WebP everywhere; and the per-database
+//! [`FormatPolicy`](crate::visual_tiers::FormatPolicy) constrains all of it.
 //!
 //! The rules here are pure functions of
 //! `(mime, bytes, width, height, duration, has_transparency, policy)` —
@@ -74,7 +75,8 @@
 //!
 //! One convention, one table. A `thumbnails` row with an **empty blob** means
 //! "no encode of this source came out comfortably smaller, so the original
-//! file is the rendition" ([`still_keeps_original`]).
+//! file is the rendition"
+//! ([`still_keeps_original`](crate::visual_tiers::still_keeps_original)).
 //!
 //! The geometry is stored all the same, or the backfill dispatcher would ask
 //! for the rendition again on every scan forever — the row *is* the answer,

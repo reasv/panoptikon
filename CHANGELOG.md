@@ -6,6 +6,129 @@ Desktop release notes.
 
 ## [Unreleased]
 
+### Highlights
+
+You no longer need to pick batch sizes. Panoptikon starts each model small,
+measures how much memory a batch needs and how fast it runs, and grows it
+while that helps and the memory is free. When another program takes memory,
+batches shrink. When a batch runs out of memory or crashes the model's
+worker, the job continues with smaller ones; if that keeps happening, it
+stops. This covers NVIDIA and AMD GPUs, Apple Silicon and the CPU.
+
+**AMD support is less tested than the rest.** It was last tested on real
+cards in October 2026, on an earlier build of this release. Please report
+problems.
+
+### Before you upgrade
+
+- **Back up your data and configuration first.** Databases are upgraded on
+  the first start, and an older version can refuse to open them afterwards.
+  See "Upgrading" in the
+  [README](https://github.com/reasv/panoptikon#upgrading) for what to copy,
+  and for a way back without a backup.
+- **Batch sizes become Auto.** On the first start, a stored batch size that
+  matches an old default is removed. Any other number you set stays, as a
+  maximum. Models without their own number can inherit the maximum of their
+  group. The log lists the limits that were kept.
+- **CLAP audio embeddings should be rebuilt.** Earlier releases gave these
+  models audio at the wrong sample rate, which makes audio search worse.
+  Nothing is deleted for you: old embeddings stay searchable, and the
+  README describes how to delete and rebuild them.
+
+### Added
+
+- **Automatic batch sizes**, with an optional maximum per model, group or
+  schedule on the Scan page. What was learned about a model is kept for the
+  next start, and values for many models and GPUs are included.
+- **Models share the memory of a GPU.** Several models can be loaded and used
+  at once without taking each other's memory. `[inference_local.vram]` sets
+  how much stays free for other programs. In the Desktop app this is the new
+  **GPU memory** setting.
+- **`batch_sizing = "throughput"`** for machines that do nothing else: larger
+  batches for smaller gains in speed. The default, `"balanced"`, keeps more
+  memory free for other programs. The Desktop app has it under **Advanced**.
+- **An AMD (ROCm) Docker image**, `ghcr.io/reasv/panoptikon:latest-rocm`,
+  with its own compose file. Whisper runs on the CPU there.
+- **Jobs that finish with some files failed are shown as `partial`**, and
+  the Scan page links to the errors of each job. Files that failed because of
+  a passing problem are tried again by the next run.
+- **The Desktop app shows failed setups and the active accelerator**, and
+  can switch it. On Windows it also points out the NVIDIA driver setting that
+  slows a full GPU down instead of reporting that it is full.
+- `accelerator = "mps"` selects the GPU of an Apple Silicon Mac explicitly,
+  and `"cpu"` now turns it off.
+- `max_concurrent_loads` and `load_failure_cooldown_secs` control how models
+  load and how soon a failed load is tried again. The Desktop app has them
+  under **Advanced**, next to its GPU memory setting.
+- `max_tracks` in a model's `input_spec` lets transcription and audio
+  embeddings use more than a file's main audio track.
+
+### Changed
+
+- **Qwen3-VL embedding models use half the memory** on NVIDIA cards from the
+  RTX 30 series on, and on AMD cards that support bf16. They now load in the
+  precision their weights ship in. New embeddings differ very slightly from
+  stored ones and work together with them.
+- **Qwen3-VL embedding models use the GPU of Apple Silicon Macs.** They used
+  to run on the CPU there.
+- **A model that keeps failing is paused.** After several crashes in a row the
+  job stops, and the model is not loaded again for five minutes. When a GPU
+  has no memory left for even one item, the first pause is two seconds and
+  each further one twice as long, and a running job waits about two and a
+  half minutes for the memory. On the CPU, a Mac or an AMD APU, a model that
+  needs more than the machine's memory, less 2 to 16 GB kept free, is not
+  loaded.
+- **A GPU that PyTorch cannot find gives an error.** The model used to run on
+  the CPU instead. This mostly affects AMD cards, and NVIDIA cards after a
+  driver update without a restart. To use the CPU on purpose, set
+  `accelerator = "cpu"`, or `devices = ["cpu"]` in a model's `config`.
+- **A remote inference server is more reliable.** A server that stops
+  answering is noticed after about 50 seconds instead of blocking the job,
+  requests a proxy finds too large are split, and requests can be sent over
+  HTTP/2. Run the same version on both sides. The README has a new section
+  on setting this up, including behind a reverse proxy.
+- **The Docker images run under any user in group 0**, and all downloaded
+  models are kept on the cache volume. They look for `data` in `/app` even
+  if you set another working directory (`-w`), and start with an empty
+  library if it is not there.
+- **A database the server cannot write stops the start** with a message that
+  names the file and its owner. If it is only a spare user database, or an
+  index linked from elsewhere, the server starts without it and logs a warning.
+
+### Fixed
+
+- One file that crashes a model no longer fails the files processed with it.
+  They are retried separately, and only that file is listed as failed.
+- Finished results are kept for up to five minutes while another program locks
+  the database. Some used to be lost after a few seconds.
+- On Windows, large models no longer fill the GPU until it slows down many
+  times over.
+- Qwen3-VL and Nemotron image embeddings no longer need several times the
+  usual memory when large and very small images are processed together.
+  Such batches are also up to four times faster.
+- `dots_ocr` loads again. It needs FlashAttention 2, which Panoptikon does
+  not install.
+- Video processing works with ffmpeg 9, and animated image previews with
+  ffmpeg versions older than 5.1.
+- On NixOS, a model killed for using too much memory no longer takes the
+  whole service down.
+
+### Known limits
+
+- A prediction that never returns blocks its job until you cancel the job.
+  The log warns after 8 minutes.
+- Loading Qwen3-VL 8B on an NVIDIA card older than the RTX 30 series takes
+  about 31 GB of system RAM.
+- If `data/inferio` belongs to another user, such as root, what was learned
+  about batch sizes is not saved. The log warns.
+- Behind a proxy that cuts the connection instead of answering 413, a file
+  that is too large for the proxy fails again in every run.
+- On nearly full GPUs, docTR with very large pages, and the first batch of a
+  model on an AMD card, can run out of memory. The batch is then repeated in
+  smaller parts.
+- On an AMD card under WSL, Panoptikon cannot see how much memory is free. The
+  log says so at the start.
+
 ## [v0.1.10] - 2026-09-28
 
 ### Changed

@@ -137,14 +137,34 @@ impl Supervisor {
 
     pub async fn set_state(&self, app: &AppHandle, state: LifecycleState) {
         *self.state.write().await = state.clone();
+        if app
+            .try_state::<crate::RuntimeState>()
+            .is_some_and(|runtime| !runtime.shutdown.ui_reachable())
+        {
+            // The main thread is parked in `RunEvent::Exit`: the tray setters
+            // and window getters below would wait on it forever.
+            return;
+        }
         crate::update_tray(app, &state).await;
         let _ = app.emit("desktop-state", &state);
         crate::refresh_launch_window(app).await;
     }
 
     pub async fn start(app: AppHandle) -> anyhow::Result<()> {
+        Self::start_with_setup(app, None).await
+    }
+
+    pub async fn restart_for_setup(app: AppHandle, accelerator: &str) -> anyhow::Result<()> {
+        Self::stop(&app, true).await?;
+        Self::start_with_setup(app, Some(accelerator)).await
+    }
+
+    async fn start_with_setup(app: AppHandle, accelerator: Option<&str>) -> anyhow::Result<()> {
         let supervisor = app.state::<Arc<Supervisor>>().inner().clone();
         let enabled = supervisor.settings.lock().await.typed.local_server.enabled;
+        if accelerator.is_some() && (!enabled || supervisor.child.lock().await.is_some()) {
+            bail!("Server state changed before setup could start");
+        }
         if !enabled {
             supervisor
                 .set_state(&app, LifecycleState::LocalServerDisabled)
@@ -184,7 +204,7 @@ impl Supervisor {
         supervisor.intentional_stop.store(false, Ordering::Release);
         supervisor.set_state(&app, LifecycleState::Starting).await;
         let generation = supervisor.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let args = sidecar_arguments(&supervisor.paths, supervisor.server_config);
+        let args = sidecar_arguments(&supervisor.paths, supervisor.server_config, accelerator);
         // The Server and everything it goes on to spawn — uv, the managed
         // venv, inferio workers, ffmpeg, the file-open launchers — get a host
         // environment. Desktop is the only process that ever sees the AppImage
@@ -270,9 +290,12 @@ impl Supervisor {
                 }
             }
         });
+        let explicit_setup = accelerator.is_some();
         let ready_app = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = wait_for_readiness(&ready_app, generation, port).await {
+            if let Err(error) =
+                wait_for_readiness(&ready_app, generation, port, explicit_setup).await
+            {
                 let supervisor = ready_app.state::<Arc<Supervisor>>().inner().clone();
                 if supervisor.generation.load(Ordering::Acquire) == generation {
                     if matches!(*supervisor.state.read().await, LifecycleState::Restarting) {
@@ -404,11 +427,12 @@ async fn handle_exit(app: AppHandle, generation: u64, code: Option<i32>) {
             Some(running) if running.generation == generation => {}
             _ => return,
         }
+        // Recorded before the slot is cleared, which `stop` reads as "gone".
+        supervisor
+            .record(format!("Server sidecar exited code={code:?}"))
+            .await;
         child.take().unwrap().started.elapsed()
     };
-    supervisor
-        .record(format!("Server sidecar exited code={code:?}"))
-        .await;
     if supervisor.intentional_stop.load(Ordering::Acquire) {
         return;
     }
@@ -458,28 +482,49 @@ fn effective_port(paths: &DesktopPaths, server_config: &str, fallback: u16) -> a
     )
 }
 
-pub fn sidecar_arguments(paths: &DesktopPaths, server_config: &str) -> Vec<OsString> {
-    vec![
+pub fn sidecar_arguments(
+    paths: &DesktopPaths,
+    server_config: &str,
+    accelerator: Option<&str>,
+) -> Vec<OsString> {
+    let mut args = vec![
         OsString::from("--root"),
         paths.server_root.as_os_str().to_owned(),
         OsString::from("--config"),
         OsString::from(server_config),
         OsString::from("--disable-update-check"),
         OsString::from("--desktop-managed"),
-    ]
+    ];
+    if let Some(selected) = accelerator {
+        args.push("--desktop-setup-accelerator".into());
+        args.push(selected.into());
+    }
+    args
 }
 
-async fn wait_for_readiness(app: &AppHandle, generation: u64, port: u16) -> anyhow::Result<()> {
+async fn wait_for_readiness(
+    app: &AppHandle,
+    generation: u64,
+    port: u16,
+    explicit_setup: bool,
+) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()?;
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let started = Instant::now();
     let gateway = format!("http://127.0.0.1:{port}/api/client-config");
     let ui = format!("http://127.0.0.1:{port}/search");
     let mut delay = Duration::from_millis(150);
     let mut gateway_seen = false;
     loop {
-        if Instant::now() >= deadline {
+        // The Server binds only after setup, so an automatic first-run setup
+        // reported in its output gets the explicit setup's deadline too.
+        let setup = explicit_setup
+            || app
+                .state::<crate::RuntimeState>()
+                .automated_setup_seen
+                .load(Ordering::Acquire);
+        if started.elapsed() >= readiness_deadline(setup) {
             bail!("Server readiness timed out on port {port}");
         }
         let child_is_running = app
@@ -534,6 +579,12 @@ async fn wait_for_readiness(app: &AppHandle, generation: u64, port: u16) -> anyh
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(2));
     }
+}
+
+/// How long a start may take to serve the UI: an hour once Python setup runs
+/// (it downloads several GB before the Server binds), else three minutes.
+fn readiness_deadline(setup: bool) -> Duration {
+    Duration::from_secs(if setup { 3600 } else { 180 })
 }
 
 fn client_config_is_desktop_managed(value: &serde_json::Value) -> bool {
@@ -621,10 +672,28 @@ mod tests {
             "C:/Données utilisateur".into(),
             "C:/logs".into(),
         );
-        let args = sidecar_arguments(&paths, "config/server/desktop-dev.toml");
+        let config = "config/server/desktop-dev.toml";
+        let args = sidecar_arguments(&paths, config, None);
+        let setup = sidecar_arguments(&paths, config, Some("auto"));
+        assert_eq!(&setup[..6], &args);
+        assert_eq!(
+            &setup[6..],
+            &[
+                OsString::from("--desktop-setup-accelerator"),
+                OsString::from("auto")
+            ]
+        );
         assert_eq!(args[1], paths.server_root.as_os_str());
         assert_eq!(args[3], OsString::from("config/server/desktop-dev.toml"));
         assert_eq!(args[5], OsString::from("--desktop-managed"));
+    }
+
+    /// A first-run automatic setup downloads several GB before the Server
+    /// binds; three minutes declared such a start failed while it worked.
+    #[test]
+    fn a_start_running_setup_gets_the_setup_deadline() {
+        assert_eq!(readiness_deadline(false), Duration::from_secs(180));
+        assert_eq!(readiness_deadline(true), Duration::from_secs(3600));
     }
 
     /// PDFium uses Tauri's signed Frameworks location on macOS and its

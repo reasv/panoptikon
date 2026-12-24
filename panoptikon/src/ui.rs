@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::config::{Settings, UiBuildPolicy};
-use crate::process_tree::{JobGuard, detach_from_console, die_with_parent};
+use crate::process_tree::{JobGuard, detach_from_console, die_with_parent, spawn_supervised_tokio};
 
 /// Restart backoff for unexpected exits and failed install/build steps:
 /// 1s doubling to 30s, reset once a start stays up for [`STABLE_UPTIME`].
@@ -394,8 +394,9 @@ async fn run_logged(
         .kill_on_drop(true);
     detach_from_console(&mut command);
     die_with_parent(&mut command);
-    let mut child = command
-        .spawn()
+    // Forked from the permanent spawner thread, not a runtime thread.
+    let mut child = spawn_supervised_tokio(command)
+        .await
         .with_context(|| format!("failed to spawn {what}"))?;
     let job_guard = JobGuard::assign_tokio(&child);
     let stdout = child.stdout.take().expect("stdout is piped");
@@ -828,11 +829,7 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&venv_node, "#!/bin/sh\necho v0.0.0-test\n").unwrap();
-            let mut perms = std::fs::metadata(&venv_node).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&venv_node, perms).unwrap();
+            crate::test_utils::write_executable(&venv_node, "#!/bin/sh\necho v0.0.0-test\n");
             assert_eq!(resolve_node(None, base.path()), venv_node);
         }
 

@@ -110,18 +110,14 @@ fn is_runnable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
-    {
+    let runnable = {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
-    }
+    };
     #[cfg(not(unix))]
-    {
-        true
-    }
+    let runnable = true;
+    meta.is_file() && runnable
 }
 
 /// True if `path` spawns and exits successfully with `args` (rejects stub-ld ELFs).
@@ -303,7 +299,7 @@ pub fn find_html_renderer() -> Option<PathBuf> {
         if let Some(home) = env::var_os("HOME") {
             roots.push(PathBuf::from(home).join("Applications"));
         }
-        return first_runnable_under(
+        first_runnable_under(
             &roots,
             &[
                 "Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -319,7 +315,7 @@ pub fn find_html_renderer() -> Option<PathBuf> {
                 "Microsoft Edge Dev.app/Contents/MacOS/Microsoft Edge Dev",
                 "Microsoft Edge Canary.app/Contents/MacOS/Microsoft Edge Canary",
             ],
-        );
+        )
     }
     #[cfg(windows)]
     {

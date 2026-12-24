@@ -1,3 +1,4 @@
+use std::io::{Read, Seek};
 use std::path::PathBuf;
 
 use image::AnimationDecoder;
@@ -11,7 +12,7 @@ use crate::db::index_writer::{IndexDbWriterMessage, call_index_db_writer};
 use crate::db::open_index_db_read_no_user_data;
 use crate::db::storage::{StoredImage, get_frames_bytes};
 use crate::inferio_client::{InferenceFile, InferenceInput};
-use crate::jobs::extraction::{ApiResult, JobInputData, ModelMetadata};
+use crate::jobs::extraction::{ApiResult, ItemBudget, JobInputData, ModelMetadata};
 use crate::jobs::files::FRAME_PROCESS_VERSION;
 use crate::media_tools::stderr_tail;
 use crate::visual_tiers::GENERATED_STILL_FORMAT;
@@ -25,10 +26,10 @@ use crate::visual_tiers::GENERATED_STILL_FORMAT;
 /// the models end up seeing (docs/display-dimensions-design.md §5): the
 /// slicer orients what it decodes before cutting, and a whole-file send keeps
 /// its EXIF for inferio's loader to apply.
-pub(super) struct BaseFrame {
-    pub bytes: Vec<u8>,
-    pub width: Option<i64>,
-    pub height: Option<i64>,
+struct BaseFrame {
+    bytes: Vec<u8>,
+    width: Option<i64>,
+    height: Option<i64>,
 }
 
 impl BaseFrame {
@@ -37,14 +38,6 @@ impl BaseFrame {
             bytes,
             width: None,
             height: None,
-        }
-    }
-
-    fn sized(bytes: Vec<u8>, (width, height): (u32, u32)) -> Self {
-        Self {
-            bytes,
-            width: Some(i64::from(width)),
-            height: Some(i64::from(height)),
         }
     }
 }
@@ -66,6 +59,7 @@ pub(super) async fn build_image_frames_inputs(
     item: &JobInputData,
     model: &ModelMetadata,
     detect_outros: bool,
+    budget: &mut ItemBudget<'_>,
 ) -> ApiResult<Vec<InferenceInput>> {
     let opts = &model.input_handler_opts;
     let max_frames = opts.get("max_frames").and_then(Value::as_i64).unwrap_or(4) as usize;
@@ -86,29 +80,19 @@ pub(super) async fn build_image_frames_inputs(
         None
     };
 
-    let frames = load_base_frames(index_db, item, detect_outros).await?;
-    if frames.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut sliced: Vec<Vec<u8>> = Vec::new();
-    for frame in frames {
-        let (width, height) = match (frame.width, frame.height) {
-            (Some(width), Some(height)) => (Some(width), Some(height)),
-            _ => (item.width, item.height),
-        };
-        sliced.extend(slice_target_size(
-            vec![frame.bytes],
-            width,
-            height,
-            slice_settings.as_ref(),
-        )?);
-    }
+    let sliced = load_frames(
+        index_db,
+        item,
+        detect_outros,
+        slice_settings.as_ref(),
+        budget,
+    )
+    .await?;
     let mut outputs = Vec::new();
     for frame in sliced.into_iter().take(max_frames) {
         outputs.push(InferenceInput::new(
             json!({}),
-            Some(InferenceFile::Bytes(frame)),
+            Some(InferenceFile::Bytes(frame.into())),
         ));
     }
     Ok(outputs)
@@ -116,11 +100,13 @@ pub(super) async fn build_image_frames_inputs(
 
 /// `detect_outros` gates the outro clamp on video frame sampling; see
 /// [`build_image_frames_inputs`].
-pub(super) async fn load_base_frames(
+pub(super) async fn load_frames(
     index_db: &str,
     item: &JobInputData,
     detect_outros: bool,
-) -> ApiResult<Vec<BaseFrame>> {
+    settings: Option<&ImageSliceSettings>,
+    budget: &mut ItemBudget<'_>,
+) -> ApiResult<Vec<Vec<u8>>> {
     // Mirrors the Python image_loader guard: absurdly small images are
     // skipped outright (placeholder written) for every media type.
     if let (Some(width), Some(height)) = (item.width, item.height)
@@ -135,23 +121,124 @@ pub(super) async fn load_base_frames(
         );
         return Ok(Vec::new());
     }
+    if item.item_type.starts_with("image") && !item.item_type.starts_with("image/gif") {
+        return load_still(&item.path, settings, budget).await;
+    }
+    let frames = load_base_frames(index_db, item, detect_outros).await?;
+    let mut sliced = Vec::new();
+    for frame in frames {
+        let (width, height) = match (frame.width, frame.height) {
+            (Some(width), Some(height)) => (Some(width), Some(height)),
+            _ => (item.width, item.height),
+        };
+        sliced.extend(slice_plan(width, height, settings).apply(frame.bytes)?);
+    }
+    Ok(sliced)
+}
+
+enum ReadImage {
+    Ready(Vec<Vec<u8>>, tokio::sync::OwnedSemaphorePermit),
+    Retry(std::fs::File),
+}
+
+/// Whole-file sends can share the budget. A slice needs the raster, crop,
+/// encoder scratch and prior outputs together, so admit just one at a time.
+async fn load_still(
+    path: &str,
+    settings: Option<&ImageSliceSettings>,
+    budget: &mut ItemBudget<'_>,
+) -> ApiResult<Vec<Vec<u8>>> {
+    let source = path.to_owned();
+    let (mut file, length) = crate::heap::spawn_blocking(move || -> std::io::Result<_> {
+        let file = std::fs::File::open(source)?;
+        let length = file.metadata()?.len();
+        Ok((file, length))
+    })
+    .await
+    .map_err(|_| ApiError::internal("Image open task failed"))?
+    .map_err(|err| {
+        tracing::error!(error = %err, path, "failed to open image");
+        ApiError::internal("Failed to read image")
+    })?;
+    let mut wanted = u32::try_from(length.div_ceil(1024))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    loop {
+        let permit = budget.acquire(wanted).await?;
+        if budget.abort.is_set() {
+            return Ok(Vec::new());
+        }
+        let path = path.to_owned();
+        let settings = settings.cloned();
+        let capacity = budget.capacity;
+        // The blocking task owns the permit even if its caller is cancelled.
+        let read = crate::heap::spawn_blocking(move || {
+            read_still(file, length, &path, settings.as_ref(), capacity, permit)
+        })
+        .await
+        .map_err(|_| ApiError::internal("Image preparation task failed"))??;
+        match read {
+            ReadImage::Ready(frames, permit) => {
+                budget.still = Some(permit);
+                return Ok(frames);
+            }
+            ReadImage::Retry(source) => {
+                file = source;
+                wanted = capacity;
+            }
+        }
+    }
+}
+
+fn read_still(
+    mut file: std::fs::File,
+    length: u64,
+    path: &str,
+    settings: Option<&ImageSliceSettings>,
+    capacity: u32,
+    mut permit: tokio::sync::OwnedSemaphorePermit,
+) -> ApiResult<ReadImage> {
+    // Read the same open file we sized. A growing or truncated
+    // file is transient, never a verdict on a truncated header.
+    let limit = length.saturating_add(1);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map_err(|_| ApiError::internal("Could not allocate image buffer"))?;
+    (&mut file)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| ApiError::internal(format!("Failed to read image: {err}")))?;
+    if bytes.len() as u64 != length {
+        return Err(ApiError::internal("Image changed size during the read"));
+    }
+    // Decide from the display dimensions of these bytes. Indexed
+    // dimensions may be stale even when the file size is unchanged.
+    let (w, h) = ensure_image_readable(&bytes, path)?;
+    let plan = slice_plan(Some(w.into()), Some(h.into()), settings);
+    let extra = capacity - permit.num_permits() as u32;
+    if !matches!(plan, SlicePlan::Whole) && extra > 0 {
+        // Never queue an upgrade behind another loader holding
+        // bytes. Discard the source and retry once with a full claim.
+        let Ok(more) = permit.semaphore().clone().try_acquire_many_owned(extra) else {
+            drop(bytes);
+            drop(permit);
+            file.rewind()
+                .map_err(|_| ApiError::internal("Failed to rewind image"))?;
+            return Ok(ReadImage::Retry(file));
+        };
+        permit.merge(more);
+    }
+    Ok(ReadImage::Ready(plan.apply(bytes)?, permit))
+}
+
+async fn load_base_frames(
+    index_db: &str,
+    item: &JobInputData,
+    detect_outros: bool,
+) -> ApiResult<Vec<BaseFrame>> {
     if item.item_type.starts_with("image/gif") {
         return gif_to_frames(&item.path);
-    }
-    if item.item_type.starts_with("image") {
-        let buffer = tokio::fs::read(&item.path).await.map_err(|err| {
-            tracing::error!(error = %err, path = %item.path, "failed to read image");
-            ApiError::internal("Failed to read image")
-        })?;
-        // The header's own dimensions, not the item's — read from the same
-        // bytes the models will see, so a file that changed on disk after
-        // indexing can never be sliced against a stale shape. Display
-        // dimensions, like everything downstream: the slicer orients this
-        // buffer before cutting, and when no slicing happens the bytes go out
-        // whole with their EXIF intact, which inferio's loader applies
-        // (docs/display-dimensions-design.md §5).
-        let dimensions = ensure_image_readable(&buffer, &item.path)?;
-        return Ok(vec![BaseFrame::sized(buffer, dimensions)]);
     }
     if item.item_type.starts_with("video") {
         let mut conn = open_index_db_read_no_user_data(index_db).await?;
@@ -176,7 +263,7 @@ pub(super) async fn load_base_frames(
             } else {
                 None
             };
-            let extracted = tokio::task::spawn_blocking({
+            let extracted = crate::heap::spawn_blocking({
                 let path = item.path.clone();
                 move || extract_video_frames(&path, 4, duration, content_end_ms)
             })
@@ -286,7 +373,7 @@ fn classify_image_error(err: image::ImageError, context: String) -> ApiError {
 }
 
 #[derive(Debug, Clone)]
-struct ImageSliceSettings {
+pub(super) struct ImageSliceSettings {
     mode: String,
     ratio_larger: f64,
     ratio_smaller: f64,
@@ -340,43 +427,44 @@ impl ImageSliceSettings {
     }
 }
 
-fn slice_target_size(
-    input_images: Vec<Vec<u8>>,
+enum SlicePlan {
+    Whole,
+    Strips(usize),
+    Grid(usize, usize),
+}
+
+impl SlicePlan {
+    fn apply(self, image: Vec<u8>) -> ApiResult<Vec<Vec<u8>>> {
+        match self {
+            Self::Whole => Ok(vec![image]),
+            Self::Strips(count) => slice_image(image, count),
+            Self::Grid(rows, cols) => slice_image_grid(image, rows, cols),
+        }
+    }
+}
+
+fn slice_plan(
     width: Option<i64>,
     height: Option<i64>,
     settings: Option<&ImageSliceSettings>,
-) -> ApiResult<Vec<Vec<u8>>> {
+) -> SlicePlan {
     let (Some(width), Some(height), Some(settings)) = (width, height, settings) else {
-        return Ok(input_images);
+        return SlicePlan::Whole;
     };
     let width = width as f64;
     let height = height as f64;
     match settings.mode.as_str() {
-        "aspect-ratio" => {
-            if width.max(height) <= settings.minimum_size
-                || !is_excessive_ratio(width, height, settings)
-            {
-                return Ok(input_images);
-            }
-            let slices = calculate_slices_needed(width, height, settings);
-            let mut output = Vec::new();
-            for image in input_images {
-                output.extend(slice_image(&image, slices)?);
-            }
-            Ok(output)
+        "aspect-ratio"
+            if width.max(height) > settings.minimum_size
+                && is_excessive_ratio(width, height, settings) =>
+        {
+            SlicePlan::Strips(calculate_slices_needed(width, height, settings))
         }
-        "pixels" => {
-            if width.max(height) <= settings.pixel_max_size {
-                return Ok(input_images);
-            }
+        "pixels" if width.max(height) > settings.pixel_max_size => {
             let (rows, cols) = grid_for_pixels(width, height, settings);
-            let mut output = Vec::new();
-            for image in input_images {
-                output.extend(slice_image_grid(&image, rows, cols)?);
-            }
-            Ok(output)
+            SlicePlan::Grid(rows, cols)
         }
-        _ => Ok(input_images),
+        _ => SlicePlan::Whole,
     }
 }
 
@@ -406,9 +494,10 @@ fn calculate_slices_needed(width: f64, height: f64, settings: &ImageSliceSetting
     ((image_ratio / target_ratio).ceil() as usize).max(1)
 }
 
-fn slice_image(image_bytes: &[u8], num_slices: usize) -> ApiResult<Vec<Vec<u8>>> {
-    let format = slice_output_format(image_bytes);
-    let image = load_dynamic_image(image_bytes)?;
+fn slice_image(image_bytes: Vec<u8>, num_slices: usize) -> ApiResult<Vec<Vec<u8>>> {
+    let format = slice_output_format(&image_bytes);
+    let image = load_dynamic_image(&image_bytes)?;
+    drop(image_bytes);
     let (width, height) = image.dimensions();
     let mut output = Vec::new();
     if width >= height {
@@ -473,9 +562,10 @@ fn grid_for_pixels(width: f64, height: f64, settings: &ImageSliceSettings) -> (u
     (rows, cols)
 }
 
-fn slice_image_grid(image_bytes: &[u8], rows: usize, cols: usize) -> ApiResult<Vec<Vec<u8>>> {
-    let format = slice_output_format(image_bytes);
-    let image = load_dynamic_image(image_bytes)?;
+fn slice_image_grid(image_bytes: Vec<u8>, rows: usize, cols: usize) -> ApiResult<Vec<Vec<u8>>> {
+    let format = slice_output_format(&image_bytes);
+    let image = load_dynamic_image(&image_bytes)?;
+    drop(image_bytes);
     let (width, height) = image.dimensions();
     let tile_w = width as f64 / cols as f64;
     let tile_h = height as f64 / rows as f64;
@@ -652,7 +742,7 @@ fn extract_video_frames_into(
     args.push(path.into());
     args.push("-vf".into());
     args.push(format!("fps=1/{interval}").into());
-    args.push("-vsync".into());
+    args.push("-fps_mode".into());
     args.push("vfr".into());
     args.push(output_pattern.clone().into());
     // The retry wrapper, not a bare spawn: the decode clamp above is an
@@ -720,7 +810,7 @@ fn temp_dir_path() -> PathBuf {
 /// pdfium read the file itself.
 async fn render_pdf_frames(path: &str) -> ApiResult<Vec<BaseFrame>> {
     let owned = path.to_string();
-    let pages = tokio::task::spawn_blocking(move || {
+    let pages = crate::heap::spawn_blocking(move || {
         crate::jobs::files::render_pdf_pages(std::path::Path::new(&owned))
     })
     .await
@@ -755,7 +845,7 @@ async fn render_pdf_frames(path: &str) -> ApiResult<Vec<BaseFrame>> {
 /// gateway's own I/O around the render stays transient.
 async fn render_html_frames(path: &str) -> ApiResult<Vec<BaseFrame>> {
     let owned = path.to_string();
-    let shot = tokio::task::spawn_blocking(move || {
+    let shot = crate::heap::spawn_blocking(move || {
         crate::jobs::files::render_html_screenshot_classified(std::path::Path::new(&owned))
     })
     .await
@@ -786,6 +876,55 @@ async fn render_html_frames(path: &str) -> ApiResult<Vec<BaseFrame>> {
 mod tests {
     use super::*;
     use crate::jobs::files::{corner_is_card, jpeg_with_exif_orientation, write_clip};
+
+    #[test]
+    fn still_image_contended_slicing_releases_the_partial_claim_before_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.png");
+        image::DynamicImage::new_rgba8(100, 10).save(&path).unwrap();
+        let length = path.metadata().unwrap().len();
+        assert!(length < 1024);
+        let settings = ImageSliceSettings::from_value(&json!({"minimum_size": 32})).unwrap();
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let other = slots.try_acquire().unwrap();
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let ReadImage::Retry(file) =
+            read_still(file, length, "wide.png", Some(&settings), 2, permit).unwrap()
+        else {
+            panic!("cannot slice with only a partial reservation")
+        };
+        assert_eq!(slots.available_permits(), 1);
+        drop(other);
+        let all = slots.clone().try_acquire_many_owned(2).unwrap();
+        let ReadImage::Ready(parts, permit) =
+            read_still(file, length, "wide.png", Some(&settings), 2, all).unwrap()
+        else {
+            panic!("a full claim cannot need a third read")
+        };
+        assert_eq!(permit.num_permits(), 2);
+        assert_eq!(parts.len(), 4);
+        for bytes in parts {
+            assert_eq!(ensure_image_readable(&bytes, "part.png").unwrap(), (25, 10));
+        }
+    }
+
+    #[test]
+    fn still_image_size_change_is_transient_and_releases_the_charge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changed.png");
+        std::fs::write(&path, b"bad").unwrap();
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        for length in [2, 4] {
+            let permit = slots.clone().try_acquire_owned().unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let Err(error) = read_still(file, length, "changed.png", None, 1, permit) else {
+                panic!("a changed file must fail")
+            };
+            assert_eq!(error.persisted_class(), None);
+            assert_eq!(slots.available_permits(), 1);
+        }
+    }
 
     /// The extraction side has its own ffmpeg invocation, so the scan side's
     /// clamp test proves nothing about it. Both values of the gate are here:

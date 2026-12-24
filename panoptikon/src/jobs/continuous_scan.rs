@@ -123,7 +123,7 @@ impl Worker for ContinuousWorker {
         // the full-scan dedup: spurious watcher events and re-dispatched paths
         // cost one stat and one point query instead of a full re-process.
         let stat_path = path.clone();
-        let stat = tokio::task::spawn_blocking(move || get_last_modified_time_and_size(&stat_path))
+        let stat = crate::heap::spawn_blocking(move || get_last_modified_time_and_size(&stat_path))
             .await
             .ok()
             .and_then(|res| res.ok());
@@ -187,7 +187,7 @@ impl Worker for ContinuousWorker {
         }
 
         let work_path = path.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::heap::spawn_blocking(move || {
             process_file(work_path, filescan_filter, detect_outros, formats, &timers)
         })
         .await
@@ -590,7 +590,9 @@ impl ContinuousScanState {
         // now, and this is the only place a long-lived watching session ever
         // re-probes. Cheap — one indexed query returning nothing — when the
         // ledger has no blocked rows, which is the normal case.
-        if let Err(err) = crate::jobs::files::heal_blocked_scan_errors(&self.index_db).await {
+        if let Err(err) =
+            crate::jobs::files::heal_blocked_scan_errors(&self.index_db, Arc::default()).await
+        {
             tracing::warn!(error = ?err, "failed to re-probe blocked scan failures");
         }
 
@@ -1327,7 +1329,7 @@ impl Actor for ContinuousScanActor {
                 };
                 let filters = poller.filters.clone();
                 let reply = state.actor_ref.clone();
-                tokio::task::spawn_blocking(move || {
+                crate::heap::spawn_blocking(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run_poll_pass(snapshot, &filters)
                     }))
@@ -1403,7 +1405,7 @@ impl Actor for ContinuousScanActor {
                 let reply = state.actor_ref.clone();
                 tokio::spawn(async move {
                     let stat_path = path.clone();
-                    let current = tokio::task::spawn_blocking(move || {
+                    let current = crate::heap::spawn_blocking(move || {
                         get_last_modified_time_and_size(&stat_path)
                     })
                     .await;

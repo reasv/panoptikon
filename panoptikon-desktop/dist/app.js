@@ -280,6 +280,91 @@ function renderSource(id, field) {
   element.textContent = sourceDescription(field);
   element.hidden = !element.textContent;
 }
+function renderGpuMemory(memory) {
+  byId('gpu-memory').hidden = !memory.local_inference;
+  byId('gpu-memory-mode').value = memory.margin ? 'margin' : 'default';
+  const percent = String(memory.margin ? Number((memory.margin.value * 100).toFixed(4)) : 10);
+  byId('gpu-memory-margin').value = percent;
+  byId('gpu-memory-margin').dataset.rendered = percent;
+  renderSource('gpu-memory-source', memory.margin ?? { source: { type: 'toml' } });
+  updateGpuMemory();
+}
+function updateGpuMemory() {
+  const memory = serverConfiguration.performance.gpu_memory;
+  const custom = byId('gpu-memory-mode').value === 'margin';
+  byId('gpu-memory-margin-field').hidden = !custom;
+  const help = custom
+    ? 'Keeps free this percentage of the GPU memory other programs use, with no upper limit. 0 keeps nothing free.'
+    : memory.flat_default
+      ? 'Keeps 1 GiB free on each NVIDIA GPU. When a GPU is full, the NVIDIA driver moves memory to system RAM, and inference becomes several times slower.'
+      : 'Keeps free 10 % of the GPU memory other programs use: at most 1 GiB and at least 3 % of the GPU.';
+  const gpus = memory.custom_gpus === 0 ? ''
+    : memory.custom_gpus === 1 ? ' One GPU has its own margin in the config file, which applies to it instead.'
+      : ` ${memory.custom_gpus} GPUs have their own margin in the config file, which applies to them instead.`;
+  byId('gpu-memory-help').textContent =
+    help + ' Inference in RAM (on the CPU, or on a Mac\'s GPU) always leaves a tenth of RAM free (2 GiB to 16 GiB), whatever the margin.' + gpus;
+}
+function readGpuMargin() {
+  if (byId('gpu-memory-mode').value === 'default') return null;
+  const input = byId('gpu-memory-margin');
+  const loaded = serverConfiguration.performance.gpu_memory.margin;
+  // An unedited field sends the value as loaded, not its rounded display.
+  if (loaded && input.value === input.dataset.rendered) return loaded.value;
+  const percent = input.value.trim() === '' ? Number.NaN : Number(input.value);
+  if (!(percent >= 0 && percent <= 100)) throw new Error('GPU memory margin must be between 0 and 100 %.');
+  return Number((percent / 100).toFixed(6));
+}
+// Label, minimum and maximum of each setting whose empty field means the default.
+const advancedSettings = {
+  max_concurrent_loads: ['Models loading at once', 1, 64],
+  load_failure_cooldown_secs: ['Pause after a failed load', 0, 86400],
+  load_failure_cooldown_max_secs: ['Longest pause', 0, 86400],
+  cap_fraction: ['GPU memory limit', 1, 100],
+  knee_max_bucket_dispersion: ['Noise allowed in speed measurements', 1, 100],
+};
+const percentSettings = ['cap_fraction', 'knee_max_bucket_dispersion'];
+const advancedInput = key => byId(key.replaceAll('_', '-'));
+function renderAdvancedSettings(fields) {
+  for (const key of Object.keys(advancedSettings)) {
+    const field = fields[key];
+    const input = advancedInput(key);
+    input.value = field ? (percentSettings.includes(key) ? Number((field.value * 100).toFixed(4)) : field.value) : '';
+    input.dataset.rendered = input.value;
+    renderSource(`${input.id}-source`, field ?? { source: { type: 'toml' } });
+  }
+  byId('batch-sizing').value = fields.batch_sizing?.value ?? 'balanced';
+  renderSource('batch-sizing-source', fields.batch_sizing ?? { source: { type: 'toml' } });
+}
+function readAdvancedSettings() {
+  const values = {};
+  const loaded = serverConfiguration.performance.advanced.batch_sizing?.value;
+  const sizing = byId('batch-sizing').value || loaded;
+  // Balanced is the default: choosing it removes the key.
+  values.batch_sizing = sizing === 'balanced' && sizing !== loaded ? null : sizing;
+  for (const [key, [label, minimum, maximum]] of Object.entries(advancedSettings)) {
+    const input = advancedInput(key);
+    const share = percentSettings.includes(key);
+    const value = Number(input.value);
+    // An unedited field sends the value as loaded, not its rounded display.
+    if (input.value === input.dataset.rendered && !input.validity.badInput) values[key] = serverConfiguration.performance.advanced[key]?.value ?? null;
+    else if (input.value === '' && !input.validity.badInput) values[key] = null;
+    else if (input.value === '' || value < minimum || value > maximum || !(share || Number.isInteger(value))) throw new Error(`${label} must be between ${minimum} and ${maximum}, or empty.`);
+    else values[key] = share ? Number((value / 100).toFixed(6)) : value;
+  }
+  return values;
+}
+function showSetting(id) {
+  if (id === 'accelerator') {
+    selectTab('server');
+    byId('accelerator').scrollIntoView({ block: 'center' });
+    byId('accelerator-choice').focus();
+    return;
+  }
+  if (id !== 'gpu-memory') return;
+  selectTab('server');
+  byId('gpu-memory').scrollIntoView({ block: 'center' });
+  byId('gpu-memory-mode').focus();
+}
 let lastEditedPort = 'lan-port';
 function validatePortConflict(changedPort = lastEditedPort) {
   lastEditedPort = changedPort || lastEditedPort;
@@ -331,6 +416,19 @@ function updateLanVisibility() {
 }
 function renderServerConfiguration(configuration) {
   serverConfiguration = configuration;
+  byId('accelerator').hidden = !configuration.managed_python;
+  const choice = byId('accelerator-choice');
+  for (const option of choice.options) {
+    option.disabled = !configuration.accelerator_choices.includes(option.value);
+  }
+  choice.value = configuration.accelerator.value;
+  const source = configuration.accelerator.source;
+  byId('accelerator-source').hidden = source.type !== 'environment';
+  byId('accelerator-source').textContent = source.type === 'environment'
+    ? `Uses ${source.variable}. Setup preserves this reference and edits .env unless the launch environment controls it.`
+    : '';
+  byId('gfx-row').hidden = !configuration.accelerator_choices.includes('rocm');
+  byId('gfx-override').value = configuration.gfx_override;
   byId('local-port').value = configuration.local_port.value;
   renderSource('local-port-source', configuration.local_port);
   byId('prewarm-enabled').checked = configuration.performance.prewarm_enabled.value;
@@ -343,6 +441,8 @@ function renderServerConfiguration(configuration) {
   renderSource('intermediate-budget-source', configuration.performance.intermediate_data_budget_mb);
   byId('embedding-cache-size').value = configuration.performance.embedding_cache_size.value;
   renderSource('embedding-cache-source', configuration.performance.embedding_cache_size);
+  renderGpuMemory(configuration.performance.gpu_memory);
+  renderAdvancedSettings(configuration.performance.advanced);
   byId('search-cache-size').value = configuration.search_cache.size_mb.value;
   renderSource('search-cache-size-source', configuration.search_cache.size_mb);
   byId('search-cache-enabled').checked = configuration.search_cache.policy_enabled;
@@ -405,6 +505,8 @@ function readServerConfiguration() {
       loader_concurrency: positiveInteger('loader-concurrency', 'Concurrent file loaders', 1, 256),
       intermediate_data_budget_mb: positiveInteger('intermediate-budget', 'Intermediate-data memory', 64, 1048576),
       embedding_cache_size: positiveInteger('embedding-cache-size', 'Embedding cache size', 0, 65536),
+      gpu_margin: readGpuMargin(),
+      advanced: readAdvancedSettings(),
     },
     search_cache_enabled: byId('search-cache-enabled').checked,
   };
@@ -532,12 +634,52 @@ byId('relay-enabled').addEventListener('change', async (event) => {
 });
 for (const section of [byId('network-settings'), byId('performance-settings')]) section.addEventListener('input', () => { serverConfigurationDirty = true; byId('server-configuration-status').textContent = ''; });
 byId('lan-enabled').addEventListener('change', updateLanVisibility);
+byId('gpu-memory-mode').addEventListener('change', updateGpuMemory);
 byId('lan-all-databases').addEventListener('change', updateLanDefaultOptions);
 byId('local-port').addEventListener('input', () => validatePortConflict('local-port'));
 byId('lan-port').addEventListener('input', () => validatePortConflict('lan-port'));
 byId('lan-enabled').addEventListener('change', () => validatePortConflict('lan-port'));
+function acceleratorEdited() {
+  return serverConfiguration && serverConfiguration.managed_python && (
+    byId('accelerator-choice').value !== serverConfiguration.accelerator.value ||
+    byId('gfx-override').value !== serverConfiguration.gfx_override
+  );
+}
+byId('run-accelerator').addEventListener('click', async () => {
+  const button = byId('run-accelerator');
+  const status = byId('accelerator-status');
+  if (serverConfigurationDirty) {
+    status.textContent = 'Save your other Server changes before running setup.';
+    return;
+  }
+  const accelerator = byId('accelerator-choice').value;
+  const gfxOverride = byId('gfx-override').value.trim();
+  if (!serverConfiguration.accelerator_choices.includes(accelerator)) {
+    status.textContent = 'Select a build available on this computer.';
+    return;
+  }
+  if (gfxOverride && gfxOverride !== serverConfiguration.gfx_override && !['rocm', 'auto'].includes(accelerator)) {
+    status.textContent = 'Select ROCm or Auto to set a new GPU override.';
+    return;
+  }
+  const warning = gfxOverride
+    ? ' HSA_OVERRIDE_GFX_VERSION will be set. An incompatible GPU target can crash workers or give incorrect results.'
+    : '';
+  if (!confirm(`Restart the Server and run ${accelerator} setup? This interrupts active jobs and may download several GB.${warning}`)) return;
+  try {
+    button.disabled = true;
+    status.textContent = 'Restarting the local Server…';
+    const saved = await invoke('setup_accelerator', { revision: serverConfiguration.revision, accelerator, gfxOverride });
+    renderServerConfiguration(saved);
+    status.textContent = 'Setup requested. Check Server status and logs for the result.';
+  } catch (error) {
+    status.textContent = String(error);
+  } finally { button.disabled = false; }
+});
 byId('save-server-configuration').addEventListener('click', async () => {
   const button = byId('save-server-configuration');
+  // Accelerator setup has its own confirmation. Preserve an unsaved draft.
+  const draft = acceleratorEdited() ? [byId('accelerator-choice').value, byId('gfx-override').value] : null;
   if (!validatePortConflict()) {
     byId(lastEditedPort).focus();
     return;
@@ -546,7 +688,10 @@ byId('save-server-configuration').addEventListener('click', async () => {
     button.disabled = true; button.textContent = 'Saving and restarting…';
     const saved = await invoke('set_server_configuration', { configuration: readServerConfiguration() });
     renderServerConfiguration(saved);
-    byId('server-configuration-status').textContent = 'Configuration saved; Server is restarting.';
+    if (draft) [byId('accelerator-choice').value, byId('gfx-override').value] = draft;
+    byId('server-configuration-status').textContent = draft
+      ? 'Server restarting. Accelerator changes still need Save and run setup.'
+      : 'Configuration saved. Server is restarting.';
   } catch (error) { fail(error); }
   finally { button.disabled = !validatePortConflict(); button.textContent = 'Save and restart Server'; }
 });
@@ -608,5 +753,6 @@ byId('clear-share-cache').addEventListener('click', async () => {
 byId('save-file-commands').addEventListener('click', async () => { try { await invoke('set_file_action_commands', { commands: readCommands(byId('file-commands')) }); byId('file-command-status').textContent = 'File-opening settings saved.'; } catch (error) { fail(error); } });
 window.__TAURI__?.event?.listen('desktop-state', refresh);
 window.__TAURI__?.event?.listen('desktop-update-state', (event) => showUpdate(event.payload));
-refresh();
+window.__TAURI__?.event?.listen('desktop-show-setting', (event) => showSetting(event.payload));
+refresh().then(() => showSetting(location.hash.slice(1)));
 setInterval(refresh, 3000);

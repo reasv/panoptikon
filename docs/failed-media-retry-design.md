@@ -330,43 +330,156 @@ Adopted from PR #25 (its best part), reworked onto the ledger:
   item task returns `Err` — a DB outage must not soft-complete as "all
   corrupt media". One short write retry is fine but optional; the writer
   actor already serializes writes.
-- Job completion classifier (pure function, unit-tested):
-  - some successes → normal completion (unchanged);
-  - all attempted failed, all input-side → **complete with warning**
-    ("N items failed on input media"), `data_log` finishes normally;
-  - all attempted failed, any non-input → hard fail with the existing
-    "check the inference server" error, log row left unfinished.
+- When at least one item succeeds, any unresolved failures make the job
+  `partial`. Recorded input verdicts alone still allow completion. If all
+  attempts failed and every failure was input-side, the job completes with
+  a warning. If all attempts failed with at least one unresolved error,
+  it records a systemic failure, finalizes the history row and leaves
+  unfinished work eligible for the next run.
+
+Partial jobs and systemic failures direct users to **Failed
+Files → Job Errors**. The tab reads `job_failures` with its own offset and
+count. It includes an input that ran out of memory on its own and a single
+input that a reverse proxy refused with an untyped 413 (see "Batch
+isolation" below). A transient slot holds back
+the whole item's results until a later run can process it. Recording the
+reason here never puts the file on the skip list.
 - `data_log` gains an `input_errors INTEGER NOT NULL DEFAULT 0` column
   (migration) so job history shows "errors: 12 (9 input)" — per-job audit
   without a join.
 - Every item-failure log line carries `path`, `sha256`, `stage`,
   `error_class` (PR #25's logging improvement, kept).
 
+### The other half: failures with no verdict
+
+Everything above is about failures that *are* a verdict on the media, and the
+rule that only those may be persisted there is unchanged and load-bearing: a row in
+`item_extraction_errors` makes the work query skip an item, so writing one for
+a transient failure would suppress a perfectly good file.
+
+What that leaves behind was measured: a single inference worker death failed a
+whole in-flight window — **1 542 items** — the items were transient failures so
+nothing was recorded anywhere, `/api/jobs/data/failures` answered
+`{"total": 0}`, and the job reported **completed**. The
+user could not tell that a fifth of the work had not happened.
+
+Three changes, none of which touch the ledger's rule:
+
+1. **Allow one whole-item retry per job.** A lost worker response gives no
+   verdict on the media. HTTP 500 with `detail.kind = "worker_died"` lets
+   `run_item_inference` retry that item's prediction once. A worker may
+   already have run it. Prediction is idempotent and only the job writes
+   the final outputs. Each whole-item attempt can span several chunks and
+   bounded HTTP retries. After a worker dies the dispatcher can return
+   unsent requests to the manager for a bounded reload.
+
+   The same whole-item budget covers `request_incomplete` (a truncated
+   upload), `body_budget_exhausted` (no room to read it), and client-side
+   transport failures. The client records how far the request got as
+   `connect`, `send`, `headers` or `body`. A failed connection means nothing
+   was sent. A missing response head leaves delivery uncertain. A lost
+   response body means the server began answering. The client alone can
+   mark a transport failure. `InferenceFailure::warrants_resubmission()`
+   covers all four phases and the three server kinds. An HTTP status
+   alone does not grant another whole-item attempt.
+2. **A per-job failure audit** (`data_job_failures`, `db/job_failures.rs`).
+   One row per item a job attempted, could not finish, and has no verdict for:
+   item, setter, stage, error text, whether its re-queue was spent, and when.
+   **Nothing joins it** — it suppresses nothing, and the item is selected again
+   on the next run exactly as before. Rows are written once at the end of the
+   job (a death fails a window at a time, so a writer round trip each would put
+   the burst on the critical path of the failure the job is recovering from),
+   bounded at 10 000 per job in the *listing* while the counts stay exact, and
+   deleted with the job's `data_jobs` row (job-data deletion, the atomic
+   incomplete-job cleanup), the item or the setter. A record for a job whose
+   row is already gone is not written. Only the newest jobs' rows are kept, at
+   most 100 000 in all: writing a job's rows drops those of the oldest jobs
+   above that. An error has at most 2 000 bytes. The text is a local explanation: it never carries an
+   upstream response body or a request URL.
+3. **Record the job outcome.** `data_log.outcome` records `completed`,
+   `partial`, `failed` or `cancelled`. `data_log.failure_reason` explains
+   an unsuccessful run. A completed run accounted for all selected items,
+   including any recorded input verdicts. Unresolved item errors can make
+   the run partial. A systemic failure, an early failure or an unsuccessful
+   terminal history write fails the job. For older entries with an empty
+   outcome, `db/job_failures.rs::OUTCOME_SQL` derives the status from
+   completion, cancellation and the associated job row.
+
+   On cancellation the runner joins the item tasks, drains that index's
+   output batcher, updates progress and sweeps incomplete jobs before the
+   queue starts another. A final guarded update stamps the cancellation
+   time. A late cancellation preserves an already finished result.
+
+   On a writable local API startup the server checks its private
+   `runtime/active-extraction.json` marker under the exclusive root lock.
+   A match requires the existing index's UUID, job id, start time, an
+   unset outcome and an unfinished job. Recovery marks only that run
+   cancelled and recounts committed files. The last progress time stays
+   because the actual stop time is unknown. The normal pre-job sweep
+   retains responsibility for any atomic rollback. A missing or stale
+   marker, a read-only startup or a crash between the initial database
+   commit and marker publication can leave recovery to that sweep.
+
+A **model that does not load** is tried again: another program may hold the
+GPU for a moment, or a download may break off. The job, at its start, and each
+item send up to four tries, 3, 5 and 9 seconds apart, or as long as the
+**load-failure cooldown** (`detail.kind = "load_cooldown"`, HTTP 503 with
+`Retry-After`) asks for. If the model had loaded for this job and the GPU now
+has no memory for it, each item gets seven tries in about two and a half
+minutes. After the last try, or when the cooldown is longer than 30 seconds
+(64 when memory is missing), as after repeated crashes, the job stops. Its
+reason names the model, retry instant and last error. If every inference
+endpoint stops answering its health checks, each item is sent nine more times,
+10 seconds apart. Then the job stops preparing more items. It reports `partial`
+if any item succeeded and `failed` otherwise. Rerunning the job selects unfinished work.
+
+#### Files that crash the worker
+
+A file that crashes the model on every try kills the worker twice, once in its
+batch and once alone. Requests still queued at that moment did not run: they
+go to the next worker and use up no retry. A batch maximum of 1 runs every
+item alone, so a crash takes no other item with it.
+
+Several such files in a row reach the crash limit
+(docs/batch-calibration-design.md, "Crash loops"), and the job stops. In the
+same order the next job would stop at the same place.
+
+So the job notes each item the worker died on that did not finish, in
+`worker_deaths` (index.db, `db/worker_deaths.rs`): item, setter and the number
+of jobs it happened in. The note survives the removal of the failed job. The
+next job for that model runs the noted items after all others, fewest deaths
+first, and those with two or more one at a time. If it gets through them, it
+forgets those the worker survived. At most 10 000 work rows are kept back. The
+note changes only the order: nothing is skipped, and the item stays selected
+until it succeeds or gets a verdict.
+
+When the cooldown stops the job, an item the worker already died on is listed
+in the job's failures with that death. An item that was not tried is not.
+
+The failures endpoint serves all three: the ledger's verdicts, the per-job
+failures, and the jobs behind them — see "Audit surface" below.
+
 ### Batch isolation and the worker protocol (parity, req 1)
 
 Two layers:
 
-**Layer 1 — per-item typed errors from workers (the precise fix).** The
-inferio predict protocol currently returns exactly one output per input or
-fails the whole roundtrip (`worker.rs:433`). Extend the protocol (we own
-it; explicitly changeable per the port's design constraints): an output slot
-may be an error object
-`{"__error__": {"class": "input"|"transient", "message": ...}}` instead of a
-payload (as implemented; wire format and compatibility rules in
-`docs/inferio-worker-protocol.md`). On the Python side, the natural seam is
-the shared deserialization helper (`inferio/impl/utils.py` — where PIL opens the bytes): catch
-`UnidentifiedImageError`/decode `OSError` per item *before* the batch is
-assembled, exclude the item from the tensor batch, and emit an error slot.
-This fixes batch poisoning at the root — a corrupt item can no longer take
-healthy batch-mates down — and makes PIL-with-truncation-enabled the image
-arbiter, satisfying parity by construction. Worker impls that decode
-somewhere other than the shared helper need a one-time audit; any that
-slip through are covered by layer 2. (Audit outcome: every image impl now
-routes through the shared seam. The audio impls — `clap`, `whisper` — do not:
-they deserialize an npy buffer the *gateway* produced with ffmpeg, so a
-failure there is a gateway-side verdict, not the worker's. `danbooru` and the
-saucenao impls are the mutable-source extractors this design lists as a
-non-goal, and `sentence_transformers` decodes nothing.)
+**Layer 1 — per-input typed errors**
+
+The worker can replace a payload
+with `{"__error__": {"class": "input"|"transient", "message": ...}}`
+(see [Per-item error slots](inferio-worker-protocol.md#per-item-error-slots-predict)).
+The shared deserialization helper in `inferio/impl/utils.py` catches decoder
+errors before building a tensor batch and returns a slot for each failed
+input. The dispatcher can also return transient slots for a window that
+lacks memory after its bounded wait. In that case no worker prediction
+ran, and the file stays eligible for a later job.
+
+When an image cannot be decoded, the other images in the batch can
+still succeed. PIL opens the worker's image inputs with truncated image
+loading enabled. Audio models such as `clap` and `whisper` receive NumPy
+buffers produced by ffmpeg on the gateway, where the media is decoded.
+The mutable-source Danbooru and SauceNAO extractors are outside this
+design.
 
 **Granularity caveat — text-entity models.** For a text-entity model a
 per-item worker verdict is really a verdict on one *data row* (one extracted
@@ -375,7 +488,7 @@ text segment), while both the ledger and the `failed_for` anti-join key on
 worker-reported `input` verdict for such a model would take every one of that
 item's segments out of the work query because a single segment was bad, which
 is not acceptable. So worker-reported input errors for text-entity models
-stay **transient** (counted, retried, never persisted) unless and until the
+stay **transient** (audited and eligible for retry) unless and until the
 ledger gains a nullable `data_id` and the anti-join learns to match on it.
 Item-keyed suppression remains correct for the prepare stage, where the
 failure is the item's media and there are no data rows to key on anyway.
@@ -402,6 +515,34 @@ multi-unit chunk re-submits its units one at a time, once, and a unit that
 still fails alone fails the whole item transiently rather than writing partial
 data (an unclassified failure leaves the item selectable, so it is reprocessed
 in full next run).
+
+Failures eligible for whole-item re-queue skip isolation. After a worker
+death the re-queued items run one input per request, and at most three such
+requests share a batch, so an input that kills the worker again takes at most
+two others with it. HTTP 429, 502
+and ordinary 503 responses use the bounded HTTP backoff and endpoint
+failover. After that, check rate limits, proxy connection limits and
+queue timeouts. A 503 `model_unloaded` identifies an unload or shutdown
+before dispatch. It uses the ordinary 503 backoff. These statuses earn
+no extra per-input isolation or whole-item retry.
+
+A 413 is an answer about the request, not the media: the chunk is halved
+and both halves are sent. A single input still refused is settled by whose
+limit refused it, on a direct request and during isolation alike:
+
+- the inference server's typed `request_too_large` (its own body limit, a
+  property of this deployment) records a `resource` verdict, `skip_after 1`,
+  cleared by a retry directive after the limit is raised;
+- any other 413 is a reverse proxy's body limit, which can change without
+  any local configuration change. It is never a ledger row: the item fails
+  this run with an actionable job failure naming the proxy limit, is not
+  re-queued or resent in the same run, and stays selectable for the next
+  run.
+
+HTTP 504 skips isolation and re-queue. The proxy may have given up while
+the inference server was still processing the original request. Sending
+each input again could duplicate all that work. The item stays eligible
+for a later run and the job records the timeout.
 
 *Partial typed failures.* **All-`input` partials proceed**: an item where only
 some inputs came back as typed slots, *and every one of those slots is class
@@ -438,6 +579,8 @@ Gateway-native prepare stages classify directly (they are the pipeline):
 | worker typed error slot | per-item decode | input | 1 |
 | batch-1 classified OOM (GPU-compat) | resource limit | resource | 1 |
 | single input over the transport frame budget (pre-send) | resource limit | resource | 1 |
+| single input refused with the server's typed 413 | resource limit | resource | 1 |
+| single input refused with an untyped 413 (reverse proxy) | proxy limit | transient (job failure) | — |
 | anything unclassified | — | transient | — |
 
 The frame-budget row (added 2026-08-01, from the CLAP whole-track field
@@ -714,13 +857,24 @@ the arbiter principle intends.
 - **API**: `GET /api/jobs/data/failures` (extraction ledger joined with
   `items`+`files` for path/sha256/mime, filterable by setter, class, stage,
   mime prefix; paginated) and `GET /api/jobs/scan/failures` (scan ledger).
-  Counts endpoint for badges. OpenAPI regen for the UI `.d.ts`.
-- **UI**: a "Failed files" card on the job-management page: table with path,
-  setter, class, stage, error message, attempts, last seen. Not blocking
-  for the core mechanism, but this is the requirement-4 deliverable; logs
-  alone are not "auditable later".
-- **Job history**: `data_log.input_errors` split, shown in the existing job
-  log UI.
+  The extraction response carries **three** lists, each with its
+  own total and all sharing the `limit`/`offset` window: `failures` (the
+  ledger's verdicts, unchanged), `job_failures` (items a job could not finish
+  and has no verdict for, with the same representative-path join), and
+  `failed_jobs` (the `partial`/`failed`/`cancelled` job records, each with a
+  recorded `end_time`, the unexplained-failure count, the segment count and
+  the reason). For recovered crashes the time is the last progress report.
+  Each `job_failures` row carries its Job History identifier as `log_id`
+  when available. `job_id` identifies the underlying `data_jobs` row.
+  `error_class` and `mime_prefix` describe a *verdict*, so a request
+  carrying either answers with the two job-side lists empty and their totals
+  zero rather than with an unfiltered approximation.
+- The Scan page's **Failed Files** card separates **Extraction Failures**,
+  **File Scan Failures** and **Job Errors**. The last tab shows
+  failed runs and the per-item audit. Use the History ID to find the
+  matching run in **Job History**. Correct the reported problem and rerun the job.
+  These audit rows never suppress an item. Use a retry directive when
+  you need to clear a recorded verdict.
 
 ## Requirement mapping
 
@@ -730,7 +884,7 @@ the arbiter principle intends.
 | 2 overhead | no full decode; anti-join on tiny indexed table; ledger writes only on failure; scan map preloaded per folder |
 | 3 recovery | per-item tasks (existing) + batch isolation retry + worker per-item error slots |
 | 4 audit | ledger rows with stage/class/message/timestamps; failures API + UI; `data_log.input_errors`; path+sha256 in every failure log |
-| 5 classes | taxonomy; transient never persisted; ambiguous stages get `skip_after 2` instead of misclassification |
+| 5 classes | transient errors stay out of the skip ledger, ambiguous stages get `skip_after 2` |
 | 6 no rework | active rows excluded from work query / scan walk; blocked no longer retries eternally; ≤2 attempts worst case |
 | 7 targeted retry | data-only retry-directive migrations; targets = SQL predicates over class/stage/mime/blocker/setter |
 | 8 both job types | `item_extraction_errors` + `scan_errors` + `visual_attempts`, one taxonomy and one directive mechanism across all three |

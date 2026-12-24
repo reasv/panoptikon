@@ -1,3 +1,4 @@
+import logging
 from typing import List, Sequence, Tuple, Type, TypeVar, Union
 
 import numpy as np
@@ -6,19 +7,26 @@ from inferio.impl.utils import (
     clear_cache,
     deserialize_array,
     get_device,
+    run_with_oom_retry,
     serialize_array,
 )
 from inferio.model import InferenceModel
 from inferio.inferio_types import PredictionInput
+
+logger = logging.getLogger(__name__)
 
 
 class ClapModel(InferenceModel):
     def __init__(
         self,
         model_name: str,
+        sample_rate: int = 48000,
         init_args: dict = {},
     ):
         self.model_name: str = model_name
+        # Must match `input_spec.opts.sample_rate`: the extractor does not
+        # resample, and raises on a mismatch.
+        self.sample_rate: int = int(sample_rate)
         self.init_args = init_args
         self._model_loaded: bool = False
 
@@ -30,6 +38,9 @@ class ClapModel(InferenceModel):
         if self._model_loaded:
             return
         from transformers import AutoTokenizer, ClapModel, ClapProcessor
+        from inferio.hf_offline import allow_offline_tokenizer_loads
+
+        allow_offline_tokenizer_loads()
 
         self.model = ClapModel.from_pretrained(self.model_name)  # type: ignore
         processor = ClapProcessor.from_pretrained(
@@ -76,36 +87,40 @@ class ClapModel(InferenceModel):
             # Process text inputs if any
             if text_inputs:
                 indices, texts = zip(*text_inputs)
-                tokens = self.tokenizer(
-                    list(texts), padding=True, return_tensors="pt"
-                ).to(self.device)
 
-                text_features = self.model.get_text_features(
-                    **tokens  # type: ignore
-                )
-
-                # Convert text features to list and store them in the results list
-                for i, idx in enumerate(indices):
-                    results[idx] = serialize_array(
-                        text_features[i].cpu().numpy()
+                def embed_texts(chunk: List[str]) -> List[bytes]:
+                    tokens = self.tokenizer(
+                        chunk, padding=True, return_tensors="pt"
+                    ).to(self.device)
+                    features = self.model.get_text_features(
+                        **tokens  # type: ignore
                     )
+                    return [serialize_array(row) for row in features.cpu().numpy()]
+
+                for idx, result in zip(
+                    indices, run_with_oom_retry(embed_texts, texts, logger=logger)
+                ):
+                    results[idx] = result
 
             # Process audio inputs if any
             if audio_inputs:
                 indices, audios = zip(*audio_inputs)
-                processed_audios = self.preprocess(
-                    audios=audios, return_tensors="pt"
-                ).to(self.device)
 
-                audio_features = self.model.get_audio_features(
-                    **processed_audios  # type: ignore
-                )
-
-                # Convert audio features to list and store them in the results list
-                for i, idx in enumerate(indices):
-                    results[idx] = serialize_array(
-                        audio_features[i].cpu().numpy()
+                def embed_audios(chunk: List[np.ndarray]) -> List[bytes]:
+                    processed = self.preprocess(
+                        audios=chunk,
+                        sampling_rate=self.sample_rate,
+                        return_tensors="pt",
+                    ).to(self.device)
+                    features = self.model.get_audio_features(
+                        **processed  # type: ignore
                     )
+                    return [serialize_array(row) for row in features.cpu().numpy()]
+
+                for idx, result in zip(
+                    indices, run_with_oom_retry(embed_audios, audios, logger=logger)
+                ):
+                    results[idx] = result
 
         output = [res for res in results if res is not None]
         assert len(output) == len(

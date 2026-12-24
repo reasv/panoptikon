@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     net::{Ipv4Addr, TcpListener},
+    ops::RangeInclusive,
     path::Path,
 };
 
@@ -36,6 +37,17 @@ pub struct ServerConfigurationView {
     pub performance: PerformanceConfigurationView,
     pub search_cache: SearchCacheConfigurationView,
     pub databases: Vec<String>,
+    /// `[inference_local.python_env] accelerator`, resolved the way the
+    /// Server resolves it (inherited environment first, then `.env`).
+    pub accelerator: ConfigField<String>,
+    pub accelerator_choices: Vec<&'static str>,
+    /// `HSA_OVERRIDE_GFX_VERSION` as Desktop's managed `.env` sets it; empty
+    /// when absent. Never read from the inherited environment.
+    pub gfx_override: String,
+    /// True when the Server manages the Python environment itself: local
+    /// inference enabled, no explicit `python` interpreter, `auto_setup` on.
+    /// Any of those keys that does not resolve reads as unmanaged.
+    pub managed_python: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +84,39 @@ pub struct PerformanceConfigurationView {
     pub loader_concurrency: ConfigField<u64>,
     pub intermediate_data_budget_mb: ConfigField<u64>,
     pub embedding_cache_size: ConfigField<u64>,
+    pub gpu_memory: GpuMemoryView,
+    pub advanced: AdvancedInferenceView,
+}
+
+/// Local-inference keys most people never set. `None` when the key is absent:
+/// the Server's default.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvancedInferenceView {
+    pub max_concurrent_loads: Option<ConfigField<u32>>,
+    pub load_failure_cooldown_secs: Option<ConfigField<u32>>,
+    pub load_failure_cooldown_max_secs: Option<ConfigField<u32>>,
+    pub cap_fraction: Option<ConfigField<f64>>,
+    pub knee_max_bucket_dispersion: Option<ConfigField<f64>>,
+    pub batch_sizing: Option<ConfigField<String>>,
+}
+
+/// `[inference_local.vram] margin`: the memory kept free on each GPU on top of
+/// what other programs use.
+#[derive(Debug, Clone, Serialize)]
+pub struct GpuMemoryView {
+    /// `[inference_local] enabled`; the setting has no effect without it.
+    pub local_inference: bool,
+    /// `None` when the key is absent: the Server's default reserve.
+    pub margin: Option<ConfigField<f64>>,
+    /// The default keeps 1 GiB free on each NVIDIA GPU where the driver spills
+    /// to system RAM (Windows, WSL2: the Server's test); elsewhere 10 % of
+    /// what other programs use, at most 1 GiB and at least 3 % of the GPU; in
+    /// RAM (the CPU device, or a Mac's GPU) a tenth of RAM, 2 GiB to 16 GiB,
+    /// whatever the margin.
+    pub flat_default: bool,
+    /// GPUs with their own `margin` in the file, which the Desktop leaves
+    /// as written.
+    pub custom_gpus: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -101,7 +146,32 @@ pub struct PerformanceConfigurationUpdate {
     pub loader_concurrency: u64,
     pub intermediate_data_budget_mb: u64,
     pub embedding_cache_size: u64,
+    /// `None` removes the key, restoring the default reserve.
+    pub gpu_margin: Option<f64>,
+    pub advanced: AdvancedInferenceUpdate,
 }
+
+/// `None` removes the key, restoring the Server's default.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AdvancedInferenceUpdate {
+    pub max_concurrent_loads: Option<u32>,
+    pub load_failure_cooldown_secs: Option<u32>,
+    pub load_failure_cooldown_max_secs: Option<u32>,
+    pub cap_fraction: Option<f64>,
+    pub knee_max_bucket_dispersion: Option<f64>,
+    pub batch_sizing: Option<String>,
+}
+
+const GPU_MARGIN_PATH: [&str; 3] = ["inference_local", "vram", "margin"];
+const GPU_CAP_PATH: [&str; 3] = ["inference_local", "vram", "cap_fraction"];
+const NOISE_PATH: [&str; 3] = ["inference_local", "vram", "knee_max_bucket_dispersion"];
+const SIZING_PATH: [&str; 3] = ["inference_local", "vram", "batch_sizing"];
+const MAX_LOADS_PATH: [&str; 2] = ["inference_local", "max_concurrent_loads"];
+const COOLDOWN_PATH: [&str; 2] = ["inference_local", "load_failure_cooldown_secs"];
+const COOLDOWN_MAX_PATH: [&str; 2] = ["inference_local", "load_failure_cooldown_max_secs"];
+const ACCELERATOR_PATH: [&str; 3] = ["inference_local", "python_env", "accelerator"];
+const GFX_OVERRIDE_VARIABLE: &str = "HSA_OVERRIDE_GFX_VERSION";
+const ACCELERATORS: [&str; 5] = ["auto", "cpu", "cuda", "rocm", "mps"];
 
 pub fn load(server_root: &Path, config_path: &Path) -> Result<ServerConfigurationView> {
     let source = fs::read_to_string(config_path).with_context(|| {
@@ -128,6 +198,16 @@ pub fn effective_local_port(server_root: &Path, config_path: &Path, fallback: u1
     let value: toml::Value = toml::from_str(&source)?;
     let Some(raw) = lookup(&value, &["server", "port"]) else {
         return Ok(fallback);
+    };
+    Ok(resolve_value(raw, &environment_values(&server_root.join(".env"))?)?.0)
+}
+
+/// `[inference_local] enabled`, which the Server defaults to false. When it
+/// is false, `/api/inference/*` describes another machine.
+pub fn local_inference_enabled(server_root: &Path, config_path: &Path) -> Result<bool> {
+    let value: toml::Value = toml::from_str(&fs::read_to_string(config_path)?)?;
+    let Some(raw) = lookup(&value, &["inference_local", "enabled"]) else {
+        return Ok(false);
     };
     Ok(resolve_value(raw, &environment_values(&server_root.join(".env"))?)?.0)
 }
@@ -226,6 +306,74 @@ pub fn save(
             &mut env_updates,
         )?;
     }
+    let (now, new) = (&current.performance, &update.performance);
+    let env = &mut env_updates;
+    let margin = &now.gpu_memory.margin;
+    set_optional(
+        &mut after,
+        &GPU_MARGIN_PATH,
+        margin,
+        new.gpu_margin,
+        0.0..=1.0,
+        env,
+    )?;
+    let (now, new) = (&now.advanced, &new.advanced);
+    let (loads, cap) = (&now.max_concurrent_loads, &now.cap_fraction);
+    set_optional(
+        &mut after,
+        &MAX_LOADS_PATH,
+        loads,
+        new.max_concurrent_loads,
+        1..=64,
+        env,
+    )?;
+    set_optional(
+        &mut after,
+        &GPU_CAP_PATH,
+        cap,
+        new.cap_fraction,
+        0.01..=1.0,
+        env,
+    )?;
+    set_optional(
+        &mut after,
+        &NOISE_PATH,
+        &now.knee_max_bucket_dispersion,
+        new.knee_max_bucket_dispersion,
+        0.01..=1.0,
+        env,
+    )?;
+    set_or_remove(
+        &mut after,
+        &SIZING_PATH,
+        &now.batch_sizing,
+        new.batch_sizing.clone(),
+        env,
+    )?;
+    let (first, last) = (
+        &now.load_failure_cooldown_secs,
+        &now.load_failure_cooldown_max_secs,
+    );
+    let (new_first, new_last) = (
+        new.load_failure_cooldown_secs,
+        new.load_failure_cooldown_max_secs,
+    );
+    set_optional(
+        &mut after,
+        &COOLDOWN_PATH,
+        first,
+        new_first,
+        0..=86_400,
+        env,
+    )?;
+    set_optional(
+        &mut after,
+        &COOLDOWN_MAX_PATH,
+        last,
+        new_last,
+        0..=86_400,
+        env,
+    )?;
     let lan_changed = match current.lan.mode {
         LanMode::Disabled => update.lan.enabled,
         LanMode::Managed => {
@@ -256,6 +404,7 @@ pub fn save(
         &before,
         &after,
         &env_updates,
+        &BTreeSet::new(),
     )
 }
 
@@ -299,6 +448,7 @@ pub fn save_search_cache_size(
         &before,
         &after,
         &env_updates,
+        &BTreeSet::new(),
     )
 }
 
@@ -312,12 +462,13 @@ fn commit_and_reload(
     before: &toml::Value,
     after: &toml::Value,
     env_updates: &BTreeMap<String, String>,
+    env_removals: &BTreeSet<String>,
 ) -> Result<ServerConfigurationView> {
     let mut document = TomlDocument::parse(source)?;
     document.patch_values(before, after)?;
     let rendered = document.to_string();
     let mut dotenv = DotenvDocument::parse(dotenv_source);
-    dotenv.apply(env_updates, &BTreeSet::new());
+    dotenv.apply(env_updates, env_removals);
     let rendered_dotenv = dotenv.to_string();
 
     if rendered != source {
@@ -409,6 +560,32 @@ fn view_from_value(
             1024,
             environment,
         )?,
+        gpu_memory: GpuMemoryView {
+            local_inference: resolved_field(
+                value,
+                &["inference_local", "enabled"],
+                false,
+                environment,
+            )
+            .is_ok_and(|field| field.value),
+            margin: optional_field(value, &GPU_MARGIN_PATH, environment)?,
+            flat_default: cfg!(windows) || Path::new("/dev/dxg").exists(),
+            custom_gpus: lookup(value, &["inference_local", "vram", "gpu"])
+                .and_then(toml::Value::as_table)
+                .map_or(0, |gpus| {
+                    gpus.values()
+                        .filter(|gpu| gpu.get("margin").is_some())
+                        .count()
+                }),
+        },
+        advanced: AdvancedInferenceView {
+            max_concurrent_loads: optional_field(value, &MAX_LOADS_PATH, environment)?,
+            load_failure_cooldown_secs: optional_field(value, &COOLDOWN_PATH, environment)?,
+            load_failure_cooldown_max_secs: optional_field(value, &COOLDOWN_MAX_PATH, environment)?,
+            cap_fraction: optional_field(value, &GPU_CAP_PATH, environment)?,
+            knee_max_bucket_dispersion: optional_field(value, &NOISE_PATH, environment)?,
+            batch_sizing: optional_field(value, &SIZING_PATH, environment)?,
+        },
     };
     let search_cache = SearchCacheConfigurationView {
         size_mb: resolved_field(value, &["search", "cache_size_mb"], 128, environment)?,
@@ -421,6 +598,31 @@ fn view_from_value(
     }
     databases.sort();
     databases.dedup();
+    let dotenv_values = panoptikon_config::parse_dotenv(dotenv_source).values;
+    let gfx_override = dotenv_values
+        .iter()
+        .rev()
+        .find(|(key, _)| key == GFX_OVERRIDE_VARIABLE)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    // A custom template can point at an arbitrary environment variable.
+    // Never return its contents unless they name a known accelerator.
+    let mut accelerator = accelerator_field(value, &dotenv_values).unwrap_or(ConfigField {
+        value: String::new(),
+        source: ConfigFieldSource::Toml,
+    });
+    if !ACCELERATORS.contains(&accelerator.value.as_str()) {
+        accelerator.value.clear();
+    }
+    let accelerator_choices = ACCELERATORS
+        .into_iter()
+        .filter(|choice| validate_accelerator(choice).is_ok())
+        .collect();
+    // Server startup (including the enabled and auto_setup gates) gives
+    // inherited variables precedence over the managed file.
+    let mut startup_environment = dotenv_values.into_iter().collect::<BTreeMap<_, _>>();
+    startup_environment.extend(std::env::vars());
+    let managed_python = managed_python(value, &startup_environment);
     Ok(ServerConfigurationView {
         revision: revision(source, dotenv_source),
         local_port,
@@ -428,7 +630,235 @@ fn view_from_value(
         performance,
         search_cache,
         databases,
+        accelerator,
+        accelerator_choices,
+        gfx_override,
+        managed_python,
     })
+}
+
+/// Persist the managed Python environment's accelerator and, on Linux, the
+/// `.env` `HSA_OVERRIDE_GFX_VERSION` (empty removes it). Only writes; the
+/// caller runs setup and restarts. Unchanged values are left as written.
+pub fn save_accelerator(
+    server_root: &Path,
+    config_path: &Path,
+    revision: &str,
+    accelerator: &str,
+    gfx_override: &str,
+) -> Result<ServerConfigurationView> {
+    let accelerator = accelerator.trim();
+    let gfx_override = gfx_override.trim();
+    validate_accelerator(accelerator)?;
+    if !gfx_override.is_empty() && !valid_gfx_version(gfx_override) {
+        bail!("the GFX version override must look like 10.3.0 (three numbers)");
+    }
+    let source = fs::read_to_string(config_path).with_context(|| {
+        format!(
+            "failed to read Server configuration '{}'",
+            config_path.display()
+        )
+    })?;
+    let before: toml::Value = toml::from_str(&source)
+        .with_context(|| format!("invalid Server configuration '{}'", config_path.display()))?;
+    let env_path = server_root.join(".env");
+    let dotenv_source = fs::read_to_string(&env_path).unwrap_or_default();
+    let environment = environment_values(&env_path)?;
+    let current = view_from_value(server_root, &source, &dotenv_source, &before, &environment)?;
+    if current.revision != revision {
+        bail!("Server configuration changed on disk; reload it before saving");
+    }
+    if !current.managed_python {
+        bail!(
+            "the Python environment is not managed by the Server (local inference off, an \
+             explicit python interpreter, or auto_setup disabled); edit the TOML file directly"
+        );
+    }
+
+    let mut after = before.clone();
+    let mut env_updates = BTreeMap::new();
+    let mut env_removals = BTreeSet::new();
+    if accelerator != current.accelerator.value {
+        match lookup(&before, &ACCELERATOR_PATH) {
+            None => insert_path(
+                &mut after,
+                &ACCELERATOR_PATH,
+                toml::Value::String(accelerator.into()),
+            )?,
+            Some(toml::Value::String(raw)) => match whole_value_env_binding(raw) {
+                None if raw.contains("${") => {
+                    bail!(
+                        "the accelerator uses a partial environment template; edit the TOML file directly"
+                    )
+                }
+                None => insert_path(
+                    &mut after,
+                    &ACCELERATOR_PATH,
+                    toml::Value::String(accelerator.into()),
+                )?,
+                Some(binding) => {
+                    let variable = binding.variable;
+                    if variable == GFX_OVERRIDE_VARIABLE || env_binding_count(&before, variable) > 1
+                    {
+                        bail!(
+                            "the accelerator's variable {variable} also sets other settings; \
+                             edit the TOML file directly"
+                        );
+                    }
+                    if std::env::var_os(variable).is_some() {
+                        bail!(
+                            "the accelerator is set by {variable} in the environment Panoptikon \
+                             was started with, which overrides .env; change it there"
+                        );
+                    }
+                    env_updates.insert(variable.to_owned(), accelerator.to_owned());
+                }
+            },
+            Some(_) => {
+                bail!("the accelerator setting is not a string; edit the TOML file directly")
+            }
+        }
+    }
+    if gfx_override != current.gfx_override {
+        if !gfx_override.is_empty() {
+            validate_accelerator("rocm")?;
+            if !matches!(accelerator, "auto" | "rocm") {
+                bail!("a new GFX override requires ROCm or Auto");
+            }
+        }
+        if env_binding_count(&before, GFX_OVERRIDE_VARIABLE) > 0 {
+            bail!("{GFX_OVERRIDE_VARIABLE} also sets a Server setting; edit .env directly");
+        }
+        if std::env::var_os(GFX_OVERRIDE_VARIABLE).is_some() {
+            bail!(
+                "{GFX_OVERRIDE_VARIABLE} is set in the environment Panoptikon was started \
+                 with, which overrides .env; change it there"
+            );
+        }
+        if gfx_override.is_empty() {
+            env_removals.insert(GFX_OVERRIDE_VARIABLE.to_owned());
+        } else {
+            env_updates.insert(GFX_OVERRIDE_VARIABLE.to_owned(), gfx_override.to_owned());
+        }
+    }
+    commit_and_reload(
+        server_root,
+        config_path,
+        &env_path,
+        &source,
+        &dotenv_source,
+        &before,
+        &after,
+        &env_updates,
+        &env_removals,
+    )
+}
+
+fn validate_accelerator(accelerator: &str) -> Result<()> {
+    if !ACCELERATORS.contains(&accelerator) {
+        bail!("the accelerator must be one of auto, cpu, cuda, rocm or mps");
+    }
+    let supported = match accelerator {
+        "cuda" => cfg!(any(target_os = "linux", target_os = "windows")),
+        "rocm" => cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        "mps" => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        _ => true,
+    };
+    if !supported {
+        bail!("the {accelerator} accelerator is not available on this platform");
+    }
+    Ok(())
+}
+
+fn valid_gfx_version(value: &str) -> bool {
+    let parts = value.split('.').collect::<Vec<_>>();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| (1..=3).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The accelerator as the Server resolves it: an inherited variable wins
+/// over `.env` (`load_process_dotenv` never overrides one).
+fn accelerator_field(
+    root: &toml::Value,
+    dotenv_values: &[(String, String)],
+) -> Result<ConfigField<String>> {
+    let Some(raw) = lookup(root, &ACCELERATOR_PATH) else {
+        return Ok(ConfigField {
+            value: "auto".into(),
+            source: ConfigFieldSource::Toml,
+        });
+    };
+    let text = raw
+        .as_str()
+        .context("inference_local.python_env.accelerator is not a string")?;
+    let Some(binding) = whole_value_env_binding(text) else {
+        return Ok(ConfigField {
+            value: text.into(),
+            source: ConfigFieldSource::Toml,
+        });
+    };
+    let configured = std::env::var(binding.variable).ok().or_else(|| {
+        dotenv_values
+            .iter()
+            .rev()
+            .find(|(key, _)| key == binding.variable)
+            .map(|(_, value)| value.clone())
+    });
+    let value = match configured {
+        Some(value) if !(binding.fallback_on_empty && value.is_empty()) => value,
+        _ => binding
+            .fallback
+            .with_context(|| {
+                format!(
+                    "environment variable {} is not configured",
+                    binding.variable
+                )
+            })?
+            .into(),
+    };
+    Ok(ConfigField {
+        value,
+        source: ConfigFieldSource::Environment {
+            variable: binding.variable.into(),
+        },
+    })
+}
+
+fn managed_python(root: &toml::Value, environment: &BTreeMap<String, String>) -> bool {
+    let enabled = resolved_field(root, &["inference_local", "enabled"], false, environment)
+        .is_ok_and(|field| field.value);
+    let auto_setup = resolved_field(
+        root,
+        &["inference_local", "python_env", "auto_setup"],
+        true,
+        environment,
+    )
+    .is_ok_and(|field| field.value);
+    enabled && auto_setup && lookup(root, &["inference_local", "python"]).is_none()
+}
+
+/// How many string values in the TOML are whole-value bindings of `variable`
+/// or mention it in any template.
+fn env_binding_count(value: &toml::Value, variable: &str) -> usize {
+    match value {
+        toml::Value::String(text) => usize::from(
+            text.contains(&format!("${{{variable}}}"))
+                || text.contains(&format!("${{{variable}:"))
+                || text.contains(&format!("${{{variable}-"))
+                || text.contains(&format!("${variable}")),
+        ),
+        toml::Value::Array(items) => items
+            .iter()
+            .map(|item| env_binding_count(item, variable))
+            .sum(),
+        toml::Value::Table(table) => table
+            .values()
+            .map(|item| env_binding_count(item, variable))
+            .sum(),
+        _ => 0,
+    }
 }
 
 fn validate_update(update: &ServerConfigurationUpdate) -> Result<()> {
@@ -780,6 +1210,80 @@ fn set_env_aware(
     insert_path(root, path, literal)
 }
 
+/// [`set_or_remove`] for a number. One the user did not change is left as
+/// written, even out of range.
+fn set_optional<T>(
+    root: &mut toml::Value,
+    path: &[&str],
+    now: &Option<ConfigField<T>>,
+    new: Option<T>,
+    allowed: RangeInclusive<T>,
+    env_updates: &mut BTreeMap<String, String>,
+) -> Result<()>
+where
+    T: Copy + PartialOrd + std::fmt::Display + Into<toml::Value>,
+{
+    if let Some(value) = new
+        && now.as_ref().map(|field| field.value) != new
+        && !allowed.contains(&value)
+    {
+        bail!(
+            "{} must be between {} and {}",
+            path.last().copied().unwrap_or_default(),
+            allowed.start(),
+            allowed.end()
+        );
+    }
+    set_or_remove(root, path, now, new, env_updates)
+}
+
+/// Writes a key that is absent by default, or removes it when `new` is `None`.
+fn set_or_remove<T>(
+    root: &mut toml::Value,
+    path: &[&str],
+    now: &Option<ConfigField<T>>,
+    new: Option<T>,
+    env_updates: &mut BTreeMap<String, String>,
+) -> Result<()>
+where
+    T: PartialEq + std::fmt::Display + Into<toml::Value>,
+{
+    let (key, parents) = path.split_last().context("empty configuration path")?;
+    match (now, new) {
+        (now, Some(value)) if now.as_ref().is_none_or(|field| field.value != value) => {
+            let text = value.to_string();
+            set_env_aware(root, path, value.into(), text, env_updates)?;
+        }
+        (Some(field), None) => {
+            if let ConfigFieldSource::Environment { variable } = &field.source {
+                bail!("{key} is set by {variable} in .env; edit it there");
+            }
+            let parent = parents
+                .iter()
+                .try_fold(root, |table, key| table.get_mut(key));
+            if let Some(table) = parent.and_then(toml::Value::as_table_mut) {
+                table.remove(*key);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn optional_field<T>(
+    root: &toml::Value,
+    path: &[&str],
+    environment: &BTreeMap<String, String>,
+) -> Result<Option<ConfigField<T>>>
+where
+    T: Clone + Default + std::str::FromStr + serde::de::DeserializeOwned,
+    T::Err: std::fmt::Display,
+{
+    lookup(root, path)
+        .map(|_| resolved_field(root, path, T::default(), environment))
+        .transpose()
+}
+
 fn resolved_field<T>(
     root: &toml::Value,
     path: &[&str],
@@ -814,8 +1318,13 @@ where
     T::Err: std::fmt::Display,
 {
     if let Some(template) = raw.as_str() {
-        let binding = whole_value_env_binding(template)
-            .with_context(|| format!("'{template}' is not a whole-value environment template"))?;
+        let Some(binding) = whole_value_env_binding(template) else {
+            // Text only where text is wanted; a number has to be one.
+            let value = raw.clone().try_into().with_context(|| {
+                format!("'{template}' is not a whole-value environment template")
+            })?;
+            return Ok((value, None));
+        };
         let configured = environment.get(binding.variable).map(String::as_str);
         let text = match configured {
             Some(value) if !(binding.fallback_on_empty && value.is_empty()) => value,
@@ -973,9 +1482,291 @@ mod tests {
                 loader_concurrency: current.performance.loader_concurrency.value,
                 intermediate_data_budget_mb: current.performance.intermediate_data_budget_mb.value,
                 embedding_cache_size: current.performance.embedding_cache_size.value,
+                gpu_margin: current
+                    .performance
+                    .gpu_memory
+                    .margin
+                    .as_ref()
+                    .map(|field| field.value),
+                advanced: AdvancedInferenceUpdate {
+                    max_concurrent_loads: value(&current.performance.advanced.max_concurrent_loads),
+                    load_failure_cooldown_secs: value(
+                        &current.performance.advanced.load_failure_cooldown_secs,
+                    ),
+                    load_failure_cooldown_max_secs: value(
+                        &current.performance.advanced.load_failure_cooldown_max_secs,
+                    ),
+                    cap_fraction: value(&current.performance.advanced.cap_fraction),
+                    knee_max_bucket_dispersion: value(
+                        &current.performance.advanced.knee_max_bucket_dispersion,
+                    ),
+                    batch_sizing: value(&current.performance.advanced.batch_sizing),
+                },
             },
             search_cache_enabled: current.search_cache.policy_enabled,
         }
+    }
+
+    fn value<T: Clone>(field: &Option<ConfigField<T>>) -> Option<T> {
+        field.as_ref().map(|field| field.value.clone())
+    }
+
+    #[test]
+    fn local_inference_follows_the_server_config() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        fs::write(&config, fixture()).unwrap();
+        assert!(local_inference_enabled(root.path(), &config).unwrap());
+        fs::write(
+            &config,
+            fixture().replace("[inference_local]\nenabled = true", "[inference_local]"),
+        )
+        .unwrap();
+        assert!(!local_inference_enabled(root.path(), &config).unwrap());
+        fs::write(&config, "[inference_local]\nenabled = false\n").unwrap();
+        assert!(!local_inference_enabled(root.path(), &config).unwrap());
+    }
+
+    #[test]
+    fn gpu_margin_round_trips_and_leaves_other_gpus_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let gpu = "[inference_local.vram.gpu.\"GPU-1\"]\nmargin = 0.3\n";
+        let source = format!("{}\n{gpu}", fixture());
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        let memory = &current.performance.gpu_memory;
+        assert!(memory.local_inference);
+        assert!(memory.margin.is_none());
+        assert_eq!(memory.custom_gpus, 1);
+
+        // Absent stays absent through an unrelated save.
+        let mut update = unchanged_update(&current);
+        update.performance.loader_concurrency += 1;
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        assert!(saved.performance.gpu_memory.margin.is_none());
+        assert!(
+            !fs::read_to_string(&config)
+                .unwrap()
+                .contains("\nmargin = 0.25")
+        );
+
+        let mut update = unchanged_update(&saved);
+        update.performance.gpu_margin = Some(0.25);
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        assert_eq!(
+            saved.performance.gpu_memory.margin.as_ref().unwrap().value,
+            0.25
+        );
+        let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            lookup(&parsed, &GPU_MARGIN_PATH).and_then(toml::Value::as_float),
+            Some(0.25)
+        );
+
+        // Back to the default removes the key; the per-GPU margin stays.
+        let mut update = unchanged_update(&saved);
+        update.performance.gpu_margin = None;
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        assert!(saved.performance.gpu_memory.margin.is_none());
+        assert_eq!(saved.performance.gpu_memory.custom_gpus, 1);
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.ends_with(gpu), "{text}");
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        assert!(lookup(&parsed, &GPU_MARGIN_PATH).is_none());
+
+        let mut update = unchanged_update(&saved);
+        update.performance.gpu_margin = Some(1.5);
+        let error = save(root.path(), &config, Some(6342), &update).unwrap_err();
+        assert!(error.to_string().contains("between 0 and 1"), "{error}");
+    }
+
+    #[test]
+    fn advanced_inference_settings_round_trip_and_an_empty_one_removes_its_key() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        fs::write(&config, fixture()).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert!(current.performance.advanced.cap_fraction.is_none());
+
+        let mut update = unchanged_update(&current);
+        update.performance.advanced = AdvancedInferenceUpdate {
+            max_concurrent_loads: Some(2),
+            load_failure_cooldown_secs: Some(0),
+            load_failure_cooldown_max_secs: Some(60),
+            cap_fraction: Some(0.8),
+            knee_max_bucket_dispersion: Some(0.3),
+            batch_sizing: Some("throughput".into()),
+        };
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        for (path, value) in [
+            (&MAX_LOADS_PATH[..], toml::Value::Integer(2)),
+            (&COOLDOWN_PATH, toml::Value::Integer(0)),
+            (&COOLDOWN_MAX_PATH, toml::Value::Integer(60)),
+            (&GPU_CAP_PATH, toml::Value::Float(0.8)),
+            (&NOISE_PATH, toml::Value::Float(0.3)),
+            (&SIZING_PATH, toml::Value::String("throughput".into())),
+        ] {
+            assert_eq!(lookup(&parsed, path), Some(&value), "{path:?}");
+        }
+
+        let mut update = unchanged_update(&saved);
+        update.performance.advanced.cap_fraction = Some(0.0);
+        assert!(save(root.path(), &config, Some(6342), &update).is_err());
+        update.performance.advanced = AdvancedInferenceUpdate {
+            max_concurrent_loads: Some(2),
+            ..Default::default()
+        };
+        save(root.path(), &config, Some(6342), &update).unwrap();
+        let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        assert!(lookup(&parsed, &MAX_LOADS_PATH).is_some(), "it stays");
+        for path in [
+            &COOLDOWN_PATH[..],
+            &COOLDOWN_MAX_PATH,
+            &GPU_CAP_PATH,
+            &NOISE_PATH,
+            &SIZING_PATH,
+        ] {
+            assert!(lookup(&parsed, path).is_none(), "{path:?}");
+        }
+    }
+
+    /// The GPU memory view counts only the GPU tables that set their own
+    /// margin, and its local-inference flag follows `[inference_local]
+    /// enabled`.
+    #[test]
+    fn the_gpu_memory_view_counts_custom_margins_and_follows_local_inference() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let gpus = concat!(
+            "[inference_local.vram.gpu.\"GPU-1\"]\nmargin = 0.3\n",
+            "[inference_local.vram.gpu.\"GPU-2\"]\ncap_fraction = 0.5\n",
+            "[inference_local.vram.gpu.\"GPU-3\"]\n",
+            "[inference_local.vram.gpu.\"GPU-4\"]\nmargin = 0.1\ncap_fraction = 0.9\n",
+            "[inference_local.vram.gpu.\"CPU\"]\nmargin = 0.2\n",
+        );
+        fs::write(&config, format!("{}\n{gpus}", fixture())).unwrap();
+        let memory = load(root.path(), &config).unwrap().performance.gpu_memory;
+        assert!(memory.local_inference);
+        assert_eq!(memory.custom_gpus, 3, "GPU-1, GPU-4 and CPU set a margin");
+
+        let disabled = fixture().replace("[inference_local]\nenabled = true", "[inference_local]");
+        assert_ne!(
+            disabled,
+            fixture(),
+            "the shipped file enables local inference"
+        );
+        fs::write(&config, format!("{disabled}\n{gpus}")).unwrap();
+        let memory = load(root.path(), &config).unwrap().performance.gpu_memory;
+        assert!(!memory.local_inference);
+        assert_eq!(memory.custom_gpus, 3);
+    }
+
+    /// The `desktop.toml` an existing install was seeded with (the file is
+    /// create-once): the shipped file without the blocks this branch added.
+    fn seeded_before_vram_fixture() -> String {
+        let new = fixture();
+        let cut = |from: &str, to: &str| (new.find(from).unwrap(), new.find(to).unwrap());
+        let (a, b) = cut("# How many models may load", "[inference_local.python_env]");
+        let (c, d) = cut("# How much of each GPU", "# Backend video transcoding");
+        let old = format!("{}{}{}", &new[..a], &new[b..c], &new[d..]);
+        assert!(!old.contains("[inference_local.vram]"));
+        old
+    }
+
+    /// An upgraded install has no `[inference_local.vram]` table: a custom
+    /// margin creates it in place, and the accelerator setup saves around it.
+    #[test]
+    fn an_upgraded_config_takes_a_gpu_margin_and_an_accelerator() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = seeded_before_vram_fixture().replace(
+            "${PANOPTIKON_ACCELERATOR:-auto}",
+            "${PK_TEST_ACC_UPGRADE:-auto}",
+        );
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert!(current.performance.gpu_memory.margin.is_none());
+        assert!(current.managed_python);
+        assert_eq!(current.accelerator.value, "auto");
+
+        let mut update = unchanged_update(&current);
+        update.performance.gpu_margin = Some(0.25);
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        assert_eq!(
+            saved.performance.gpu_memory.margin.as_ref().unwrap().value,
+            0.25
+        );
+        let text = fs::read_to_string(&config).unwrap();
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            lookup(&parsed, &GPU_MARGIN_PATH).and_then(toml::Value::as_float),
+            Some(0.25)
+        );
+        // Comments and the rest of the user's file survive.
+        assert!(
+            text.starts_with("# Panoptikon Server configuration"),
+            "{text}"
+        );
+        assert!(text.contains("accelerator = \"${PK_TEST_ACC_UPGRADE:-auto}\""));
+
+        let saved = save_accelerator(root.path(), &config, &saved.revision, "cpu", "").unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+        assert_eq!(
+            saved.performance.gpu_memory.margin.as_ref().unwrap().value,
+            0.25
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(root.path().join(".env")).unwrap(),
+            "PK_TEST_ACC_UPGRADE=\"cpu\"\n"
+        );
+    }
+
+    #[test]
+    fn a_written_gpu_margin_is_kept_unless_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        // Above the Server's clamp, and an integer: an unrelated save keeps it.
+        let source = fixture().replace("# margin = 0.10", "margin = 5");
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert_eq!(
+            current
+                .performance
+                .gpu_memory
+                .margin
+                .as_ref()
+                .unwrap()
+                .value,
+            5.0
+        );
+        let mut update = unchanged_update(&current);
+        update.performance.loader_concurrency += 1;
+        save(root.path(), &config, Some(6342), &update).unwrap();
+        assert!(
+            fs::read_to_string(&config)
+                .unwrap()
+                .contains("\nmargin = 5\n")
+        );
+
+        let source = fixture().replace("# margin = 0.10", "margin = \"${GPU_MARGIN:-0.1}\"");
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        let mut update = unchanged_update(&current);
+        update.performance.gpu_margin = Some(0.2);
+        save(root.path(), &config, Some(6342), &update).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), source);
+        assert_eq!(
+            fs::read_to_string(root.path().join(".env")).unwrap(),
+            "GPU_MARGIN=\"0.2\"\n"
+        );
+        let current = load(root.path(), &config).unwrap();
+        let mut update = unchanged_update(&current);
+        update.performance.gpu_margin = None;
+        let error = save(root.path(), &config, Some(6342), &update).unwrap_err();
+        assert!(error.to_string().contains("GPU_MARGIN"), "{error}");
     }
 
     #[test]
@@ -1000,6 +1791,8 @@ mod tests {
                 loader_concurrency: 4,
                 intermediate_data_budget_mb: 512,
                 embedding_cache_size: 8,
+                gpu_margin: None,
+                advanced: AdvancedInferenceUpdate::default(),
             },
             search_cache_enabled: true,
         };
@@ -1037,6 +1830,13 @@ mod tests {
                 loader_concurrency: current.performance.loader_concurrency.value,
                 intermediate_data_budget_mb: current.performance.intermediate_data_budget_mb.value,
                 embedding_cache_size: current.performance.embedding_cache_size.value,
+                gpu_margin: current
+                    .performance
+                    .gpu_memory
+                    .margin
+                    .as_ref()
+                    .map(|field| field.value),
+                advanced: AdvancedInferenceUpdate::default(),
             },
             search_cache_enabled: current.search_cache.policy_enabled,
         };
@@ -1156,6 +1956,239 @@ mod tests {
             .to_string();
         assert!(error.contains("unavailable"), "{error}");
         assert_eq!(fs::read_to_string(config).unwrap(), fixture());
+    }
+
+    #[test]
+    fn accelerator_choices_and_config_do_not_expose_unrelated_values() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace("${PANOPTIKON_ACCELERATOR:-auto}", "${PK_TEST_OTHER}");
+        fs::write(&config, source).unwrap();
+        fs::write(root.path().join(".env"), "PK_TEST_OTHER=unrelated").unwrap();
+        let view = load(root.path(), &config).unwrap();
+        assert!(view.accelerator.value.is_empty());
+        assert!(view.accelerator_choices.contains(&"auto"));
+        assert_eq!(
+            view.accelerator_choices.contains(&"rocm"),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
+        assert_eq!(
+            view.accelerator_choices.contains(&"mps"),
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        );
+        assert!(save_accelerator(root.path(), &config, &view.revision, "cpu", "10.3.0").is_err());
+    }
+
+    #[test]
+    fn accelerator_view_reads_toml_and_managed_dotenv_only() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace(
+            "${PANOPTIKON_ACCELERATOR:-auto}",
+            "${PK_TEST_ACC_VIEW:-auto}",
+        );
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert_eq!(current.accelerator.value, "auto");
+        assert!(matches!(
+            &current.accelerator.source,
+            ConfigFieldSource::Environment { variable } if variable == "PK_TEST_ACC_VIEW"
+        ));
+        assert_eq!(current.gfx_override, "");
+        assert!(current.managed_python);
+
+        fs::write(
+            root.path().join(".env"),
+            "# keep\nPK_TEST_ACC_VIEW=cpu\nHSA_OVERRIDE_GFX_VERSION=10.3.0\n",
+        )
+        .unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert_eq!(current.accelerator.value, "cpu");
+        assert_eq!(current.gfx_override, "10.3.0");
+
+        for unmanaged in [
+            source.replace(
+                "[inference_local]\nenabled = true",
+                "[inference_local]\nenabled = false",
+            ),
+            source.replace("# auto_setup = true", "auto_setup = false"),
+            source.replace(
+                "[inference_local]\nenabled = true",
+                "[inference_local]\nenabled = true\npython = \"/usr/bin/python3\"",
+            ),
+            source.replace(
+                "# auto_setup = true",
+                "auto_setup = \"${PK_TEST_UNSET_AUTO}\"",
+            ),
+        ] {
+            assert_ne!(unmanaged, source);
+            fs::write(&config, &unmanaged).unwrap();
+            let current = load(root.path(), &config).unwrap();
+            assert!(!current.managed_python, "{unmanaged}");
+            let error =
+                save_accelerator(root.path(), &config, &current.revision, "cpu", "").unwrap_err();
+            assert!(error.to_string().contains("not managed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn accelerator_save_writes_bound_variable_and_preserves_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace(
+            "${PANOPTIKON_ACCELERATOR:-auto}",
+            "${PK_TEST_ACC_BOUND:-auto}",
+        );
+        fs::write(&config, &source).unwrap();
+        fs::write(root.path().join(".env"), "# comment\nOTHER=1\n").unwrap();
+        let current = load(root.path(), &config).unwrap();
+        let saved = save_accelerator(root.path(), &config, &current.revision, "cpu", "").unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+        assert_eq!(fs::read_to_string(&config).unwrap(), source);
+        assert_eq!(
+            fs::read_to_string(root.path().join(".env")).unwrap(),
+            "# comment\nOTHER=1\nPK_TEST_ACC_BOUND=\"cpu\"\n"
+        );
+
+        // A stale revision writes nothing.
+        let error =
+            save_accelerator(root.path(), &config, &current.revision, "auto", "").unwrap_err();
+        assert!(error.to_string().contains("changed on disk"), "{error}");
+
+        // Invalid inputs are rejected before anything is read.
+        for bad in ["", "AUTO", "cu128", "rocm6"] {
+            assert!(save_accelerator(root.path(), &config, &saved.revision, bad, "").is_err());
+        }
+        for bad in [
+            "10.3",
+            "10.3.0.1",
+            "a.b.c",
+            "10.3.0;rm",
+            "1000.0.0",
+            "-1.0.0",
+        ] {
+            let error =
+                save_accelerator(root.path(), &config, &saved.revision, "auto", bad).unwrap_err();
+            assert!(error.to_string().contains("GFX"), "{bad}: {error}");
+        }
+        if !cfg!(target_os = "macos") {
+            assert!(save_accelerator(root.path(), &config, &saved.revision, "mps", "").is_err());
+        }
+
+        // An ordinary save still works and keeps the accelerator.
+        let mut update = unchanged_update(&saved);
+        update.performance.loader_concurrency += 1;
+        let saved = save(root.path(), &config, Some(6342), &update).unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+    }
+
+    #[test]
+    fn accelerator_save_writes_literal_or_inserts_missing_key() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace("\"${PANOPTIKON_ACCELERATOR:-auto}\"", "\"auto\"");
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        let saved = save_accelerator(root.path(), &config, &current.revision, "cpu", "").unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+        let text = fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            text,
+            source.replace("accelerator = \"auto\"", "accelerator = \"cpu\"")
+        );
+        assert!(!root.path().join(".env").exists());
+
+        let source = fixture().replace("accelerator = \"${PANOPTIKON_ACCELERATOR:-auto}\"", "");
+        fs::write(&config, &source).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert_eq!(current.accelerator.value, "auto");
+        let saved = save_accelerator(root.path(), &config, &current.revision, "cpu", "").unwrap();
+        assert_eq!(saved.accelerator.value, "cpu");
+        assert!(
+            fs::read_to_string(&config)
+                .unwrap()
+                .starts_with("# Panoptikon Server configuration")
+        );
+    }
+
+    #[test]
+    fn accelerator_save_rejects_unsafe_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        for source in [
+            // The variable also binds another setting.
+            fixture()
+                .replace(
+                    "${PANOPTIKON_ACCELERATOR:-auto}",
+                    "${PK_TEST_ACC_ALIAS:-auto}",
+                )
+                .replace("port = 6342", "port = \"${PK_TEST_ACC_ALIAS:-6342}\""),
+            // Bound to the GFX override itself.
+            fixture().replace(
+                "${PANOPTIKON_ACCELERATOR:-auto}",
+                "${HSA_OVERRIDE_GFX_VERSION:-auto}",
+            ),
+            // A partial template.
+            fixture().replace(
+                "${PANOPTIKON_ACCELERATOR:-auto}",
+                "${PK_TEST_ACC_ALIAS:-au}to",
+            ),
+        ] {
+            fs::write(&config, &source).unwrap();
+            let current = load(root.path(), &config).unwrap();
+            assert!(
+                save_accelerator(root.path(), &config, &current.revision, "cpu", "").is_err(),
+                "{source}"
+            );
+            assert_eq!(fs::read_to_string(&config).unwrap(), source);
+            assert!(!root.path().join(".env").exists());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gfx_override_is_set_and_cleared_in_dotenv() {
+        if std::env::var_os(GFX_OVERRIDE_VARIABLE).is_some() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("desktop.toml");
+        let source = fixture().replace(
+            "${PANOPTIKON_ACCELERATOR:-auto}",
+            "${PK_TEST_ACC_GFX:-auto}",
+        );
+        fs::write(&config, &source).unwrap();
+        fs::write(root.path().join(".env"), "# comment\nOTHER=1\n").unwrap();
+        let current = load(root.path(), &config).unwrap();
+        let saved =
+            save_accelerator(root.path(), &config, &current.revision, "rocm", " 10.3.0 ").unwrap();
+        assert_eq!(saved.gfx_override, "10.3.0");
+        assert_eq!(saved.accelerator.value, "rocm");
+        let dotenv = fs::read_to_string(root.path().join(".env")).unwrap();
+        assert!(dotenv.starts_with("# comment\nOTHER=1\n"), "{dotenv}");
+        assert!(
+            dotenv.contains("HSA_OVERRIDE_GFX_VERSION=\"10.3.0\""),
+            "{dotenv}"
+        );
+
+        let saved = save_accelerator(root.path(), &config, &saved.revision, "rocm", "").unwrap();
+        assert_eq!(saved.gfx_override, "");
+        assert_eq!(
+            fs::read_to_string(root.path().join(".env")).unwrap(),
+            "# comment\nOTHER=1\nPK_TEST_ACC_GFX=\"rocm\"\n"
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), source);
+
+        // A TOML setting bound to the override variable blocks changing it.
+        let aliased = source.replace(
+            "port = 6342",
+            "port = \"${HSA_OVERRIDE_GFX_VERSION:-6342}\"",
+        );
+        fs::write(&config, &aliased).unwrap();
+        let current = load(root.path(), &config).unwrap();
+        assert!(
+            save_accelerator(root.path(), &config, &current.revision, "rocm", "11.0.0").is_err()
+        );
     }
 
     #[test]
