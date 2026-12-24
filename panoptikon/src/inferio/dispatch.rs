@@ -107,7 +107,7 @@ pub(crate) struct DispatchRequest {
     /// The user's max batch size: bounds items, never units.
     pub max_batch: Option<u32>,
     /// Unfinished items in the caller's job, including this request's items.
-    /// `None` means the caller supplied no estimate.
+    /// `None` is a request of no job, which passes those of a job.
     pub remaining_items: Option<u64>,
     pub reply: oneshot::Sender<Result<Vec<WorkerOutput>>>,
 }
@@ -156,6 +156,33 @@ pub(crate) struct WindowBounds {
     pub bytes: usize,
 }
 
+/// How long a window of several batches may run: a search for the same model
+/// waits for the window in progress.
+const WINDOW_TIME: Duration = Duration::from_secs(2);
+
+impl WindowBounds {
+    /// Fewer batches, at least one, when a full window would take longer than
+    /// [`WINDOW_TIME`] at the pace of the last one.
+    fn within_time(self, last: Option<(WindowShape, Duration)>) -> Self {
+        let Some((shape, took)) = last else {
+            return self;
+        };
+        let size =
+            (self.units as f64 / shape.units as f64).min(self.items as f64 / shape.items as f64);
+        let depth = WINDOW_DEPTH_MULTIPLIER;
+        let fits = WINDOW_TIME.as_secs_f64() / (took.as_secs_f64() * size) * depth as f64;
+        if fits >= depth as f64 {
+            return self;
+        }
+        let part = |full: u64| ((full / depth).max(1) * (fits as u64).max(1)).min(full);
+        Self {
+            units: part(self.units),
+            items: part(self.items as u64) as usize,
+            ..self
+        }
+    }
+}
+
 /// Messages accepted by a model's dispatcher task.
 pub(crate) enum DispatchMsg {
     Predict(DispatchRequest),
@@ -181,6 +208,8 @@ pub(crate) struct Replica {
     residency: Option<Admission>,
     /// This replica's last grant: the squeeze clamp for its next window.
     last_grant: Option<Grant>,
+    /// The last window of a job and the time it took.
+    last_window: Option<(WindowShape, Duration)>,
     /// This replica's share of the published in-flight figure.
     in_flight_share: u64,
     /// Ledger key of the spawn card; the death path's fallback when unadmitted.
@@ -208,6 +237,7 @@ impl Replica {
             admission,
             residency,
             last_grant: None,
+            last_window: None,
             in_flight_share: 0,
             device_key,
         }
@@ -502,6 +532,8 @@ struct WindowPlan {
     item_bound: Option<usize>,
     /// The shape the dispatch converted its figure through, for the settle's.
     shape: WindowShape,
+    /// A window of searches; `shape` is the job's.
+    search: bool,
 }
 
 /// Set `replica`'s share of the published in-flight figure to `share`.
@@ -528,6 +560,28 @@ enum MsgEffect {
     End(End),
 }
 
+/// How many requests stand before the first one of a job.
+fn ahead_of_jobs(queue: &VecDeque<Queued>) -> usize {
+    queue
+        .iter()
+        .take_while(|queued| queued.request.remaining_items.is_none())
+        .count()
+}
+
+/// The part of the queue the next window is taken from. A search does not
+/// share a window with a waiting job, whose batch it would have to sit
+/// through. After a window for searches the job gets one, so it never stops.
+fn next_part(queue: &VecDeque<Queued>, after_search: bool) -> std::ops::Range<usize> {
+    let searches = ahead_of_jobs(queue);
+    if searches == 0 || searches == queue.len() {
+        0..queue.len()
+    } else if after_search {
+        searches..queue.len()
+    } else {
+        0..searches
+    }
+}
+
 /// Applies one dispatch message, for all three loops that receive them.
 /// `None` is a closed channel, handled as [`DispatchMsg::Shutdown`].
 async fn apply_dispatch_msg(
@@ -542,7 +596,12 @@ async fn apply_dispatch_msg(
         Some(DispatchMsg::Predict(request)) => {
             let queued = enqueue(request, &ctx.cost);
             let units = queued.shape.units;
-            queue.push_back(queued);
+            // Only jobs send `remaining_items`. Anything else is a person waiting.
+            let at = match queued.request.remaining_items {
+                Some(_) => queue.len(),
+                None => ahead_of_jobs(queue),
+            };
+            queue.insert(at, queued);
             ctx.stats.queue_len.store(queue.len(), Relaxed);
             ctx.stats.total_predict_requests.fetch_add(1, Relaxed);
             MsgEffect::Applied(Some(units))
@@ -600,7 +659,8 @@ async fn settle_refills(
 }
 
 /// Per-model dispatcher task. Owns every replica; exits after graceful
-/// shutdown or a fatal worker death. All queue access happens here (FIFO).
+/// shutdown or a fatal worker death. All queue access happens here: in order
+/// of arrival, except that a search passes the requests of a job.
 pub(crate) async fn run_dispatcher(
     ctx: DispatcherContext,
     replicas: Vec<Replica>,
@@ -614,11 +674,13 @@ pub(crate) async fn run_dispatcher(
     let seed_ratio = seed_units_per_item(&ctx.cost);
     // When the last window's refills stop being expected.
     let mut refill_deadline: Option<tokio::time::Instant> = None;
+    // Whether the last window was one of searches that passed a waiting job.
+    let mut after_search = false;
 
     let end = 'main: loop {
         while !queue.is_empty() && !free.is_empty() {
             let mut replica = free.pop().expect("checked non-empty");
-            let cap = queue.front().expect("checked non-empty").shape.cap;
+            let cap = queue[next_part(&queue, after_search).start].shape.cap;
             let window_target = replica
                 .admission
                 .as_ref()
@@ -631,7 +693,8 @@ pub(crate) async fn run_dispatcher(
                     ),
                     items: priced_item_bound(cap).min(admission.window_item_bound()),
                     bytes: max_window_bytes(),
-                },
+                }
+                .within_time(replica.last_window),
                 None => WindowBounds {
                     units: u64::MAX,
                     items: unpriced_item_bound(cap, ctx.unpriced_window_items),
@@ -673,7 +736,11 @@ pub(crate) async fn run_dispatcher(
             // bounds if the front request changed.
             queue.retain(|queued| !queued.request.reply.is_closed());
             ctx.stats.queue_len.store(queue.len(), Relaxed);
-            if queue.front().is_none_or(|front| front.shape.cap != cap) {
+            let part = next_part(&queue, after_search);
+            if queue
+                .get(part.start)
+                .is_none_or(|front| front.shape.cap != cap)
+            {
                 free.push(replica);
                 continue;
             }
@@ -691,9 +758,12 @@ pub(crate) async fn run_dispatcher(
                 });
                 continue;
             }
-            let shapes: Vec<WindowItem> = queue.iter().map(|queued| queued.shape).collect();
+            after_search = part.end < queue.len();
+            let shapes: Vec<WindowItem> = (queue.range(part.clone()))
+                .map(|queued| queued.shape)
+                .collect();
             let take = window_take_count(&shapes, bounds);
-            let window: Vec<Queued> = queue.drain(..take).collect();
+            let window: Vec<Queued> = queue.drain(part.start..part.start + take).collect();
             let (mut window_units, mut window_items, mut window_bytes) = (0u64, 0usize, 0usize);
             let mut largest = 0;
             for queued in &window {
@@ -707,7 +777,8 @@ pub(crate) async fn run_dispatcher(
                 units: window_units,
                 bytes: window_bytes as u64,
             };
-            if shape.items > 0 && shape.units > 0 {
+            // A search says nothing about the size or the pace of the job's work.
+            if shape.items > 0 && shape.units > 0 && !after_search {
                 last_shape = shape;
             }
             let byte_closed = closed_on_bytes(&shapes, take, window_bytes, bounds);
@@ -748,6 +819,7 @@ pub(crate) async fn run_dispatcher(
                         grant,
                         item_bound,
                         shape: last_shape,
+                        search: after_search,
                     }
                 }
                 None => WindowPlan {
@@ -756,6 +828,7 @@ pub(crate) async fn run_dispatcher(
                     fit: None,
                     item_bound: Some(bounds.items),
                     shape: last_shape,
+                    search: after_search,
                 },
             };
             let planned = plan.grant.as_ref().map(GrantToken::grant);
@@ -775,7 +848,11 @@ pub(crate) async fn run_dispatcher(
             ctx.stats.replicas_free.store(free.len(), Relaxed);
             ctx.stats.total_batches.fetch_add(1, Relaxed);
             // Queue-bound: smaller than the ledger allowed and not byte-closed.
-            if window_target.is_some() && window_units < bounds.units && !byte_closed {
+            if window_target.is_some()
+                && window_units < bounds.units
+                && !byte_closed
+                && !after_search
+            {
                 ctx.stats.queue_bound_windows.fetch_add(1, Relaxed);
             }
             ctx.stats.in_flight_windows.fetch_add(1, Relaxed);
@@ -1133,6 +1210,7 @@ async fn run_batch(
         fit,
         item_bound,
         shape,
+        search,
     } = plan;
     let grant = if let Some(token) = grant {
         // Wait inside this window's task so the dispatcher can keep
@@ -1173,6 +1251,7 @@ async fn run_batch(
         Relaxed,
     );
     ctx.stats.last_window_items.store(items, Relaxed);
+    let sent = tokio::time::Instant::now();
     let (mut outcome, ledger, held) = run_window(
         &ctx.inference_id,
         &mut replica.worker,
@@ -1182,6 +1261,9 @@ async fn run_batch(
         item_bound,
     )
     .await;
+    if !search && shape.units > 0 {
+        replica.last_window = Some((shape, sent.elapsed()));
+    }
     if replica.admission.is_none() {
         match (&mut outcome, ledger) {
             (
@@ -2678,10 +2760,11 @@ mod tests {
         let mean = requests as f64 / batches as f64;
         // The `/health` diagnostic on the case it exists for: a caller of
         // depth 16 against a larger window target is starved, not squeezed.
-        assert_eq!(
-            harness.stats.queue_bound_windows.load(Relaxed),
-            batches,
-            "every window here is short of the budget the ledger allowed"
+        // One window may be cut for time: the first may have held one request,
+        // which says too little about the pace.
+        assert!(
+            harness.stats.queue_bound_windows.load(Relaxed) + 1 >= batches,
+            "every other window here is short of the budget the ledger allowed"
         );
         assert!(
             mean >= 0.8 * DEPTH as f64,
@@ -2690,6 +2773,57 @@ mod tests {
              the previous one's refills land (the 2-cycle puts this at DEPTH/2)"
         );
         harness.shutdown().await;
+    }
+
+    /// A search runs after the window in progress, in a batch of its own. The
+    /// job's next window comes before a second search.
+    #[tokio::test]
+    async fn a_search_passes_the_waiting_requests_of_a_job() {
+        let harness = one_replica(32_768, "batchsize_test", item_cost(8)).await;
+        let mut job: Vec<_> = (0..90)
+            .map(|_| harness.queue_with_remaining(json_inputs(1), None, Some(90)))
+            .collect();
+        let mut newly_done = || -> usize {
+            (job.iter_mut())
+                .map(|item| usize::from(item.try_recv().is_ok()))
+                .sum()
+        };
+        // Far inside the fixture's 300 ms predict.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let search = harness.queue(json_inputs(1), None);
+        // Another limit, so the two cannot share a window.
+        let second = harness.queue(json_inputs(1), Some(5));
+        let found = search.await.expect("replied").expect("succeeded");
+        assert_eq!(batch_sizes(&found), vec![1]);
+        let before = newly_done();
+        assert!(before < 60, "{before} of 90 items ran before the search");
+        second.await.expect("replied").expect("succeeded");
+        let between = newly_done();
+        assert!(0 < between && before + between < 90, "{before}, {between}");
+        harness.shutdown().await;
+    }
+
+    #[test]
+    fn a_window_of_slow_batches_holds_fewer_of_them() {
+        let full = WindowBounds {
+            units: 192,
+            items: usize::MAX,
+            bytes: usize::MAX,
+        };
+        let after = |items: u64, secs: f64| {
+            let shape = WindowShape {
+                items,
+                units: items,
+                bytes: 0,
+            };
+            Some((shape, Duration::from_secs_f64(secs)))
+        };
+        assert_eq!(full.within_time(None), full);
+        assert_eq!(full.within_time(after(192, 1.9)), full);
+        assert_eq!(full.within_time(after(192, 2.9)).units, 128);
+        assert_eq!(full.within_time(after(64, 20.0)).units, 64);
+        let single = WindowBounds { items: 1, ..full };
+        assert_eq!(single.within_time(after(1, 1.5)).items, 1);
     }
 
     /// Two replicas on two GPUs: the squeeze clamp is per replica, since the
@@ -3439,6 +3573,7 @@ mod tests {
             fit: None,
             item_bound: Some(1),
             shape: WindowShape::default(),
+            search: false,
         };
         ctx.stats
             .stopping
@@ -3489,6 +3624,7 @@ mod tests {
             fit: None,
             item_bound: None,
             shape: WindowShape::default(),
+            search: false,
         };
         let ctx = dispatcher_ctx(cost, Arc::default());
         let (_replica, outcome) = run_batch(&ctx, replica, window, plan).await;

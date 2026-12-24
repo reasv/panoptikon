@@ -1292,11 +1292,19 @@ while this counter climbs will not move for any amount of freed VRAM.
 
 ### Replicas, deaths and the OOM fallback
 
-The dispatcher owns the model's replicas and serves them from one shared FIFO
+The dispatcher owns the model's replicas and serves them from one shared
 queue; free replicas sit in a pool and each in-flight window is a task that
-returns its replica when it completes. Pickup is FIFO by construction
-(windows are queue prefixes); completion order across replicas may differ,
-which is harmless because every request replies through its own oneshot.
+returns its replica when it completes. Completion order across replicas may
+differ, which is harmless because every request replies through its own oneshot.
+
+The queue is in order of arrival, with one exception: a request without
+`remaining_items`, which only jobs send, is a person waiting, usually for a
+search. It passes the waiting requests of a job and runs in a window without
+them. After such a window the job gets the next one, so it always moves on.
+
+A search still has to wait for the window in progress. When the batches of a
+model are slow, a window therefore holds fewer than three of them: as many as
+run within about two seconds at the pace of the last window, but at least one.
 
 A fatal failure retires the replica set. The dispatcher lets healthy
 windows finish within `unload_grace` and keeps their results. When the
