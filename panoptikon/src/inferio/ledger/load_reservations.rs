@@ -164,13 +164,14 @@ impl VramLedger {
             let measured = remembered.flatten().into_iter().chain(from_profile).max();
             // A death verdict lapses; the strike count is kept.
             if let Some((died_at, failures)) = state.death_verdicts.get(&key).copied() {
-                if died_at.elapsed() < self.death_verdict_lapse {
+                let left = self.death_verdict_lapse.saturating_sub(died_at.elapsed());
+                if !left.is_zero() {
                     return Err(OversizedLoad {
                         inference_id: inference_id.to_owned(),
                         gpu: gpu.to_owned(),
                         needs_mb: 0,
                         room_mb: self.refusal_room_locked(&state, gpu),
-                        refusal_duration: Some(self.death_verdict_lapse),
+                        refusal_duration: Some(left),
                         failures,
                     });
                 }
@@ -384,13 +385,19 @@ impl VramLedger {
         );
     }
 
-    /// Whether a replica of this model was condemned on this GPU and not
-    /// cleared since. On a fatal death the manager then applies the load
-    /// failure cooldown.
-    pub fn was_condemned(&self, inference_id: &str, gpu: &str) -> bool {
+    /// How long this model is still refused on this GPU after repeated
+    /// failures, and how many there were.
+    pub fn refusal_left(&self, inference_id: &str, gpu: &str) -> Option<(Duration, u32)> {
         let key = (inference_id.to_owned(), gpu.to_owned());
-        let state = self.lock();
-        state.death_verdicts.contains_key(&key)
+        let (at, failures) = *self.lock().death_verdicts.get(&key)?;
+        let left = self.death_verdict_lapse.checked_sub(at.elapsed())?;
+        Some((left, failures))
+    }
+
+    #[cfg(test)]
+    pub(super) fn was_condemned(&self, inference_id: &str, gpu: &str) -> bool {
+        let key = (inference_id.to_owned(), gpu.to_owned());
+        self.lock().death_verdicts.contains_key(&key)
     }
 }
 
@@ -406,7 +413,7 @@ pub struct OversizedLoad {
     pub room_mb: u64,
     /// Number of failures that triggered a temporary refusal.
     pub(crate) failures: u32,
-    /// Set for the temporary refusal after repeated failures
+    /// What is left of the temporary refusal after repeated failures
     /// ([`UnrunnableReplica::refusal_duration`]).
     pub refusal_duration: Option<Duration>,
 }
@@ -417,12 +424,11 @@ impl std::fmt::Display for OversizedLoad {
             return write!(
                 f,
                 "the worker of model {} failed {} times in a row \
-                 on device {}; not loading it there again until {} s \
-                 after the last of those failures",
+                 on device {}; not loading it there again for {} s",
                 self.inference_id,
                 self.failures,
                 self.gpu,
-                duration.as_secs()
+                duration.as_secs_f64().ceil()
             );
         }
         write!(

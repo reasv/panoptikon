@@ -47,7 +47,9 @@ use super::dispatch::{
     run_dispatcher,
 };
 use super::gpu::{GpuInfo, GpuInventory};
-use super::ledger::{Admission, GpuBudgetHealth, LoadReservation, VramBudgets, VramLedger};
+use super::ledger::{
+    Admission, GpuBudgetHealth, LoadReservation, OversizedLoad, VramBudgets, VramLedger,
+};
 use super::prewarm::{PrewarmConfig, PrewarmHealth, PrewarmPool};
 use super::registry::{Registry, RegistryCache, SpawnSpec};
 use super::slot_error::Unattempted;
@@ -207,6 +209,19 @@ impl LoadCooldowns {
         entry.window = window;
         entry.until = now + window;
         Some(window)
+    }
+
+    /// Refuse loads for `window` after repeated worker deaths.
+    fn pause(&mut self, inference_id: &str, failures: u32, error: &str, window: Duration) {
+        self.entries.insert(
+            inference_id.to_owned(),
+            CooldownEntry {
+                failures,
+                last_error: truncate_error(error).into_owned(),
+                until: Instant::now() + window,
+                window,
+            },
+        );
     }
 
     /// A successful load clears the history.
@@ -1308,9 +1323,9 @@ impl ModelManager {
     /// next predict reloads it. The generation guards against a respawn race.
     ///
     /// `deaths` holds each death's GPU and message. The first death on a GPU
-    /// the ledger condemned the model on (it did not fit the card) arms the
-    /// load-failure cooldown with its message, so the reload waits instead of
-    /// respawning on the next item; also when the model was unloaded meanwhile.
+    /// the ledger now refuses the model on (it did not fit the card) sets the
+    /// load-failure cooldown to the rest of that refusal, with its message;
+    /// also when the model was unloaded meanwhile.
     pub(super) fn handle_worker_death(
         &self,
         inference_id: &str,
@@ -1318,22 +1333,15 @@ impl ModelManager {
         deaths: &[Death],
     ) {
         let mut state = self.state.lock().unwrap();
-        let mut window = deaths
-            .iter()
-            .find(|death| {
-                death
-                    .gpu
-                    .as_deref()
-                    .is_some_and(|gpu| self.ledger.was_condemned(inference_id, gpu))
-            })
-            .and_then(|death| {
-                state.cooldowns.note_failure(
-                    inference_id,
-                    &death.message,
-                    &self.cfg.loads,
-                    Instant::now(),
-                )
-            });
+        let mut window = deaths.iter().find_map(|death| {
+            let (left, failures) = self
+                .ledger
+                .refusal_left(inference_id, death.gpu.as_deref()?)?;
+            state
+                .cooldowns
+                .pause(inference_id, failures, &death.message, left);
+            Some(left)
+        });
         let matches = state
             .models
             .get(inference_id)
@@ -1376,15 +1384,9 @@ impl ModelManager {
                     "Worker exited during {failures} consecutive predictions. Check the worker logs and available memory. Reloads are paused for {} s.",
                     limit.as_secs()
                 );
-                state.cooldowns.entries.insert(
-                    inference_id.to_owned(),
-                    CooldownEntry {
-                        failures,
-                        last_error,
-                        window: limit,
-                        until: Instant::now() + limit,
-                    },
-                );
+                state
+                    .cooldowns
+                    .pause(inference_id, failures, &last_error, limit);
                 window = Some(limit);
             }
         }
@@ -1685,6 +1687,17 @@ impl ModelManager {
                     Self::begin_unload(&mut state, &id);
                 }
                 let chain = format!("{error:#}");
+                // Refused after repeated deaths: no further failed load, but
+                // the answer the pause itself gives.
+                if let Some(refusal) = error.downcast_ref::<OversizedLoad>()
+                    && let Some(left) = refusal.refusal_duration
+                {
+                    state
+                        .cooldowns
+                        .pause(inference_id, refusal.failures, &chain, left);
+                    drop(state);
+                    return self.check_load_cooldown(inference_id).and(Err(error));
+                }
                 let window = costed_worker
                     .then(|| {
                         state.cooldowns.note_failure(
@@ -4148,9 +4161,9 @@ metadata.cost.seed_units = 1000000
         manager.shutdown().await;
     }
 
-    /// A death the *ledger* called is a costed load failure: the cooldown
-    /// arms with the verdict's sentence, so the reload waits rather than
-    /// being respawned by the next item. Also when the condemned replica dies
+    /// A death the *ledger* called arms the cooldown with the verdict's
+    /// sentence and its whole wait, so the reload waits rather than being
+    /// respawned by the next item. Also when the condemned replica dies
     /// while an unload drains it, and when it dies while the dispatcher
     /// drains after a death on the other card: the cooldown then names its
     /// death, and a request its window left unsent goes to the cooldown.
@@ -4246,10 +4259,19 @@ metadata.cost.seed_units = 1000000
             let err = predict_one(&manager, id, "k", -1, Some(1), json!("ok"))
                 .await
                 .expect_err("the reload waits for the cooldown");
-            assert!(
-                format!("{err:#}").contains("cooldown"),
-                "and says so: {err:#}"
-            );
+            // For as long as the ledger refuses it, not a first failure's 2 s.
+            let refused = err
+                .downcast_ref::<LoadCooldownError>()
+                .expect("typed refusal");
+            assert!((290..=300).contains(&refused.retry_after_secs), "{refused}");
+            // The same from the ledger itself, once another load cleared it.
+            manager.state.lock().unwrap().cooldowns.clear(id);
+            let err = load(&manager, id, "k", -1).await.expect_err("refused");
+            let again = err
+                .downcast_ref::<LoadCooldownError>()
+                .expect("typed refusal");
+            assert!((290..=300).contains(&again.retry_after_secs), "{again}");
+            assert_eq!(again.failures, refused.failures);
 
             manager.shutdown().await;
         }
@@ -4323,18 +4345,16 @@ metadata.cost.seed_units = 1000000
                 .expect("death cleanup");
             }
             let err = load(manager, id, "k", -1).await.expect_err("refused");
-            if id == "diecpu/test" {
-                assert!(format!("{err:#}").contains("until 60 s"), "{err:#}");
-            } else {
+            let refused = err
+                .downcast_ref::<LoadCooldownError>()
+                .expect("typed refusal");
+            assert_eq!(refused.failures, crashes);
+            assert!((50..=60).contains(&refused.retry_after_secs), "{refused}");
+            if id != "diecpu/test" {
                 // A synthetic GPU pin alone cannot price this torch-free
                 // worker. The manager bounds reloads without a ledger grant.
-                let refused = err
-                    .downcast_ref::<LoadCooldownError>()
-                    .expect("typed refusal");
-                assert_eq!(refused.failures, crashes);
                 let text = format!("{crashes} consecutive predictions");
                 assert!(refused.last_error.contains(&text));
-                assert_eq!(manager.health().load_cooldowns[0].window_secs, 60);
             }
             manager.shutdown().await;
         };

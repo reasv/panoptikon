@@ -907,7 +907,8 @@ therefore differs from a GPU in six ways.
   likelier cause. Three fatal windows on a model and device without a clean
   response trigger a five-minute refusal, even across reloads or different
   batch sizes. A model that has answered gets ten, unless the OS killed it: a
-  few bad files may be neighbours. A
+  few bad files may be neighbours. Requests are told the seconds left, as in
+  any load cooldown, and one it refuses is no failed load. A
   possible memory kill at no more than half the last killed batch does not
   count: the halving is still working. A
   death counts for five minutes after the one before it, so an input that
@@ -1492,7 +1493,7 @@ impl's own kernels have said they cannot execute at this corpus's shapes.
   above) is not loaded on that card again for the load cooldown's ceiling,
   five minutes by default. The refusal always expires: other programs may have
   caused the failures, and no batch can run to prove otherwise while loads are
-  refused. That death arms the same cooldown ladder as a failed load.
+  refused. That death sets the model's load cooldown to the same time.
   One wrinkle: `dtype` is in the profile key, but dtype negotiation
   (Package 1) resolves *during* the load — on the first-ever load of a
   model on a GPU the orchestrator cannot know which dtype's profile to
