@@ -381,6 +381,9 @@ fn budget_health(available: usize, refusals: u64) -> PredictBodyBudgetHealth {
 /// Reservation step for a body without `Content-Length`.
 const PREDICT_BODY_RESERVE_GRANULE: usize = 1024 * 1024;
 
+/// How often an upload is checked for progress.
+const PREDICT_BODY_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The inference routes, path-relative so they can be nested under
 /// `/api/inference` (gateway and standalone mode mount the same router).
 /// axum's body limit is disabled: [`predict`] applies [`PREDICT_BODY_LIMIT`].
@@ -530,6 +533,13 @@ impl BodyReservation {
             .map_or(0, |permit| permit.num_permits())
     }
 
+    fn shrink_to(&mut self, bytes: usize) {
+        if let Some(permit) = self.permit.as_mut() {
+            let unused = permit.num_permits().saturating_sub(bytes);
+            drop(permit.split(unused));
+        }
+    }
+
     /// Reserve up to `wanted` bytes, or say the budget is out; idempotent.
     fn reserve(&mut self, wanted: usize) -> Result<(), PredictBodyError> {
         // A legal request larger than the aggregate budget owns it all.
@@ -664,14 +674,32 @@ async fn collect_within(
     }
     let mut body = std::pin::pin!(body);
     let mut collected = Vec::with_capacity(declared.unwrap_or(0) as usize);
-    while let Some(frame) = body.frame().await {
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(err) => {
+    let mut next_check = tokio::time::Instant::now() + PREDICT_BODY_CHECK;
+    let mut seen = 0;
+    loop {
+        let frame = match tokio::time::timeout_at(next_check, body.frame()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(err))) => {
                 return Err(PredictBodyError::Incomplete(format!(
                     "the request body stream failed: {}",
                     error_chain(&err)
                 )));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                let arrived = collected.len() - seen;
+                if arrived == 0 {
+                    return Err(PredictBodyError::Incomplete(
+                        "the client stopped sending the request body".to_owned(),
+                    ));
+                }
+                // Too slow to hold room for bytes it has only announced.
+                if arrived < PREDICT_BODY_RESERVE_GRANULE {
+                    reservation.shrink_to(collected.len());
+                }
+                seen = collected.len();
+                next_check = tokio::time::Instant::now() + PREDICT_BODY_CHECK;
+                continue;
             }
         };
         // Trailers carry no payload; a body that ends in them is complete.
@@ -688,10 +716,7 @@ async fn collect_within(
     }
     // A chunked body is rounded up during transfer. Do not retain an
     // entire granule for a tiny input while it waits on the worker.
-    if let Some(permit) = reservation.permit.as_mut() {
-        let unused = permit.num_permits().saturating_sub(collected.len());
-        drop(permit.split(unused));
-    }
+    reservation.shrink_to(collected.len());
     Ok((axum::body::Bytes::from(collected), reservation))
 }
 
@@ -2760,6 +2785,67 @@ metadata.cost.unit = "none"
         let (_, held) = collect_within(body, 256, budget).await.unwrap();
         assert_eq!(held.held(), 3);
         assert_eq!(budget.slots.available_permits(), 61);
+    }
+
+    /// A body that announces its length and sends 8 bytes after each pause.
+    struct SlowUpload {
+        announced: u64,
+        pieces: futures_util::stream::BoxStream<'static, axum::body::Bytes>,
+    }
+
+    impl SlowUpload {
+        fn body(announced: u64, pauses: Vec<u64>) -> Body {
+            use futures_util::StreamExt as _;
+            let pieces = futures_util::stream::iter(pauses)
+                .then(|pause| async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+                    axum::body::Bytes::from_static(b"8 bytes.")
+                })
+                .boxed();
+            Body::new(Self { announced, pieces })
+        }
+    }
+
+    impl hyper::body::Body for SlowUpload {
+        type Data = axum::body::Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            use futures_util::StreamExt as _;
+            let piece = self.pieces.poll_next_unpin(cx);
+            piece.map(|piece| piece.map(|bytes| Ok(hyper::body::Frame::data(bytes))))
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            hyper::body::SizeHint::with_exact(self.announced)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_that_stops_gives_back_the_budget_it_announced() {
+        let seconds = |seconds| tokio::time::sleep(std::time::Duration::from_secs(seconds));
+        let budget: &'static BodyBudget = Box::leak(Box::new(BodyBudget::new(80)));
+        let slow = SlowUpload::body(80, vec![20; 10]);
+        let (bytes, reservation) = collect_within(slow, 80, budget)
+            .await
+            .expect("a slow upload is read to its end, however long it takes");
+        assert_eq!((bytes.len(), reservation.held()), (80, 80));
+        drop(reservation);
+
+        let stopped = SlowUpload::body(80, vec![1, u64::MAX / 4]);
+        let stopped = tokio::spawn(collect_within(stopped, 80, budget));
+        seconds(29).await;
+        assert_eq!(budget.slots.available_permits(), 0);
+        seconds(2).await;
+        assert_eq!(budget.slots.available_permits(), 72, "8 bytes arrived");
+        seconds(30).await;
+        assert!(stopped.is_finished(), "nothing came between two checks");
+        let given_up = stopped.await.unwrap();
+        assert!(matches!(given_up, Err(PredictBodyError::Incomplete(_))));
+        assert_eq!(budget.slots.available_permits(), 80);
     }
 
     /// The two bounds on a predict body, and the three answers they produce.

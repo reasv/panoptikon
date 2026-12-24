@@ -784,6 +784,13 @@ inputs and is released when the last of them is dropped. Queued and
 executing work is charged too, and a caller that disconnects does not free
 bytes the dispatcher still holds.
 
+An upload that gets less than 1 MiB further in 30 s (`PREDICT_BODY_CHECK`)
+gives back the budget of the bytes it has only announced, and the rest is
+charged as it arrives. One that gets no byte further is given up as
+`request_incomplete`. A busy line does not look like that: the client offers
+16 KiB per upload at a time (`predict_part`), so the uploads of one HTTP/2
+connection take short turns.
+
 **Four windows, from what the shipped client can legitimately offer.** A
 gateway job holds at most `[jobs] intermediate_data_budget_mb` of loaded
 item data at a time, and those are exactly the bytes its predict bodies
