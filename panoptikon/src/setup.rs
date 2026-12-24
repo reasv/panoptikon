@@ -270,6 +270,7 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
     let lock_hash = current_lock_hash(&managed.uv_lock)?;
     let had_interpreter = venv.join(python_relpath()).is_file();
     let reinstall = needs_reinstall(had_interpreter, options.force, previous, &lock_hash);
+    guard_linked_venv(&venv, options.force, had_interpreter, previous)?;
     if reinstall {
         // Refuse links before uv can follow one while repairing packages.
         recovery_metadata(&venv)?;
@@ -586,12 +587,25 @@ fn guard_managed_venv(venv: &Path) -> Result<()> {
             managed.display()
         );
     }
-    guard_venv_directory(venv)
+    Ok(())
 }
 
-/// A symlink at the managed path could redirect a reinstall into an
-/// unrelated environment. The interpreter *inside* a venv can be a link, and
-/// so can the folder that holds the venv: `runtime/` moved to another disk.
+/// A linked venv is updated in place, but never deleted or recreated through
+/// the link, nor taken over without a sentinel of ours.
+fn guard_linked_venv(
+    venv: &Path,
+    force: bool,
+    had_interpreter: bool,
+    previous: Option<&str>,
+) -> Result<()> {
+    let empty = std::fs::read_dir(venv).is_ok_and(|mut entries| entries.next().is_none());
+    if force || !empty && (!had_interpreter || previous.is_none()) {
+        guard_venv_directory(venv)?;
+    }
+    Ok(())
+}
+
+/// Refuse a link or a file where a real directory is needed.
 fn guard_venv_directory(venv: &Path) -> Result<()> {
     match std::fs::symlink_metadata(venv) {
         Ok(metadata) if metadata.is_dir() => {
@@ -626,11 +640,10 @@ fn site_packages_relpath() -> PathBuf {
     }
 }
 
-/// Inspect only the managed interpreter's package directory. The venv
-/// itself, its layout directories and each .dist-info directory must be
-/// real directories. Files inside them can be uv's links into its cache.
+/// Inspect only the managed interpreter's package directory. Its layout
+/// directories and each .dist-info directory must be real directories.
+/// Files inside them can be uv's links into its cache.
 fn recovery_site_packages(venv: &Path) -> Result<PathBuf> {
-    guard_venv_directory(venv)?;
     let mut site = venv.to_path_buf();
     for component in &site_packages_relpath() {
         site.push(component);
@@ -1898,12 +1911,7 @@ mod tests {
         let active_mode = crate::resources::py_source_mode();
         let active = ManagedPython::for_mode(active_mode).venv;
         let managed = std::path::absolute(&active).unwrap();
-        // A checkout may itself link the managed path to another venv.
-        if managed.is_symlink() {
-            assert!(guard_managed_venv(&managed).is_err());
-        } else {
-            guard_managed_venv(&managed).unwrap();
-        }
+        guard_managed_venv(&managed).unwrap();
 
         let other_mode = match active_mode {
             Dev => Extracted,
@@ -1927,18 +1935,49 @@ mod tests {
         }
     }
 
-    /// A `runtime/` moved to another disk and linked back keeps working; a
-    /// link at the venv itself is refused.
+    /// `runtime/` or the venv itself, moved to another disk and linked back.
     #[cfg(unix)]
     #[test]
-    fn the_folder_holding_the_venv_can_be_a_link() {
+    fn the_venv_and_the_folder_holding_it_can_be_links() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("disk/venv")).unwrap();
         let runtime = root.path().join("runtime");
         std::os::unix::fs::symlink(root.path().join("disk"), &runtime).unwrap();
         recovery_site_packages(&runtime.join("venv")).unwrap();
         std::os::unix::fs::symlink("venv", runtime.join("linked")).unwrap();
-        assert!(recovery_site_packages(&runtime.join("linked")).is_err());
+        recovery_site_packages(&runtime.join("linked")).unwrap();
+    }
+
+    /// A linked environment is updated in place. It is never deleted or
+    /// recreated through the link, and somebody else's is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_venv_is_updated_but_never_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let (disk, venv) = (root.path().join("disk"), root.path().join("venv"));
+        std::os::unix::fs::symlink(&disk, &venv).unwrap();
+        let ours = Some("extra=cpu\npending_extra=cpu\n");
+        assert!(
+            guard_linked_venv(&venv, false, false, None).is_err(),
+            "dangling"
+        );
+        std::fs::create_dir(&disk).unwrap();
+        guard_linked_venv(&venv, false, false, None).unwrap();
+        std::fs::write(disk.join("pyvenv.cfg"), "").unwrap();
+        guard_linked_venv(&venv, false, true, ours).unwrap();
+        assert!(
+            guard_linked_venv(&venv, true, true, ours).is_err(),
+            "--force"
+        );
+        assert!(
+            guard_linked_venv(&venv, false, false, ours).is_err(),
+            "no interpreter"
+        );
+        assert!(
+            guard_linked_venv(&venv, false, true, None).is_err(),
+            "not ours"
+        );
+        guard_linked_venv(&disk, true, true, ours).unwrap();
     }
 
     /// Only a sync that touched the packages makes the next start reinstall

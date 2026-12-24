@@ -23,6 +23,7 @@ Architecture (current)
   with a missing or pending sentinel need a locked `--reinstall` of the full
   selection because uv can leave valid metadata beside partial packages.
   Keep recovery in the managed venv. Reject linked package directories.
+  A linked venv may be updated, but never deleted or recreated.
   Inspect duplicate torch, torchvision and torchaudio metadata before
   publishing completion. Python can select an obsolete empty directory
   first. Use only nonrecursive removal of empty locked duplicates beside

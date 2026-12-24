@@ -1224,9 +1224,11 @@ location, relative to the working directory like every other path; a
    ROCm 7.2 wheels; the committed `uv.lock` is authoritative and covers all
    variants). Child output streams to the log.
 
-Setup operates only on the active managed venv. It refuses a symlink at
-the venv directory and leaves custom `[inference_local].python` interpreters
-alone. By default, `panoptikon setup` always syncs. Use `--if-needed` to
+Setup operates only on the active managed venv, and leaves custom
+`[inference_local].python` interpreters alone. The venv directory can be a
+link to another disk: setup updates the packages in it, but refuses to
+delete or recreate an environment through the link, or to change one without
+its completion file. By default, `panoptikon setup` always syncs. Use `--if-needed` to
 skip an already complete environment with a matching lock and any explicitly
 requested wheels. `--force` deletes and rebuilds the managed venv even with
 `--if-needed`.
