@@ -643,6 +643,8 @@ struct GrantCharge {
     peak_occupants: u32,
     /// Less work in hand than the budget admitted.
     queue_bound: bool,
+    /// [`WindowUnits::next`].
+    next_units: u64,
     /// The user's item count, rather than a device budget, set this size.
     user_bound: bool,
     /// `dispatch::MAX_WINDOW_BYTES` closed this window: its batches count, but

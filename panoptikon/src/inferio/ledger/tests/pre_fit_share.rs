@@ -385,6 +385,7 @@ fn measured_non_count_windows_book_only_the_capped_batch() {
                     WindowUnits {
                         total: 2048,
                         largest: 120,
+                        next: 0,
                     },
                     Some(2),
                     1,

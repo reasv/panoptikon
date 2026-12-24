@@ -1325,6 +1325,8 @@ A search still has to wait for the window in progress. When the batches of a
 model are slow, a window therefore holds fewer than three of them: as many as
 run within about two seconds at the pace of the last window, but at least one.
 Such a job also tries no larger batch for a minute after a search.
+A window cut this way with a request left waiting counts as a full one
+(`WindowUnits::next`), though whole requests seldom fill its batch exactly.
 
 A fatal failure retires the replica set. The dispatcher lets healthy
 windows finish within `unload_grace` and keeps their results. When the

@@ -321,12 +321,14 @@ fn request_units(inputs: &[WorkerInput], cost: &CostDimension) -> WindowUnits {
         Some(CostAggregation::Count) | None => WindowUnits {
             total: inputs.len() as u64,
             largest: u64::from(!inputs.is_empty()),
+            next: 0,
         },
         Some(
             CostAggregation::Sum | CostAggregation::TiledSum(_) | CostAggregation::MaxTimesCount,
         ) => per_item.fold(WindowUnits::default(), |acc, units| WindowUnits {
             total: acc.total.saturating_add(units),
             largest: acc.largest.max(units),
+            next: 0,
         }),
     }
 }
@@ -794,6 +796,9 @@ pub(crate) async fn run_dispatcher(
                 last_shape = shape;
             }
             let byte_closed = closed_on_bytes(&shapes, take, window_bytes, bounds);
+            let next = (shapes.get(take))
+                .filter(|next| bounds != full && next.cap == cap)
+                .map_or(0, |next| next.units);
             let items = u32::try_from(window_items).unwrap_or(u32::MAX);
             // Granted before hand-off, so no headroom is promised twice.
             let plan = match &replica.admission {
@@ -809,6 +814,7 @@ pub(crate) async fn run_dispatcher(
                         WindowUnits {
                             total: window_units,
                             largest,
+                            next,
                         },
                         cap,
                         window.len(),
@@ -865,6 +871,7 @@ pub(crate) async fn run_dispatcher(
             if window_target.is_some()
                 && window_units < bounds.units
                 && !byte_closed
+                && next == 0
                 && !after_search
             {
                 ctx.stats.queue_bound_windows.fetch_add(1, Relaxed);
@@ -2175,7 +2182,8 @@ mod tests {
             request_units(&mixed, &token(Some(CostAggregation::MaxTimesCount))),
             WindowUnits {
                 total: 101,
-                largest: 100
+                largest: 100,
+                next: 0
             }
         );
         let bytes = vec![sized(1000), json_input(json!("abcd"))];

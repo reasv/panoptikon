@@ -174,6 +174,7 @@ fn single_item_window(
             WindowUnits {
                 total: units,
                 largest: units,
+                next: 0,
             },
             None,
             1,
@@ -1455,6 +1456,7 @@ fn an_item_cap_prices_a_single_batch_of_non_count_content() {
                     WindowUnits {
                         total: 480,
                         largest: 120,
+                        next: 0,
                     },
                     cap,
                     1,
@@ -1494,6 +1496,7 @@ fn the_largest_input_books_its_host_cost_up_to_the_available_room() {
                 WindowUnits {
                     total: 130,
                     largest: 100,
+                    next: 0,
                 },
                 None,
                 1,
@@ -3657,6 +3660,7 @@ fn a_model_without_a_host_ram_cost_still_grows() {
                 let window_units = WindowUnits {
                     total: u64::MAX,
                     largest: units_per_item,
+                    next: 0,
                 };
                 let token = admission
                     .request_grant_byte_bound(window_units, None, 1, 0, false)

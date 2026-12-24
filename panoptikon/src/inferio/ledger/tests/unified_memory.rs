@@ -3187,6 +3187,7 @@ fn a_metal_text_grant_covers_dense_text() {
                 WindowUnits {
                     total: 256,
                     largest,
+                    next: 0,
                 },
                 None,
                 1,

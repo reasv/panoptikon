@@ -160,6 +160,7 @@ fn a_kill_on_one_large_input_leaves_a_size_that_can_grow() {
         let units = WindowUnits {
             total,
             largest: image,
+            next: 0,
         };
         let token = next
             .request_grant_byte_bound(units, None, 1, 0, false)

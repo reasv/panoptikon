@@ -11,6 +11,9 @@ use crate::log_throttle::LogThrottle;
 pub struct WindowUnits {
     pub total: u64,
     pub largest: u64,
+    /// Of the waiting request a window cut for time left out, else 0. Such a
+    /// window is one of its whole batch size, though it holds a little less.
+    pub next: u64,
 }
 
 /// A window can wait only in its dispatcher task, outside the ledger
@@ -208,6 +211,7 @@ impl VramLedger {
             // The window can contain several batches. A capped batch
             // cannot exceed that many copies of its largest item, even
             // when smaller items are padded up to that size.
+            let total = window_units.total.saturating_add(window_units.next);
             let content = match item_cap.or(user_cap_items) {
                 Some(cap) => {
                     let largest = if entry.aggregation == CostAggregation::Count {
@@ -215,11 +219,9 @@ impl VramLedger {
                     } else {
                         window_units.largest
                     };
-                    window_units
-                        .total
-                        .min(largest.saturating_mul(u64::from(cap)))
+                    total.min(largest.saturating_mul(u64::from(cap)))
                 }
-                None => window_units.total,
+                None => total,
             };
             let size_asked = Self::size_locked(&state, entry, pressure);
             // A pending trial and a speculative doubling when room
@@ -516,6 +518,7 @@ impl VramLedger {
                         user_bound: aggregation == CostAggregation::Count
                             && unit_budget < capped
                             && user_cap_items.map(u64::from) == Some(unit_budget),
+                        next_units: window_units.next,
                         byte_bound,
                         ram_mb,
                         ram_bound,

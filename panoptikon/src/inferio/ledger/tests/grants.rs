@@ -21,6 +21,7 @@ fn an_indivisible_input_increases_the_reservation_but_not_the_packing_target() {
                 WindowUnits {
                     total: 1024,
                     largest,
+                    next: 0,
                 },
                 None,
                 1,
@@ -68,6 +69,7 @@ fn a_dense_text_input_is_booked_at_the_token_cap_on_a_discrete_gpu() {
                 WindowUnits {
                     total: 256,
                     largest,
+                    next: 0,
                 },
                 None,
                 1,

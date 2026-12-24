@@ -496,9 +496,19 @@ impl VramLedger {
             })
             .filter(|ratio| ratio.is_finite())
             .map_or(1.0, |ratio| ratio.max(1.0));
+        let last_seq = samples.last().map(|sample| sample.seq);
         for sample in samples {
             new_watermark = new_watermark.max(sample.seq);
             let measurement = &sample.measurement;
+            // Past the budget with the next item or, for the last batch of a
+            // window cut for time, with the request that was left out.
+            let next_over_budget = measurement.next_over_budget
+                || window.is_some_and(|charge| {
+                    let units = measurement.units.unwrap_or(0);
+                    charge.next_units > 0
+                        && Some(sample.seq) == last_seq
+                        && units.saturating_add(charge.next_units) > charge.unit_budget
+                });
             if gpu == cpu::DEVICE_KEY
                 && let Some(entry) = state.workers.get_mut(&worker)
             {
@@ -662,8 +672,7 @@ impl VramLedger {
                 _ => None,
             };
             let full = budget_floor.is_some_and(|floor| {
-                measurement.units.is_some_and(|units| units >= floor)
-                    || measurement.next_over_budget
+                measurement.units.is_some_and(|units| units >= floor) || next_over_budget
             });
             let units = measurement.units.filter(|units| *units > 0);
             // The batch's envelope in host RAM, over the baseline. A batch
@@ -703,7 +712,7 @@ impl VramLedger {
                 && let (Some(units), Some(duration_ms), Some(full_batch)) =
                     (units, measurement.duration_ms, full_batch)
                 && duration_ms > 0.0
-                && (units >= full_batch || measurement.next_over_budget)
+                && (units >= full_batch || next_over_budget)
             {
                 // A batch the next item would have pushed past the budget is,
                 // for the gain rule's sizes, a batch of that budget: with
@@ -711,7 +720,7 @@ impl VramLedger {
                 // needs FULL_BATCH_RATIO of a size. Only one over half the
                 // budget counts so: a smaller one stays at its own size.
                 // The rate keeps the units that ran.
-                let at_budget = measurement.next_over_budget
+                let at_budget = next_over_budget
                     && window.is_some_and(|charge| units.saturating_mul(2) > charge.unit_budget);
                 throughput.push(ThroughputSample {
                     units: if at_budget {

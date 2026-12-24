@@ -563,6 +563,7 @@ fn a_byte_closed_window_records_its_anchor_without_earning_a_step() {
                     WindowUnits {
                         total: 4,
                         largest: 1,
+                        next: 0,
                     },
                     None,
                     1,
@@ -800,6 +801,27 @@ fn a_batch_with_no_room_for_the_next_item_counts_as_full() {
         None,
         "a window the queue sized still sets no working size"
     );
+}
+
+/// A window cut for time holds whole requests, so less than its one batch,
+/// and leaves one waiting. It is a full window, not one of a short queue.
+#[test]
+fn a_window_cut_for_time_counts_as_full() {
+    for (next, working) in [(0, None), (700_000, Some(2_000_000))] {
+        let (ledger, handle, admission) = ramping_from_seed(2_000_000);
+        let units = WindowUnits {
+            total: 1_400_000,
+            largest: 700_000,
+            next,
+        };
+        let token = admission
+            .request_grant_byte_bound(units, None, 1, 0, false)
+            .expect("granted");
+        let batch = measurement(1_400_000, 0, 110);
+        handle.lock().unwrap().record_measurements(vec![batch]);
+        token.finish(WindowOutcome::Responded { oom: None });
+        assert_eq!(ledger.health()[0].workers[0].knee_units, working);
+    }
 }
 
 /// Below the floor and below a ratchet anchor this GPU never reached cleanly,

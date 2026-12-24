@@ -1151,6 +1151,7 @@ impl Admission {
             WindowUnits {
                 total: window_units,
                 largest: 1,
+                next: 0,
             },
             user_cap_items,
             window_requests,

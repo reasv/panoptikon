@@ -356,6 +356,7 @@ fn a_memory_blind_window_describes_no_throughput_curve() {
         room_bound: false,
         peak_occupants: 0,
         queue_bound: false,
+        next_units: 0,
         user_bound: false,
         byte_bound: false,
         ram_mb: 0,
