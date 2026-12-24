@@ -285,6 +285,12 @@ impl InferenceFailure {
         self.kind.as_deref() == Some(BODY_BUDGET_KIND)
     }
 
+    /// The server tried to load the model and could not. Every version words
+    /// it like this.
+    pub fn is_failed_load(&self) -> bool {
+        self.status == 500 && self.message.starts_with("Failed to load model")
+    }
+
     /// Not part of [`Self::is_unattempted`]: re-sending the same bytes gets
     /// the same answer. The sender splits the batch
     /// (`jobs::extraction::run_chunked_inference`).

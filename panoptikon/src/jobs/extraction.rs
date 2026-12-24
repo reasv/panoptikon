@@ -984,21 +984,34 @@ async fn run_extraction_job_inner(
             reply,
         })
         .await?;
-        let load_result = {
-            // Bump the generation under the batch slot; older unloads abort.
-            let _slot = lock_batch_slot().await;
-            begin_batch_load();
-            context
-                .pool
-                .load_model_all(
-                    &model.setter_name,
-                    CACHE_KEY,
-                    CACHE_LRU_SIZE,
-                    CACHE_TTL_SECS,
-                    // No lazy prewarming: it would keep a worker warm.
-                    Some(false),
-                )
-                .await
+        let mut tries = [0; 2];
+        let load_result = loop {
+            let result = {
+                // Bump the generation under the batch slot; older unloads abort.
+                let _slot = lock_batch_slot().await;
+                begin_batch_load();
+                context
+                    .pool
+                    .load_model_all(
+                        &model.setter_name,
+                        CACHE_KEY,
+                        CACHE_LRU_SIZE,
+                        CACHE_TTL_SECS,
+                        // No lazy prewarming: it would keep a worker warm.
+                        Some(false),
+                    )
+                    .await
+            };
+            let Some(wait) = (result.as_ref().err()).and_then(|err| retry_wait(err, &mut tries))
+            else {
+                break result;
+            };
+            tracing::warn!(
+                model = %model.setter_name,
+                wait_secs = wait.as_secs(),
+                "the model could not be loaded; trying again"
+            );
+            tokio::time::sleep(wait).await;
         };
         if let Err(err) = load_result {
             return Err(ApiError::internal(load_failure_reason(
@@ -2039,10 +2052,11 @@ struct ItemInference {
     slot_errors: Vec<PredictSlotError>,
 }
 
-/// One item's inference. Two failures that are not about the item are handled
-/// first: work left undone (per `InferenceFailure::warrants_resubmission`) is
+/// One item's inference. Failures that are not about the item are handled
+/// first: a failed load and a silent server are waited out ([`retry_wait`]),
+/// work left undone (per `InferenceFailure::warrants_resubmission`) is
 /// re-submitted once, one input per batch if a worker died holding it, and a
-/// load-failure cooldown aborts the job. An item the worker died holding then
+/// longer cooldown aborts the job. An item the worker died holding then
 /// fails with that death; any other was not tried (`Ok(None)`).
 /// See docs/failed-media-retry-design.md, "The other half: failures with no
 /// verdict".
@@ -2064,6 +2078,7 @@ async fn run_item_inference(
     let mut batch_cap = batch_cap;
     let mut requeued = false;
     let mut death: Option<anyhow::Error> = None;
+    let mut tries = [0; 2];
     loop {
         if abort.is_set() {
             return death.map_or(Ok(None), Err);
@@ -2084,12 +2099,16 @@ async fn run_item_inference(
             Err(err) if err.is::<StoppedBeforeSend>() => {
                 return death.map_or(Ok(None), Err);
             }
-            Err(err) if err.is::<crate::inferio_client::PeerFrozen>() => {
-                abort.freeze();
-                return Err(err);
-            }
             Err(err) => err,
         };
+        if let Some(wait) = retry_wait(&err, &mut tries) {
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        if err.is::<crate::inferio_client::PeerFrozen>() {
+            abort.freeze();
+            return Err(err);
+        }
         let died = inference_failure(&err).is_some_and(|failure| failure.is_worker_death());
         *worker_died_out |= died;
         match classify_item_failure(&err, requeued) {
@@ -2135,6 +2154,41 @@ async fn run_item_inference(
             }
         }
     }
+}
+
+/// How often an item, or the job's first load, is sent when the model does
+/// not load.
+const LOAD_TRIES: u32 = 4;
+
+/// How often it is sent while the server is silent, 10 s apart.
+const SILENT_TRIES: u32 = 10;
+
+/// The longest pause a job waits out. Longer ones follow repeated crashes.
+const LONGEST_PAUSE_SECS: u64 = 30;
+
+/// A second of a pause; tests do not wait that long.
+const PAUSE_SECOND: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+
+/// How long to wait before the next try: after a failed load the pause the
+/// server asks for, and longer each time. `None` for every other failure.
+/// `tries` counts the times without an answer and the failed loads so far.
+fn retry_wait(err: &anyhow::Error, tries: &mut [u32; 2]) -> Option<Duration> {
+    let [silent, loads] = tries;
+    if err.is::<crate::inferio_client::PeerFrozen>() {
+        *silent += 1;
+        return (*silent < SILENT_TRIES).then(|| PAUSE_SECOND * 10);
+    }
+    let failure = inference_failure(err)?;
+    let pause = if failure.is_load_cooldown() {
+        failure.retry_after_secs?
+    } else if failure.is_failed_load() {
+        0
+    } else {
+        return None;
+    };
+    *loads += 1;
+    (*loads < LOAD_TRIES && pause <= LONGEST_PAUSE_SECS)
+        .then(|| PAUSE_SECOND * (pause.max(1 << *loads) as u32 + 1))
 }
 
 /// What a failed predict means for the item and the job.
@@ -5469,6 +5523,80 @@ mod tests {
                 "no duplicate output for {id}"
             );
         }
+    }
+
+    /// One bad moment of the model costs no item: a load that fails and the
+    /// pause after it are waited out. A long pause is not, nor a fifth try.
+    #[tokio::test]
+    async fn a_failed_load_is_tried_again() {
+        use axum::{Router, http::StatusCode, http::header, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        const FAILED: &str = r#"{"detail":"Failed to load model: no memory"}"#;
+        const PAUSED: &str = r#"{"detail":{"kind":"load_cooldown","message":"wait"}}"#;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/api/inference/predict/test/clip",
+            post(move || {
+                let (status, pause, body) = match seen.fetch_add(1, SeqCst) {
+                    0 => (StatusCode::INTERNAL_SERVER_ERROR, "", FAILED),
+                    1 => (StatusCode::SERVICE_UNAVAILABLE, "1", PAUSED),
+                    2 => (StatusCode::OK, "", r#"{"outputs":[[1.0]]}"#),
+                    _ => (StatusCode::SERVICE_UNAVAILABLE, "300", PAUSED),
+                };
+                let json = (header::CONTENT_TYPE, "application/json");
+                async move { (status, [json, (header::RETRY_AFTER, pause)], body) }
+            }),
+        );
+        let listener = crate::inferio_client::tests::loopback_listener().await;
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pool = InferencePool::new(vec![crate::config::InferenceEndpointConfig {
+            base_url,
+            weight: 1.0,
+            use_for_jobs: true,
+        }])
+        .unwrap();
+        let abort = JobAbort::default();
+        let item = async || {
+            run_item_inference(
+                "test/clip",
+                &pool,
+                &Arc::new(UnitBudget::new(64)),
+                64,
+                None,
+                &[InferenceInput::new(serde_json::json!({}), None)],
+                &Arc::new(Mutex::new(JobCounters::default())),
+                &abort,
+                &mut false,
+                &mut false,
+            )
+            .await
+        };
+        assert!(item().await.unwrap().is_some());
+        assert_eq!(calls.load(SeqCst), 3);
+        assert!(!abort.is_set());
+        let started = std::time::Instant::now();
+        assert!(item().await.unwrap().is_none());
+        assert!(abort.is_set() && started.elapsed() < Duration::from_secs(2));
+
+        let failed = crate::inferio_client::InferenceFailure::parse(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            FAILED,
+        );
+        let failed = anyhow::Error::new(failed).context("on all endpoints");
+        let secs = |n| Some(PAUSE_SECOND * n);
+        let silent = anyhow::Error::new(crate::inferio_client::PeerFrozen);
+        let mut tries = [0; 2];
+        for wait in std::iter::repeat_n(secs(10), 9).chain([None]) {
+            assert_eq!(retry_wait(&silent, &mut tries), wait);
+        }
+        for wait in [secs(3), secs(5), secs(9), None] {
+            assert_eq!(retry_wait(&failed, &mut tries), wait);
+        }
+        assert_eq!(retry_wait(&typed_failure(None), &mut [0; 2]), None);
     }
 
     /// The cooldown that repeated crashes start stops the job. An item the

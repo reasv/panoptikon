@@ -331,8 +331,9 @@ A connection lost more than 5 seconds after the request was sent
 long prediction looks like this, and the server may still be computing it.
 
 A load-failure cooldown (`LOAD_COOLDOWN_KIND`) is the one 503 that must not be
-retried: the server is naming when to come back, and a caller that keeps
-asking burns the whole cooldown window one request at a time.
+retried here: the server is naming when to come back, and a caller that keeps
+asking burns the whole cooldown window one request at a time. A job waits out
+a short one (`jobs::extraction::retry_wait`).
 
 A 429 is a rate limit, usually a proxy's. An ordinary 502 or 503 can
 indicate an overloaded server, a proxy's upstream connection limit or a
@@ -572,8 +573,9 @@ health check when the connection cannot see it.
   head had arrived and the body stalled. A load, metadata or cache call whose
   JSON body stalls is cut off the same way. Until a check answers again (one
   INFO), new requests fail without being sent, except one at a time that
-  starts a check and waits for its verdict (at most one check deadline). A job
-  stops preparing items once every endpoint it uses is declared frozen. It
+  starts a check and waits for its verdict (at most one check deadline). While
+  every endpoint a job uses is declared frozen, it sends its items nine more
+  times, 10 seconds apart, and then stops preparing new ones. It
   ends `partial` if some item succeeded, or `failed` if none had, with the
   unfinished items owed either way. A search fails with 504 `Could not reach
   the inference server at …: it did not answer 2 health checks in a row`.

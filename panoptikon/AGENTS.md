@@ -256,8 +256,9 @@ Behavior (important)
 - Retries for HTTP 429, 502 and ordinary 503 responses use the bounded
   client backoff. Do not isolate individual inputs for these statuses.
   The per-item audit uses fixed local guidance on rate limits, proxy
-  connection limits and queue timeouts. A 503 `load_cooldown` aborts the
-  job and supplies a retry time.
+  connection limits and queue timeouts. A 503 `load_cooldown` supplies a
+  retry time. A job waits out up to 30 seconds, sends each item at most four
+  times, then stops.
 - A predict that receives HTTP 504 may still be running upstream. Keep the
   client's gateway timeout classification in sync with the endpoint pool and
   extraction. Skip failover and retries. Do not isolate individual inputs or treat

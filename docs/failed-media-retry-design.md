@@ -420,10 +420,15 @@ Three changes, none of which touch the ledger's rule:
    marker, a read-only startup or a crash between the initial database
    commit and marker publication can leave recovery to that sweep.
 
-A **load-failure cooldown** (`detail.kind = "load_cooldown"`, HTTP 503 with
-`Retry-After`) stops the job. Its reason names the model, retry instant and
-last error. If every inference endpoint stops answering its health checks,
-the job stops preparing more items. It reports `partial` if any item
+A **model that does not load** is tried again: another program may hold the
+GPU for a moment, or a download may break off. The job, at its start, and each
+item send up to four tries, 3, 5 and 9 seconds apart, or as long as the
+**load-failure cooldown** (`detail.kind = "load_cooldown"`, HTTP 503 with
+`Retry-After`) asks for. After the last try, or when the cooldown is longer
+than 30 seconds, as after repeated crashes, the job stops. Its reason names the
+model, retry instant and last error. If every inference endpoint stops
+answering its health checks, each item is sent nine more times, 10 seconds
+apart. Then the job stops preparing more items. It reports `partial` if any item
 succeeded and `failed` otherwise. Rerunning the job selects unfinished work.
 
 #### Files that crash the worker
