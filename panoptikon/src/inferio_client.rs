@@ -435,6 +435,10 @@ pub(crate) const INFERENCE_MAX_CONCURRENT_REQUESTS: usize = 4 * H2_STREAMS_PER_C
 pub(crate) const INFERENCE_MAX_CONCURRENT_STREAMS: usize =
     INFERENCE_CONNECTION_LANES * H2_STREAMS_PER_CONNECTION;
 
+/// Requests that belong to no job, such as searches and model loads, sent at
+/// the same time. They have their own limit: a job fills the gates.
+const REQUESTS_BESIDE_JOBS: usize = 32;
+
 /// One HTTP/2 connection and its current load; the client is built lazily.
 #[derive(Debug)]
 struct Lane {
@@ -684,6 +688,7 @@ struct EndpointRuntime {
     last_probe: std::sync::Mutex<(u64, Transport)>,
     h2_gate: RequestGate,
     h1_gate: RequestGate,
+    beside_jobs: Arc<tokio::sync::Semaphore>,
     probe_log: LogThrottle,
     predict_log: LogThrottle,
     stall_log: LogThrottle,
@@ -820,12 +825,13 @@ pub struct InferenceTransportHealth {
     pub frozen_since: Option<String>,
 }
 
-/// One admitted request's gate permit and lane, both returned on `Drop`.
+/// One admitted request's permit and lane, both returned on `Drop`.
 struct EndpointLease {
     endpoint: Arc<EndpointRuntime>,
     lane: Option<usize>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    transport: Transport,
+    /// The gate a job's permit is from.
+    gate: Option<Transport>,
 }
 
 impl Drop for EndpointLease {
@@ -833,8 +839,8 @@ impl Drop for EndpointLease {
         if let Some(lane) = self.lane.take() {
             self.endpoint.h2[lane].in_flight.fetch_sub(1, Relaxed);
         }
-        if let Some(permit) = self.permit.take() {
-            self.endpoint.gate(Some(self.transport)).release(permit);
+        if let (Some(permit), Some(_)) = (self.permit.take(), self.gate) {
+            self.endpoint.gate(self.gate).release(permit);
         }
     }
 }
@@ -981,6 +987,7 @@ fn endpoint_runtime(base_url: &str, checks: HealthCheckTiming) -> Result<Arc<End
         last_probe: std::sync::Mutex::new((0, Transport::Http11)),
         h2_gate: RequestGate::new(INFERENCE_MAX_CONCURRENT_STREAMS),
         h1_gate: RequestGate::new(http1_request_capacity(crate::rlimit::soft_nofile_limit())),
+        beside_jobs: Arc::new(tokio::sync::Semaphore::new(REQUESTS_BESIDE_JOBS)),
         probe_log: LogThrottle::new(
             format!("could not reach the inference endpoint {base_url}"),
             tracing::Level::WARN,
@@ -1515,47 +1522,32 @@ impl InferenceApiClient {
 
     /// The clients for the transport in use plus a concurrency permit, taken on
     /// both transports: the job sizes its window once, so HTTP/1.1 can arrive
-    /// under an h2-sized window.
-    async fn active(&self) -> (Transport, EndpointClients, EndpointLease) {
+    /// under an h2-sized window. Only the requests of a job go through a gate.
+    async fn active(&self, job: bool) -> (Transport, EndpointClients, EndpointLease) {
         let transport = self.transport().await;
-        match transport {
-            Transport::H2c => {
-                let permit = Arc::clone(&self.endpoint.h2_gate.permits)
-                    .acquire_owned()
-                    .await
-                    .ok();
-                // After the permit, so the choice sees the load that will run.
-                let lane = self.endpoint.pick_lane();
-                self.endpoint.h2[lane].in_flight.fetch_add(1, Relaxed);
-                let clients = self.endpoint.lane_clients(lane);
-                (
-                    transport,
-                    clients,
-                    EndpointLease {
-                        endpoint: Arc::clone(&self.endpoint),
-                        lane: Some(lane),
-                        permit,
-                        transport,
-                    },
-                )
-            }
-            Transport::Http11 => {
-                let permit = Arc::clone(&self.endpoint.h1_gate.permits)
-                    .acquire_owned()
-                    .await
-                    .ok();
-                (
-                    transport,
-                    self.endpoint.h1.clone(),
-                    EndpointLease {
-                        endpoint: Arc::clone(&self.endpoint),
-                        lane: None,
-                        permit,
-                        transport,
-                    },
-                )
-            }
-        }
+        let gate = job.then_some(transport);
+        let permits = match gate {
+            Some(_) => &self.endpoint.gate(gate).permits,
+            None => &self.endpoint.beside_jobs,
+        };
+        let permit = Arc::clone(permits).acquire_owned().await.ok();
+        // After the permit, so the choice sees the load that will run.
+        let lane = transport.is_multiplexed().then(|| {
+            let lane = self.endpoint.pick_lane();
+            self.endpoint.h2[lane].in_flight.fetch_add(1, Relaxed);
+            lane
+        });
+        let clients = match lane {
+            Some(lane) => self.endpoint.lane_clients(lane),
+            None => self.endpoint.h1.clone(),
+        };
+        let lease = EndpointLease {
+            endpoint: Arc::clone(&self.endpoint),
+            lane,
+            permit,
+            gate,
+        };
+        (transport, clients, lease)
     }
 
     /// Update both gates in case the endpoint changes transport mid-job.
@@ -1610,7 +1602,7 @@ impl InferenceApiClient {
         loop {
             let form = build_predict_form(inputs).await?;
             // Per attempt; every `continue` drops the lease before backing off.
-            let (transport, clients, lease) = self.active().await;
+            let (transport, clients, lease) = self.active(remaining_items.is_some()).await;
             let send = clients.raw.post(&url).query(&query).multipart(form).send();
             let send = self.until_answered(send);
             let response = await_warning_while_stalled(send, STALL_WARN_AFTER, |waited| {
@@ -1790,7 +1782,7 @@ impl InferenceApiClient {
         if let Some(prewarm) = prewarm {
             query.push(("prewarm", prewarm.to_string()));
         }
-        let (_transport, clients, _slot) = self.active().await;
+        let (_transport, clients, _slot) = self.active(false).await;
         let response = self
             .checked_send(
                 clients.middleware.put(url).query(&query).send(),
@@ -1802,7 +1794,7 @@ impl InferenceApiClient {
 
     pub async fn unload_model(&self, inference_id: &str, cache_key: &str) -> Result<Value> {
         let url = format!("{}/cache/{}/{}", self.api_url, cache_key, inference_id);
-        let (_transport, clients, _slot) = self.active().await;
+        let (_transport, clients, _slot) = self.active(false).await;
         let response = self
             .checked_send(
                 clients.middleware.delete(url).send(),
@@ -1814,7 +1806,7 @@ impl InferenceApiClient {
 
     pub async fn clear_cache(&self, cache_key: &str) -> Result<Value> {
         let url = format!("{}/cache/{}", self.api_url, cache_key);
-        let (_transport, clients, _slot) = self.active().await;
+        let (_transport, clients, _slot) = self.active(false).await;
         let response = self
             .checked_send(
                 clients.middleware.delete(url).send(),
@@ -1828,7 +1820,7 @@ impl InferenceApiClient {
     #[allow(dead_code)]
     pub async fn get_cached_models(&self) -> Result<Value> {
         let url = format!("{}/cache", self.api_url);
-        let (_transport, clients, _slot) = self.active().await;
+        let (_transport, clients, _slot) = self.active(false).await;
         let response = self
             .checked_send(
                 clients.middleware.get(url).send(),
@@ -1866,7 +1858,7 @@ impl InferenceApiClient {
 
     async fn fetch_metadata(&self) -> Result<Value> {
         let url = format!("{}/metadata", self.api_url);
-        let (_transport, clients, _slot) = self.active().await;
+        let (_transport, clients, _slot) = self.active(false).await;
         let response = self
             .checked_send(
                 clients.middleware.get(url).send(),
@@ -1878,7 +1870,7 @@ impl InferenceApiClient {
 
     pub async fn get_external_inputs(&self) -> Result<Value> {
         let url = format!("{}/external-inputs", self.api_url);
-        let (_transport, clients, _slot) = self.active().await;
+        let (_transport, clients, _slot) = self.active(false).await;
         let response = self
             .checked_send(
                 clients.middleware.get(url).send(),
@@ -1893,7 +1885,7 @@ impl InferenceApiClient {
     /// authorization and decoding failures remain errors.
     pub async fn get_external_inputs_optional(&self) -> Result<Option<Value>> {
         let url = format!("{}/external-inputs", self.api_url);
-        let (_transport, clients, _slot) = self.active().await;
+        let (_transport, clients, _slot) = self.active(false).await;
         let response = self
             .checked_send(
                 clients.middleware.get(url).send(),
@@ -2601,7 +2593,16 @@ pub(crate) mod tests {
                 // below what we offer is a *wait*, not an error.
                 inflight.spawn(async move {
                     client
-                        .predict("g/model", "k", 1, 60, None, None, None, &[text_input("x")])
+                        .predict(
+                            "g/model",
+                            "k",
+                            1,
+                            60,
+                            None,
+                            None,
+                            Some(1),
+                            &[text_input("x")],
+                        )
                         .await
                         .expect("the stub answers");
                 });
@@ -2788,7 +2789,16 @@ pub(crate) mod tests {
                 let client = client.clone();
                 inflight.spawn(async move {
                     client
-                        .predict("g/model", "k", 1, 60, None, None, None, &[text_input("x")])
+                        .predict(
+                            "g/model",
+                            "k",
+                            1,
+                            60,
+                            None,
+                            None,
+                            Some(1),
+                            &[text_input("x")],
+                        )
                         .await
                         .expect("the stub answers");
                 });
@@ -4078,7 +4088,7 @@ pub(crate) mod tests {
                 before,
                 INFERENCE_MAX_CONCURRENT_REQUESTS.min(active_gate.ceiling)
             );
-            let (resolved, _clients, lease) = client.active().await;
+            let (resolved, _clients, lease) = client.active(true).await;
             assert_eq!(resolved, transport);
             assert!(
                 lease.permit.is_some(),
@@ -4096,6 +4106,33 @@ pub(crate) mod tests {
             assert_eq!(gate.available_permits(), before);
             assert!(runtime.h2.iter().all(|l| l.in_flight.load(Relaxed) == 0));
         }
+    }
+
+    /// A job fills its gate. A search goes out all the same.
+    #[tokio::test]
+    async fn a_search_does_not_wait_for_the_requests_of_a_job() {
+        let answer = || async { axum::Json(serde_json::json!({"outputs": [1]})) };
+        let listener = loopback_listener().await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = InferenceApiClient::new_with_metadata_cache(url, false).unwrap();
+        *client.endpoint.transport.write().await = Some(Remembered {
+            transport: Transport::Http11,
+            expires: None,
+        });
+        let mut job = Vec::new();
+        while client.endpoint.h1_gate.permits.available_permits() > 0 {
+            job.push(client.active(true).await);
+        }
+        let inputs = [text_input("x")];
+        let predict = |left| client.predict("g/model", "k", 1, 60, None, None, left, &inputs);
+        let wait = Duration::from_millis(500);
+        assert!(tokio::time::timeout(wait, predict(Some(9))).await.is_err());
+        let search = tokio::time::timeout(10 * wait, predict(None)).await;
+        search
+            .expect("the search waited for the job")
+            .expect("answered");
     }
 
     #[test]
@@ -4153,7 +4190,7 @@ pub(crate) mod tests {
         client.observe_desired_in_flight(512);
         let mut held = Vec::new();
         for _ in 0..512 {
-            let (_transport, _clients, lease) = client.active().await;
+            let (_transport, _clients, lease) = client.active(true).await;
             held.push(lease);
         }
         assert_eq!(permits(), 0);

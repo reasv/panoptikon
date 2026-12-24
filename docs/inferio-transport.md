@@ -135,6 +135,7 @@ peer that was merely slow once.
 | `H2_STREAMS_PER_CONNECTION` | 64 | streams offered one lane before the next is recruited |
 | `INFERENCE_MAX_CONCURRENT_REQUESTS` | 256 | the starting point and floor of both gates (HTTP/1.1: at most its descriptor ceiling) |
 | `INFERENCE_MAX_CONCURRENT_STREAMS` | 4096 | ceiling of both gates (lanes x streams); HTTP/1.1 is also capped by descriptors |
+| `REQUESTS_BESIDE_JOBS` | 32 | requests of no job at the same time (searches, loads, settings); they take no permit from a gate |
 
 A "lane" is its own `reqwest::Client` with its own pool, which is the only way
 to make the number real: for HTTP/2 hyper-util's pool hands every caller the
@@ -224,6 +225,10 @@ each lane is its own pool and therefore its own connection.
 
 Every admitted request holds a semaphore permit; queued requests hold none, so
 a queued request costs nothing where an admitted HTTP/1.1 one costs a socket.
+
+Only the predictions of a job go through a gate. A job keeps as many in flight
+as the gate admits, so anything else, above all a search, has a small limit of
+its own (`REQUESTS_BESIDE_JOBS`) and never waits for the job.
 
 Each transport has its own gate (`RequestGate`), and both start at
 `INFERENCE_MAX_CONCURRENT_REQUESTS`. The endpoint publishes a
