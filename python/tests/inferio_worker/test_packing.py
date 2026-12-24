@@ -892,13 +892,13 @@ def test_a_cpu_priced_worker_credits_nothing(monkeypatch):
 def test_a_cpu_priced_worker_keeps_the_ram_reserve_free(tmp_path, monkeypatch):
     """Free RAM counts only above the reserve the grant carries, so a batch
     cannot take the memory the orchestrator left for the rest of the machine.
-    A 128 GiB Linux host with 30 605 MiB available, 6 000 of it reclaimable
-    slab, and a 12 864 MiB reserve has 11 741 MiB to spend.
+    A 128 GiB Linux host with 27 605 MiB available, 6 000 of it reclaimable
+    slab (half counts), and a 12 864 MiB reserve has 11 741 MiB to spend.
     """
     monkeypatch.setattr(sys, "platform", "linux")
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("SReclaimable:    6144000 kB\n")
-    ram = FakeRam(total_mb=128_649, available_mb=30_605, rss_mb=1_200)
+    ram = FakeRam(total_mb=128_649, available_mb=27_605, rss_mb=1_200)
     with cpu_host(ram, meminfo=str(meminfo)):
         live = packing.clamp_to_live_memory(265, 12_607, ram_reserve_mb=12_864)
         assert live.units == 247, "11 741 / 12 607 of 265"
@@ -908,9 +908,9 @@ def test_a_cpu_priced_worker_keeps_the_ram_reserve_free(tmp_path, monkeypatch):
         assert packing.clamp_to_live_memory(768, 36_538, 12_864).units == 247
         assert packing.clamp_to_live_memory(768, 36_538).units == 517, "no reserve"
 
-        ram.available_mb = 6_000 + 12_864 + 12_607
+        ram.available_mb = 3_000 + 12_864 + 12_607
         assert packing.clamp_to_live_memory(265, 12_607, 12_864).clamped is None
-        ram.available_mb = 6_000 + 12_000
+        ram.available_mb = 3_000 + 12_000
         floor = packing.clamp_to_live_memory(265, 12_607, 12_864)
         assert floor.units == 1, "nothing above the reserve: one unit"
 

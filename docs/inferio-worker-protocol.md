@@ -1071,9 +1071,9 @@ falls with the process's own allocation.
 backend C), and it is the degenerate case of the unified model: there is no
 accelerator pool to intersect with, so `total_mb` is physical RAM and
 `free_mb` is the per-platform available RAM, bounded by it: on Linux
-`MemAvailable` less `SReclaimable` (`/proc/meminfo`), because `MemAvailable`
-counts reclaimable slab that the kernel may not free before it kills a
-process, and under strict overcommit (`vm.overcommit_memory = 2`) at most
+`MemAvailable` less half of `SReclaimable` (`/proc/meminfo`), because
+`MemAvailable` counts reclaimable slab that the kernel may not free before it
+kills a process, and under strict overcommit (`vm.overcommit_memory = 2`) at most
 `CommitLimit − Committed_AS`, at least 0, since a private allocation fails
 there while RAM is still free; on Windows the smaller of `ullAvailPhys` and `ullAvailPageFile`
 (`GlobalMemoryStatusEx`); on macOS the kernel-counter formula above, since

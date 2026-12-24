@@ -3074,11 +3074,11 @@ def test_strict_overcommit_bounds_free_ram_by_the_commit_left(
         assert memory.ram_free_total_mb()[0] == 10 * 1024, "a missing row"
 
 
-def test_linux_free_ram_leaves_out_reclaimable_slab(
+def test_linux_free_ram_leaves_out_half_the_reclaimable_slab(
     tmp_path, monkeypatch
 ) -> None:
     # `MemAvailable` (psutil's `available`) counts slab the kernel may not
-    # free in time; `cpu.rs` subtracts the same row.
+    # all free in time; `cpu.rs` subtracts the same half.
     monkeypatch.setattr(sys, "platform", "linux")
     meminfo = tmp_path / "meminfo"
     meminfo.write_text(
@@ -3088,11 +3088,11 @@ def test_linux_free_ram_leaves_out_reclaimable_slab(
     machine = FakeRam(total_mb=128 * 1024, available_mb=30_605)
     with cpu_host(machine, meminfo=str(meminfo)):
         assert memory._reclaimable_slab_bytes() == 6_000 * MIB
-        assert memory.ram_free_total_mb() == (24_605, 128 * 1024)
+        assert memory.ram_free_total_mb() == (27_605, 128 * 1024)
         with mock.patch.object(sys, "platform", "win32"):
             assert memory._reclaimable_slab_bytes() == 0
         # A unified ROCm GPU clamps its GTT by the same figure.
-        assert memory._ram_bounds_bytes()[1] == 24_605 * MIB
+        assert memory._ram_bounds_bytes()[1] == 27_605 * MIB
     # More slab than is available, a row in another unit, no row, no file.
     for text, free_mb in (
         ("SReclaimable:   99999999 kB\n", 0),

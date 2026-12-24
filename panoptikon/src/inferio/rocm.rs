@@ -689,13 +689,13 @@ fn unified_facts(
     })
 }
 
-/// RAM the kernel could deliver now, in MiB: `MemAvailable` less
-/// `SReclaimable`, slab it counts as available but may not free before it
-/// kills a process. `None` without a `MemAvailable` row.
+/// RAM the kernel could deliver now, in MiB: `MemAvailable` less half of
+/// `SReclaimable`, slab it counts as available but may not free in time
+/// before it kills a process. `None` without a `MemAvailable` row.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn ram_deliverable_mb(meminfo: &Path) -> Option<u64> {
     let available = meminfo_mb(meminfo, "MemAvailable")?;
-    Some(available.saturating_sub(meminfo_mb(meminfo, "SReclaimable").unwrap_or(0)))
+    Some(available.saturating_sub(meminfo_mb(meminfo, "SReclaimable").unwrap_or(0) / 2))
 }
 
 /// One `/proc/meminfo` row in whole MiB, or `None`. Rows are
@@ -1632,13 +1632,13 @@ mod tests {
             Some((512, 256)),
             "the same GPU read as discrete never consults the GTT files"
         );
-        // 2 GiB of that RAM is reclaimable slab, which is not deliverable.
+        // 2 GiB of that RAM is reclaimable slab; half counts as deliverable.
         let slab = host(8 * 1024 * 1024);
         let mut rows = fs::read_to_string(&slab.roots.ram.meminfo).unwrap();
         rows.push_str("SReclaimable:    2097152 kB\n");
         fs::write(&slab.roots.ram.meminfo, rows).unwrap();
-        assert_eq!(read_from(&slab, apu(true)), Some((budget, 256 + 6 * 1024)));
-        assert_eq!(ram_deliverable_mb(&slab.roots.ram.meminfo), Some(6 * 1024));
+        assert_eq!(read_from(&slab, apu(true)), Some((budget, 256 + 7 * 1024)));
+        assert_eq!(ram_deliverable_mb(&slab.roots.ram.meminfo), Some(7 * 1024));
         // Plenty of RAM: the GTT term is the driver's own figure again.
         let roomy = host(100 * 1024 * 1024);
         let seen = read_from(&roomy, apu(true));

@@ -1405,8 +1405,8 @@ def _cgroup_file_lru(path: str, keys: tuple[str, ...]) -> int:
 
 def _reclaimable_slab_bytes() -> int:
     """`SReclaimable` from `/proc/meminfo` in bytes; 0 off Linux or if unread.
-    `MemAvailable` counts it, but the kernel may not free it before it kills a
-    process, so the free reading leaves it out, as `cpu.rs` does.
+    `MemAvailable` counts it, but the kernel may not free all of it before it
+    kills a process, so the free reading leaves half of it out, as `cpu.rs` does.
     """
     if not sys.platform.startswith("linux"):
         return 0
@@ -1516,8 +1516,8 @@ def _cgroup_dirs(root: str) -> Iterable[str]:
 def _ram_bounds_bytes(root: str | None = None) -> tuple[int | None, int | None]:
     """`(total, available)` in bytes for a CPU-priced host, or `(None, None)`:
     psutil (macOS available from `mac_available_bytes`, Windows from
-    `windows_available_bytes`; Linux less `SReclaimable`), bounded by the
-    cgroup limit. Must match `cpu.rs`.
+    `windows_available_bytes`; Linux less half of `SReclaimable`), bounded by
+    the cgroup limit. Must match `cpu.rs`.
     """
     memory = _virtual_memory()
     if memory is None:
@@ -1534,7 +1534,7 @@ def _ram_bounds_bytes(root: str | None = None) -> tuple[int | None, int | None]:
         if value is not None:
             available = value
             break
-    available = max(available - _reclaimable_slab_bytes(), 0)
+    available = max(available - _reclaimable_slab_bytes() // 2, 0)
     # A parent can have less room even when the child has a lower limit.
     for directory in _cgroup_dirs(CGROUP_ROOT if root is None else root):
         limit, used = cgroup_limit_used_bytes(directory)

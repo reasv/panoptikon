@@ -758,13 +758,11 @@ systemd’s `MemoryMax`. If another service in the same slice uses RAM,
 the slice can have less memory left than Panoptikon’s own limit allows.
 Restart Panoptikon after changing the limit to refresh the detected capacity.
 
-Panoptikon excludes reclaimable kernel slab from free RAM on Linux and
+Panoptikon counts half of the reclaimable kernel slab as used on Linux and
 asks the kernel to prefer inference workers if it must kill a process.
-Counting slab as used is deliberately cautious: the kernel can usually
-reclaim most of it, and `MemAvailable` already discounts part of it, so on
-a host with large file-system caches (for example after scanning millions
-of files) Auto can hold back several GiB the kernel would have returned,
-and batches stay smaller than they could be.
+The kernel can usually reclaim most of it, but not always in time, above all
+the cache of ZFS. After scanning millions of files Auto can therefore hold
+back some GiB the kernel would have returned.
 The kernel makes the final choice. If you run Panoptikon as your own systemd
 service, set `OOMPolicy=continue`: by default systemd stops the whole service
 when the kernel kills one worker. After a suspected memory kill or a native

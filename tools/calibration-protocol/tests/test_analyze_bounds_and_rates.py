@@ -48,7 +48,7 @@ def _line(t_wall, message, **fields):
 def _mem(t_wall, host_free=40000, **bounds):
     """A sample on a host with plenty free; `bounds` are the new fields."""
     return {"kind": "sample", "t_wall": t_wall, "iso": f"t+{t_wall}", "gpus": [],
-            "mem": {"mem_total_mb": HOST_TOTAL, "mem_available_mb": host_free + 500,
+            "mem": {"mem_total_mb": HOST_TOTAL, "mem_available_mb": host_free + 250,
                     "s_reclaimable_mb": 500, **bounds},
             "procs": []}
 
@@ -102,8 +102,8 @@ def test_the_oracle_applies_the_bounds_cpu_rs_applies():
     assert analyze.oracle_host_free_mb(strict) == 2048
     heuristic = {**strict, "mem": {**strict["mem"], "overcommit_memory": 0}}
     assert analyze.oracle_host_free_mb(heuristic) == 40000
-    # MemAvailable below SReclaimable saturates at 0, as the u64 math does.
-    starved = _mem(1.0, host_free=-400)
+    # MemAvailable below half of SReclaimable saturates at 0, as the u64 math does.
+    starved = _mem(1.0, host_free=-100)
     assert analyze.oracle_host_free_mb(starved) == 0
 
 

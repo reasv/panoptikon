@@ -46,10 +46,10 @@ def _line(t_wall, message, **fields):
 
 
 def _mem(t_wall, free, total=TOTAL, ours=0, reclaimable=1000):
-    """An oracle sample whose MemAvailable - SReclaimable is `free`, with one
+    """An oracle sample whose MemAvailable - SReclaimable / 2 is `free`, with one
     worker of ours holding `ours` MiB resident."""
     return {"kind": "sample", "t_wall": t_wall, "iso": f"t+{t_wall}", "gpus": [],
-            "mem": {"mem_total_mb": total, "mem_available_mb": free + reclaimable,
+            "mem": {"mem_total_mb": total, "mem_available_mb": free + reclaimable // 2,
                     "s_reclaimable_mb": reclaimable},
             "procs": [{"pid": 900, "rss_mb": ours,
                        "cmdline": "python -m inferio_worker", "env": {}}]}

@@ -1655,8 +1655,8 @@ def _number(value: Any) -> Optional[int]:
 
 def oracle_host_free_mb(sample: Dict[str, Any]) -> Optional[int]:
     """Free host RAM in a vramrec sample, as `cpu.rs` counts it
-    (`linux_ram_available_mb`): MemAvailable less SReclaimable (macOS and
-    Windows record no SReclaimable), within the commit left under strict
+    (`linux_ram_available_mb`): MemAvailable less half of SReclaimable (macOS
+    and Windows record none), within the commit left under strict
     overcommit (`overcommit_memory` 2) and the cgroup's room, where the
     sample recorded them (vramrec since 2026-12-19; older samples carry
     neither, and `_host_scope` then shows the gap)."""
@@ -1664,7 +1664,7 @@ def oracle_host_free_mb(sample: Dict[str, Any]) -> Optional[int]:
     available = _number(mem.get("mem_available_mb"))
     if available is None:
         return None
-    free = max(0, available - (_number(mem.get("s_reclaimable_mb")) or 0))
+    free = max(0, available - (_number(mem.get("s_reclaimable_mb")) or 0) // 2)
     limit, committed = (_number(mem.get(key)) for key in
                         ("commit_limit_mb", "committed_as_mb"))
     if mem.get("overcommit_memory") == 2 and limit is not None and committed is not None:

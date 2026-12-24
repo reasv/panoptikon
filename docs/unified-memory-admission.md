@@ -121,7 +121,7 @@ orchestrator (docs/inferio-worker-protocol.md, "`"ram"` is the CPU-priced
 host's reading"); orchestrator-side `host_statistics64` via `libc` on
 macOS, `sysinfo`-free reads of `/proc/meminfo` (`MemAvailable`) on Linux,
 `GlobalMemoryStatusEx` via `windows-sys` on Windows. On Linux the CPU
-device subtracts `SReclaimable` on both sides, and under strict overcommit
+device subtracts half of `SReclaimable` on both sides, and under strict overcommit
 (`vm.overcommit_memory = 2`) both sides bound the figure by
 `CommitLimit − Committed_AS`, at least 0. Any other mode, or a missing
 row, leaves the physical and cgroup bound alone. No new crates. The two

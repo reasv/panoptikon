@@ -843,12 +843,13 @@ therefore differs from a GPU in six ways.
   (`ram_reserve_mb`) and the worker's per-batch clamp spends
   `free − reserve + pool`. Without it the clamp would size the batch to all
   the free RAM whenever the reading moved between grant and batch.
-- **Free RAM on Linux is `MemAvailable − SReclaimable`**, in `cpu.rs` and in
-  the worker's `memory.py` alike, still bounded by the cgroup limit.
+- **Free RAM on Linux is `MemAvailable − SReclaimable / 2`**, in `cpu.rs` and
+  in the worker's `memory.py` alike, still bounded by the cgroup limit.
   `MemAvailable` counts reclaimable slab, which the kernel may not free in
-  time under a fast allocation. The reading is low by at most
-  `min(SReclaimable / 2, low watermark)`, the part `MemAvailable` already
-  leaves out. Shared memory is in neither figure. Under strict overcommit
+  time under a fast allocation: a worker was killed with 6.0 GiB available,
+  nearly all of it slab on ZFS. Elsewhere the kernel can usually free most
+  of it (not measured here), and leaving out all of it held machines with a
+  large file cache at one input a batch. Shared memory is in neither figure. Under strict overcommit
   (`vm.overcommit_memory = 2`) both sides also bound it by
   `CommitLimit − Committed_AS`, at least 0: a private allocation fails
   there while RAM is still free. Any other mode, or an unreadable row,

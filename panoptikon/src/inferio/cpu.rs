@@ -1,7 +1,7 @@
 //! The CPU device: one synthetic device whose memory is the host's RAM.
 //!
 //! Total is physical RAM (`MemTotal`, `ullTotalPhys`, `hw.memsize`) and free
-//! is what the OS could deliver now (`MemAvailable − SReclaimable`,
+//! is what the OS could deliver now (`MemAvailable − SReclaimable / 2`,
 //! `min(ullAvailPhys, ullAvailPageFile)`, macOS `mps::available_bytes`),
 //! matching the worker's `"ram"` reading. On Linux both are bounded by the
 //! cgroup memory limit, since `/proc/meminfo` is not namespaced. Under
@@ -428,12 +428,12 @@ mod tests {
         assert_eq!(ram_reserve_mb(0), 0);
     }
 
-    /// Linux free RAM is `MemAvailable` less `SReclaimable`: slab the kernel
-    /// counts as available but may not free before it kills a process. The
-    /// cgroup limit still bounds what is left.
+    /// Linux free RAM is `MemAvailable` less half of `SReclaimable`: slab the
+    /// kernel counts as available but may not all free before it kills a
+    /// process. The cgroup limit still bounds what is left.
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_free_ram_leaves_out_reclaimable_slab() {
+    fn linux_free_ram_leaves_out_half_the_reclaimable_slab() {
         let dir = tempfile::tempdir().expect("tempdir");
         let meminfo = |case: &str, body: &str| {
             let path = dir.path().join(case);
@@ -448,15 +448,15 @@ mod tests {
             "MemTotal:       131737460 kB\nMemAvailable:   31339520 kB\n\
              Slab:            9000000 kB\nSReclaimable:    6144000 kB\n",
         );
-        assert_eq!(ram_available_mb(&slab), Some(30_605 - 6_000));
+        assert_eq!(ram_available_mb(&slab), Some(30_605 - 3_000));
         let sample = query_memory(DEVICE_KEY, 128_649, &slab).expect("a reading");
-        assert_eq!(sample[0].free_mb, 24_605);
+        assert_eq!(sample[0].free_mb, 27_605);
 
         let no_row = meminfo("no-row", "MemAvailable:   31339520 kB\n");
         assert_eq!(ram_available_mb(&no_row), Some(30_605));
         let all_slab = meminfo(
             "all-slab",
-            "MemAvailable:    1024000 kB\nSReclaimable:    2048000 kB\n",
+            "MemAvailable:    1024000 kB\nSReclaimable:    4096000 kB\n",
         );
         assert_eq!(ram_available_mb(&all_slab), Some(0));
 
