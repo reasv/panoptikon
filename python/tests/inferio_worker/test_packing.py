@@ -993,6 +993,22 @@ def test_windows_commit_drop_leaves_room_for_fixed_host_cost(
         }
 
 
+@pytest.mark.parametrize(
+    "free_mb, expected",
+    [(8_000, 8), (2_400, 4), (2_000, 2), (1_600, 2), (800, 1), (0, 1)],
+)
+def test_a_gpu_worker_uses_an_eighth_of_free_ram_at_the_reserve(
+    fake_torch, monkeypatch, free_mb, expected
+):
+    """A 100 MiB item on a host with a 2 000 MiB reserve: the budget falls
+    with free RAM instead of dropping to one item at the reserve."""
+    monkeypatch.setattr(memory, "ram_free_total_mb", lambda: (free_mb, 64_000))
+    live = packing.clamp_to_live_memory(
+        8, None, ram_reserve_mb=2_000, ram_grant_mb=800
+    )
+    assert live.units == expected
+
+
 def test_a_gpu_worker_keeps_the_ram_reserve_free(fake_torch):
     """A GPU worker's grant books host RAM too. Its batch is scaled by free
     RAM above the reserve against that booking, and runs at the smaller of
@@ -1156,8 +1172,8 @@ def test_a_covered_booking_with_nothing_returned_reads_no_host_ram(
         (2_500, 3_000, 8),
         # Regrowth past booking plus returned heap earns nothing more.
         (2_500, 4_000, 8),
-        # Part repaid: 200 + 2 000 of 3 000, as before the cap moved.
-        (2_200, 2_000, 4),
+        # Part repaid: 275 (an eighth of free RAM) + 2 000 of 3 000.
+        (2_200, 2_000, 5),
     ],
 )
 def test_regrowth_repays_returned_heap_beside_the_booking(

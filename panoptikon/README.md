@@ -558,8 +558,9 @@ otherwise. Cancellation waits for the running tasks to stop and for
 pending output writes before the next job starts. If the job already
 finished, a late cancellation keeps its actual outcome.
 
-When host RAM is short, Auto runs one input at a time rather than failing
-them. While another model's batch holds the RAM, it waits up to 0.4 s first.
+When host RAM is short, Auto runs smaller batches, down to one input at a
+time, rather than failing them. While another model's batch holds the RAM,
+it waits up to 0.4 s first.
 
 If an extraction task panics, the job lets other items finish and reports
 failure. Check the server logs and rerun the job for unfinished items.
@@ -752,7 +753,9 @@ Mac the GPU, always keep a tenth of the machine's RAM free (at most 16 GiB;
 at least 2 GiB, or a quarter of RAM on a machine under 8 GiB): `margin` can
 raise that reserve, never lower it. So under
 `[inference_local.vram.gpu."CPU"]`, `margin = 0` and `cap_fraction = 1.0` do
-not hand over all of RAM: the reserve is still kept.
+not hand over all of RAM: the reserve is still kept. A model on a graphics
+card with its own memory needs little RAM, so when free RAM is close to the
+reserve or below it, each batch may still use an eighth of what is free.
 On Linux, Auto also accounts for visible cgroup v2 limits, including
 systemd’s `MemoryMax`. If another service in the same slice uses RAM,
 the slice can have less memory left than Panoptikon’s own limit allows.

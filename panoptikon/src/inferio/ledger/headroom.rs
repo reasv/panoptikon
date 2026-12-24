@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The part of free host RAM a GPU replica's batch may use where the reserve
+/// leaves less: one eighth. Must match `LOW_RAM_SHARE` in `packing.py`.
+const LOW_RAM_SHARE: i128 = 8;
+
 /// Allocated MiB one unit is designed to cost: the registry's seed budget
 /// per seed batch, exact only for a model whose seed was measured.
 fn design_mb_per_unit(entry: &WorkerEntry) -> f64 {
@@ -376,8 +380,9 @@ impl VramLedger {
     /// The largest batch, in units, a GPU replica's host RAM admits, and the
     /// MiB per unit it books at; `None` without a RAM side. The room is the
     /// CPU device's headroom (its cap, reserve and other processes' usage,
-    /// net of every booking) plus this replica's own resident growth no
-    /// booking claims. Zero units means the dispatcher must wait. A cold
+    /// net of every booking), or [`LOW_RAM_SHARE`] of its free RAM if that is
+    /// more, plus this replica's own resident growth no booking claims.
+    /// Zero units means the dispatcher must wait. A cold
     /// worker with positive room targets the seed, or twice its largest batch,
     /// under a separate item cap until a measurement supplies a price.
     pub(super) fn ram_ceiling_locked(
@@ -389,16 +394,26 @@ impl VramLedger {
             return None;
         }
         let margin = self.budgets.for_gpu(cpu::DEVICE_KEY).margin_in_force();
-        let headroom = self.overdraft_with_margin_locked(state, cpu::DEVICE_KEY, margin);
+        let side = self.side_locked(state, cpu::DEVICE_KEY, margin);
+        let total = state
+            .gpus
+            .get(cpu::DEVICE_KEY)
+            .map_or(0, |cpu| cpu.total_mb);
+        let room = total
+            .saturating_sub(side.external.unwrap_or(0))
+            .min(self.partition_mb(state, cpu::DEVICE_KEY).unwrap_or(total));
+        let free = i128::from(room) - i128::from(side.claims);
+        let headroom = side.overdraft().max(free / LOW_RAM_SHARE);
         let cal = cal_locked(state, entry);
         let Some(mut cost) = cal.and_then(|cal| cal.ram_cost.clone()) else {
-            // A cold worker has no evidence that one item fits below
+            // A cold worker has no evidence that its first item fits below
             // the reserve. Do not send all such workers out at once.
+            let waits = headroom <= 0 || (!entry.ram_started && side.overdraft() <= 0);
             // Text batches can use no measurable host RAM, so a price may
             // never come: allow a doubling of what ran without one.
             let ran = entry.ram_ran_units.saturating_mul(RATCHET_FACTOR);
             return Some(RamCeiling {
-                units: if headroom > 0 { u64::MAX } else { 0 },
+                units: if waits { 0 } else { u64::MAX },
                 target: if headroom > 0 {
                     entry.seed_units.max(ran).max(1)
                 } else {

@@ -394,8 +394,8 @@ fn host_ram_caps_a_gpu_replica_without_moving_its_ramp() {
     assert!(!row(&ledger, "g/capped").ram_ceiling_binding);
 }
 
-/// The GPU has room to double, but the host can book only six of the eight
-/// units an active trial wants. No growth is already resident on this worker.
+/// The GPU has room to double, but an eighth of free RAM books only six of
+/// the eight units an active trial wants. No growth is already resident here.
 #[test]
 fn an_active_gpu_trial_stays_within_the_host_ram_booking() {
     let ledger = host(&[GPU], None);
@@ -405,15 +405,15 @@ fn an_active_gpu_trial_stays_within_the_host_ram_booking() {
         assert_eq!(ramp_window(&handle, &model, &MINILM_M3_MAX), 4);
     }
     assert_eq!(ledger.trial_for_test("g/trial", GPU).0, Some(8));
-    cpu_free_to_book(&ledger, 60);
+    ledger.record_free_for_test(cpu::DEVICE_KEY, 480);
     let trial = model.request_grant(u64::MAX, None, 1, 0).unwrap();
     let grant = trial.grant();
     assert!(grant.squeezed && row(&ledger, "g/trial").ram_ceiling_binding);
     assert_eq!((grant.unit_budget, grant.ram_mb), (6, 60));
     assert_eq!(grant.ram_reserve_mb, RESERVE_MB);
-    assert_eq!(cpu_row(&ledger).headroom_mb, 0);
+    assert_eq!(cpu_row(&ledger).grants_mb, 60);
     drop(trial);
-    assert_eq!(cpu_row(&ledger).headroom_mb, 60);
+    assert_eq!(cpu_row(&ledger).grants_mb, 0);
 }
 
 /// A window host RAM cut below the working size did not run at it: it starts
@@ -424,13 +424,13 @@ fn a_ram_capped_window_starts_no_trial() {
     let (handle, admission) = gpu_replica(&ledger, "g/knee", GPU, 64);
     ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
     ram_window(&handle, &admission);
-    ledger.set_knee_for_test("g/knee", GPU, 100);
-    cpu_free_to_book(&ledger, 500);
+    ledger.set_knee_for_test("g/knee", GPU, 125);
+    cpu_free_to_book(&ledger, 1_000);
     for _ in 0..RETEST_WINDOWS {
-        assert_eq!(ram_window(&handle, &admission).unit_budget, 50);
+        assert_eq!(ram_window(&handle, &admission).unit_budget, 100);
     }
     assert_eq!(ledger.trial_for_test("g/knee", GPU).0, None);
-    assert_eq!(row(&ledger, "g/knee").knee_units, Some(100));
+    assert_eq!(row(&ledger, "g/knee").knee_units, Some(125));
 }
 
 /// Two GPU replicas growing at once cannot both claim the same host RAM: a
@@ -461,7 +461,8 @@ fn two_gpu_replicas_cannot_book_the_same_host_ram() {
             ..measurement(300, 0, 3_100)
         }]);
     let second = b.request_grant(u64::MAX, None, 1, 0).expect("granted");
-    assert_eq!(second.grant().unit_budget, 1, "only the one-unit floor");
+    let eighth = RESERVE_MB / 8 / RAM_PER_UNIT_MB;
+    assert_eq!(second.grant().unit_budget, eighth, "of the RAM left free");
     drop(second);
 
     first.finish(WindowOutcome::Responded { oom: None });
@@ -474,45 +475,47 @@ fn two_gpu_replicas_cannot_book_the_same_host_ram() {
 #[tokio::test(start_paused = true)]
 async fn ram_wait_reprices_after_a_neighbour_finishes() {
     let ledger = host(&[GPU, OTHER_CARD], None);
-    let (_, a) = gpu_replica(&ledger, "g/first", GPU, 64);
-    let (_, b) = gpu_replica(&ledger, "g/second", OTHER_CARD, 64);
-    cpu_free_to_book(&ledger, 640);
-    let first = a.request_grant(64, None, 1, 0).unwrap();
-    let waiting = b.request_grant(64, None, 1, 0).unwrap();
+    let (_, a) = gpu_replica(&ledger, "g/first", GPU, 200);
+    // One unit takes more than an eighth of the RAM the first leaves free.
+    let (handle, b) = cold_gpu_replica(&ledger, "g/second", OTHER_CARD, item_cost(4));
+    measure_ram_cost(&handle, &b, 0, 1_000);
+    cpu_free_to_book(&ledger, 2_000);
+    let first = a.request_grant(200, None, 1, 0).unwrap();
+    let waiting = b.request_grant(2, None, 1, 0).unwrap();
     assert_eq!(row(&ledger, "g/second").grants_outstanding, 0);
-    assert_eq!(cpu_row(&ledger).grants_mb, 640);
+    assert_eq!(cpu_row(&ledger).grants_mb, 2_000);
     let release = async {
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(first);
     };
     let (result, ()) = tokio::join!(waiting.wait_for_room(|| false), release);
     let grant = result.unwrap();
-    assert_eq!(grant.grant().unit_budget, 64);
-    assert_eq!(row(&ledger, "g/second").ram_booked_mb, 640);
+    assert_eq!(grant.grant().unit_budget, 2);
+    assert_eq!(row(&ledger, "g/second").ram_booked_mb, 2_000);
     assert_eq!(row(&ledger, "g/second").pending_requests, 1);
     drop(grant);
     assert_eq!(row(&ledger, "g/second").pending_requests, 0);
     assert_eq!(cpu_row(&ledger).grants_mb, 0);
 }
 
-/// Too little RAM above the reserve for one input: the input still runs,
+/// One input takes more than an eighth of free RAM: the input still runs,
 /// alone, at once when no other replica holds the RAM. Behind one that
 /// does, it runs after a bounded wait. Cancelling the wait drops its demand
 /// and trains nothing.
 #[tokio::test(start_paused = true)]
-async fn one_input_runs_when_the_ram_above_the_reserve_cannot_pay_for_it() {
+async fn one_input_runs_when_free_ram_cannot_pay_for_it() {
     let ledger = host(&[GPU, OTHER_CARD], None);
     let (worker, admission) = cold_gpu_replica(&ledger, "g/fixed", GPU, item_cost(64));
     measure_ram_cost(&worker, &admission, 100, RAM_PER_UNIT_MB);
-    for room in [109, 0] {
-        cpu_free_to_book(&ledger, room);
+    for free in [879, 0] {
+        ledger.record_free_for_test(cpu::DEVICE_KEY, free);
         let token = admission.request_grant(64, None, 1, 0).unwrap();
         assert_eq!(row(&ledger, "g/fixed").grants_outstanding, 1);
         assert_eq!((token.grant().unit_budget, token.grant().ram_mb), (1, 110));
         assert!(token.grant().squeezed);
     }
     let (_, holder) = gpu_replica(&ledger, "g/holder", OTHER_CARD, 64);
-    cpu_free_to_book(&ledger, 640);
+    ledger.record_free_for_test(cpu::DEVICE_KEY, 700);
     let _held = holder.request_grant(64, None, 1, 0).unwrap();
     let before = window_counts(&ledger);
     for cancel in [true, false] {
@@ -564,6 +567,36 @@ async fn cold_replicas_below_the_ram_reserve_go_one_at_a_time() {
     assert_eq!(grant.grant().user_cap_items, Some(1));
     drop(grant);
     assert_eq!(row(&ledger, "g/cold-b").pending_requests, 0);
+}
+
+/// Free RAM below the reserve leaves a batch an eighth of it: a cold start
+/// still doubles until it has measured the cost, and the batch then shrinks
+/// with free RAM instead of dropping to one input at the reserve.
+#[test]
+fn a_batch_below_the_ram_reserve_uses_an_eighth_of_free_ram() {
+    let ledger = host(&[GPU], None);
+    let (handle, admission) = cold_gpu_replica(&ledger, "g/low", GPU, item_cost(64));
+    ledger.record_free_for_test(cpu::DEVICE_KEY, 4_000);
+    let mut ran = Vec::new();
+    while let Some(cap) = admission.item_cap() {
+        let token = admission
+            .request_grant(u64::from(cap), None, 1, 0)
+            .expect("granted");
+        let units = token.grant().unit_budget;
+        let peak = RSS_AT_LOAD_MB + RAM_PER_UNIT_MB * units;
+        let batch = ram_batch(units, peak, RSS_AT_LOAD_MB);
+        handle.lock().unwrap().record_measurements(vec![batch]);
+        token.finish(WindowOutcome::Responded { oom: None });
+        ran.push(units);
+        assert!(ran.len() < 8, "never past one input: {ran:?}");
+    }
+    assert_eq!(ran, [1, 2, 4]);
+    forget_gpu_side(&ledger, "g/low", GPU);
+    for (free, units) in [(RESERVE_MB, 64), (4_000, 50), (800, 10), (79, 1)] {
+        ledger.record_free_for_test(cpu::DEVICE_KEY, free);
+        let token = admission.request_grant(64, None, 1, 0).expect("granted");
+        assert_eq!(token.grant().unit_budget, units, "{free} MiB free");
+    }
 }
 
 /// Split new host RAM across active workers even when their GPU devices
@@ -1048,14 +1081,16 @@ fn two_replicas_book_no_more_than_is_truly_free() {
     ledger.record_free_for_test(cpu::DEVICE_KEY, 45_000);
     ram_window(&a_handle, &a);
     ram_window(&b_handle, &b);
-    cpu_free_to_book(&ledger, 6_000);
+    cpu_free_to_book(&ledger, 6_500);
     assert_eq!(kept_window(&a_handle, &a), 512);
 
-    // 880 MiB truly free; A may also reuse the 5 120 it kept.
+    // 1 380 MiB above the reserve; A may also reuse the 5 120 it kept, and an
+    // eighth of the RAM still free.
     let b_grant = b.request_grant(u64::MAX, None, 1, 0).expect("granted");
-    assert_eq!(b_grant.grant().unit_budget, 88);
+    assert_eq!(b_grant.grant().unit_budget, 138);
     let a_grant = a.request_grant(u64::MAX, None, 1, 0).expect("granted");
-    assert_eq!(a_grant.grant().unit_budget, 512);
+    let reusable = 5_120 + RESERVE_MB / 8;
+    assert_eq!(a_grant.grant().unit_budget, reusable / RAM_PER_UNIT_MB);
 }
 
 /// A GPU replica that dies while its window holds a host RAM booking is
@@ -1452,7 +1487,7 @@ fn the_largest_input_books_its_host_cost_up_to_the_available_room() {
     let (handle, admission) = cold_gpu_replica(&ledger, "g/text", GPU, cost);
     measure_ram_cost(&handle, &admission, 0, RAM_PER_UNIT_MB);
     forget_gpu_side(&ledger, "g/text", GPU);
-    for room in [300, 2_000] {
+    for room in [950, 2_000] {
         cpu_free_to_book(&ledger, room);
         let token = admission
             .request_grant_byte_bound(
@@ -3178,10 +3213,10 @@ fn an_out_of_memory_window_host_ram_sized_leaves_the_pool_margin() {
     for _ in 0..7 {
         ram_window(&handle, &admission);
     }
-    // The card has room for 100 units of the 384 asked: 100 + 100 × 10 MiB.
-    push_memory(&handle, 100, 1000);
+    // The card has room for 150 units of the 384 asked: 100 + 150 × 10 MiB.
+    push_memory(&handle, 600, 1000);
     ledger.ingest_all_for_test();
-    for (ram_to_book, units, raised) in [(500, 50, 0), (45_000, 100, 1)] {
+    for (ram_to_book, units, raised) in [(1_000, 100, 0), (45_000, 150, 1)] {
         cpu_free_to_book(&ledger, ram_to_book);
         let token = admission
             .request_grant(u64::MAX, None, 1, 0)

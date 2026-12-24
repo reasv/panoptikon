@@ -988,6 +988,10 @@ class LiveBudget(NamedTuple):
 # `clamped.reason` when host RAM, not the device, shrank a GPU worker's batch.
 HOST_RAM_REASON = "host_ram"
 
+# The part of free host RAM a GPU worker's batch may use where the reserve
+# leaves less: one eighth. Must match `LOW_RAM_SHARE` in `ledger/headroom.rs`.
+LOW_RAM_SHARE = 8
+
 
 def _scaled(
     unit_budget: int, spendable_mb: int, grant_mb: int, fixed_mb: int = 0,
@@ -1064,7 +1068,8 @@ def clamp_to_live_memory(
     the grant says to keep the pool, as at macOS warning), in an
     APU's RAM term (its free VRAM and GTT do not shrink by it), and for a GPU
     worker whose grant books `ram_grant_mb` of host RAM, which is scaled the
-    same way above its own fixed cost, rounding down to keep the reserve.
+    same way above its own fixed cost, rounding down. That batch may use
+    1 / `LOW_RAM_SHARE` of free RAM where the reserve leaves less.
     Run at the smaller of the two budgets.
     While above the reserve, count the part of this booking the worker
     already holds from earlier batches of this window; on a RAM-priced
@@ -1155,8 +1160,11 @@ def clamp_to_live_memory(
     if host_grant_mb > 0:
         host_free_mb, _ = memory.ram_free_total_mb()
         if host_free_mb is not None:
-            spendable_mb = max(host_free_mb - ram_reserve_mb, 0)
-            credit_mb = min(ram_held_mb, host_grant_mb) if spendable_mb else 0
+            spendable_mb = max(
+                host_free_mb - ram_reserve_mb, host_free_mb // LOW_RAM_SHARE
+            )
+            above_reserve = host_free_mb > ram_reserve_mb
+            credit_mb = min(ram_held_mb, host_grant_mb) if above_reserve else 0
             host = _scaled(
                 unit_budget,
                 spendable_mb + credit_mb,
@@ -1166,11 +1174,12 @@ def clamp_to_live_memory(
             )
             if host < shrunk:
                 logger.info(
-                    "free host RAM fell to %d MiB above its %d MiB reserve "
-                    "with %d MiB held and %d MiB returned since the grant's "
-                    "reading against %d MiB booked; shrinking this batch's "
-                    "budget from %d to %d units",
+                    "this batch can use %d of %d MiB of free host RAM "
+                    "(reserve %d MiB) with %d MiB held and %d MiB returned "
+                    "since the grant's reading against %d MiB booked; "
+                    "shrinking its budget from %d to %d units",
                     spendable_mb,
+                    host_free_mb,
                     ram_reserve_mb,
                     credit_mb,
                     ram_shortfall_mb,

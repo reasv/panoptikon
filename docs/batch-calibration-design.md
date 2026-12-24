@@ -1049,7 +1049,10 @@ booked centrally on the CPU device. It is never a throughput signal.
   freed for good.
 - **Grant.** The GPU side is sized as before, then capped at
   `floor((room − fixed) / MiB per unit)`, where room is the CPU device's
-  headroom plus the replica's own resident growth no booking claims. When
+  headroom, or an eighth of its unclaimed free RAM if that is more
+  (`LOW_RAM_SHARE`), plus the replica's own resident growth no booking claims.
+  So a batch shrinks with free RAM below the reserve instead of dropping to
+  one input at it, and a cold start can still measure the cost there. When
   even one unit does not fit, one input still runs, as on the CPU device
   (above). Replicas with pending work and no grant split new host RAM. Each
   keeps one unit where possible, and the rest is
@@ -1069,6 +1072,8 @@ booked centrally on the CPU device. It is never a throughput signal.
   `ram_fixed_mb`. On a shortfall before a batch the worker subtracts that
   part from both the booking and spendable host RAM, then scales the
   budget by the remaining fraction, rounding down to at least one unit.
+  Spendable is what is free above the reserve, or an eighth of all that is
+  free if that is more.
   If the worker trimmed its heap between windows, its live check includes
   the drop in resident memory as a fixed cost. Even a fully covered host
   booking (`ram_mb` zero) carries the reserve for this check.
