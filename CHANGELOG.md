@@ -44,6 +44,9 @@ problems.
   at once without taking each other's memory. `[inference_local.vram]` sets
   how much stays free for other programs. In the Desktop app this is the new
   **GPU memory** setting.
+- **`batch_sizing = "throughput"`** for machines that do nothing else: larger
+  batches for smaller gains in speed. The default, `"balanced"`, keeps more
+  memory free for other programs. The Desktop app has it under **Advanced**.
 - **An AMD (ROCm) Docker image**, `ghcr.io/reasv/panoptikon:latest-rocm`,
   with its own compose file. Whisper runs on the CPU there.
 - **Jobs that finish with some files failed are shown as `partial`**, and

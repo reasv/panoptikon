@@ -54,6 +54,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::BatchSizing;
+
 use super::calibration::{
     CalibrationProfiles, DeviceMargin, ProfileQuery, ProfileSeed, ProfileUpdate, TrialCadence,
 };
@@ -179,15 +181,18 @@ pub const RATCHET_FACTOR: u64 = 2;
 /// Minimum fit samples before a fit is attempted at all.
 pub const MIN_FIT_SAMPLES: usize = 3;
 
-/// The plateau band: a batch size whose rate is at least this fraction of the
-/// best rate measured is as good as the best, and the working size is the
-/// smallest such size.
+/// A batch size whose rate is at least this fraction of the best rate measured
+/// is as good as the best: the working size grows only for more, per doubling.
 pub const KNEE_RATIO: f64 = 0.95;
 
 /// How much faster each doubling must be for a larger working size on a
 /// device whose memory is host RAM (the CPU, a Mac, an AMD APU), which other
 /// programs need too. Moving to a smaller size takes [`KNEE_RATIO`] alone.
 pub const SHARED_RAM_GAIN: f64 = 1.15;
+
+/// The same with [`BatchSizing::Throughput`], on every device. A smaller size
+/// then has to be this close to the best as well.
+pub const THROUGHPUT_GAIN: f64 = 1.02;
 
 /// A batch counts as one of a batch size when that size is at least this
 /// fraction of it: up to 1.11x larger is the same size.
@@ -227,8 +232,8 @@ pub const CLEAR_ERRORS: f64 = 4.0;
 /// gain that carries a trial on past a doubling without one.
 pub const HOLD_ERRORS: f64 = 1.0;
 
-/// The gain of one doubling for which a trial goes on to the next: below
-/// it the rate has stopped rising.
+/// The gain of one doubling for which a [`BatchSizing::Throughput`] trial goes
+/// on to the next: below it the rate has stopped rising.
 pub const TRIAL_STEP: f64 = 1.015;
 
 /// Observations of each of two batch sizes with which a comparison that is
@@ -365,6 +370,7 @@ pub struct VramBudget {
     pub cap_fraction: Option<f64>,
     /// Knee bucket-variance band; `None` takes the device kind's shipped one.
     pub knee_max_bucket_dispersion: Option<f64>,
+    pub batch_sizing: BatchSizing,
 }
 
 impl VramBudget {
@@ -1356,9 +1362,9 @@ struct ModelCalibration {
     local_samples: u32,
     /// Throughput observations; [`KNEE_RING`]-bounded, runtime-only.
     throughput: VecDeque<ThroughputSample>,
-    /// The working batch size: the smallest whose rate is within
-    /// [`KNEE_RATIO`] of the best measured ([`VramLedger::note_gain_locked`]),
-    /// or one a profile seeded (a working size can only shrink a grant).
+    /// The working batch size a trial placed
+    /// ([`VramLedger::note_gain_locked`]), or one a profile seeded (a
+    /// working size can only shrink a grant).
     /// `None` until a window ran at its budget.
     knee_units: Option<u64>,
     /// A trial on this machine moved to it or left it in place; only then

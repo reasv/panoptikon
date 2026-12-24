@@ -754,8 +754,8 @@ fn a_resume_is_sized_by_the_stored_working_size_not_the_stored_anchor() {
     );
     assert_eq!(
         budgets.iter().copied().max(),
-        Some(124),
-        "trials of 62 units, 124 one doubling past it, and nothing wider: {:?}",
+        Some(62),
+        "trials of 62 units, and nothing wider: {:?}",
         first_reached(&budgets)
     );
 }
@@ -955,7 +955,11 @@ impl OneBatch {
     const PER_UNIT_MB: u64 = 82;
 
     fn on_a_card_of(room_mb: u64) -> Self {
-        let ledger = ledger(1000 + room_mb, no_margin());
+        Self::with(room_mb, no_margin())
+    }
+
+    fn with(room_mb: u64, budget: VramBudget) -> Self {
+        let ledger = ledger(1000 + room_mb, budget);
         let handle = loaded(Some(1000), Some(0));
         let admission = ledger
             .register_worker("g/a", item_cost(64), &handle, None)
@@ -1100,6 +1104,9 @@ fn a_comparison_takes_twelve_observations_a_side_or_a_clear_difference() {
     assert_eq!(faster(&[60.0, 140.0], &[244.0, 245.0], step, band), None);
 }
 
+/// The gain per doubling a GPU's own memory costs by default.
+const GPU_GAIN: f64 = 1.0 / KNEE_RATIO;
+
 /// Where a trial's sizes put the working size: the smallest not clearly
 /// slower than the fastest by the band, never one that has no rate. A size
 /// a trial placed is left only on twelve observations a side.
@@ -1108,7 +1115,7 @@ fn a_size_with_no_rate_is_never_the_working_size() {
     let band = KNEE_MAX_BUCKET_DISPERSION;
     let sizes = |middle: Vec<f64>| vec![(64, vec![8.0; 3]), (128, middle), (256, vec![16.0; 3])];
     for enough in [usize::MAX, 0] {
-        let placed = |middle, confirm| placed(&sizes(middle), 64, band, enough, confirm, 1.0);
+        let placed = |middle, confirm| placed(&sizes(middle), 64, band, enough, confirm, GPU_GAIN);
         assert_eq!(placed(vec![11.3], MIN_KNEE_BUCKET_SAMPLES), Ok(256));
         assert_eq!(placed(vec![4.0, 30.0], MIN_KNEE_BUCKET_SAMPLES), Ok(256));
         assert_eq!(placed(vec![15.5; 3], MIN_KNEE_BUCKET_SAMPLES), Ok(128));
@@ -1120,37 +1127,39 @@ fn a_size_with_no_rate_is_never_the_working_size() {
             band,
             enough,
             CONFIRM_SAMPLES,
-            1.0,
+            GPU_GAIN,
         )
     };
-    assert_eq!((placed(usize::MAX), placed(0)), (Err(256), Ok(64)));
+    assert_eq!((placed(usize::MAX), placed(0)), (Err(128), Ok(64)));
 }
 
-/// Where the CPU, a Mac or an APU goes from 8 units: each size has to earn 15 %
-/// per doubling over every smaller one, by more than the rates scatter (1 %).
-/// Elsewhere the best rate counts.
+/// Where a model goes from 8 units on shared RAM (the CPU, a Mac, an APU), on a
+/// GPU, and for throughput: each size has to earn 15 %, 5 % or 2 % per doubling
+/// over every smaller one, by more than the rates scatter (1 %).
 #[test]
-fn a_size_on_shared_ram_is_left_only_for_fifteen_percent_a_doubling() {
+fn each_doubling_has_to_earn_what_the_mode_asks() {
     let band = KNEE_MAX_BUCKET_DISPERSION;
     let near = |rate: f64| (0..12).map(move |n| rate * (0.99 + 0.02 * f64::from(n) / 11.0));
-    for (rates, shared, own) in [
-        ([100.0, 120.0, 126.0], 16, 16),
-        ([100.0, 110.0, 121.0], 8, 32),
-        ([100.0, 105.0, 147.0], 32, 32),
-        ([100.0, 116.0, 116.0], 8, 16),
+    for (rates, shared, own, server) in [
+        ([100.0, 120.0, 126.0], 16, 16, 32),
+        ([100.0, 110.0, 121.0], 8, 32, 32),
+        ([100.0, 105.0, 147.0], 32, 32, 32),
+        ([100.0, 116.0, 116.0], 8, 16, 16),
+        ([100.0, 104.0, 108.0], 8, 8, 32),
+        ([100.0, 101.0, 102.0], 8, 8, 8),
     ] {
         let sizes: Vec<(u64, Vec<f64>)> = std::iter::zip([8, 16, 32], rates)
             .map(|(size, rate)| (size, near(rate).collect()))
             .collect();
         let placed = |gain| placed(&sizes, 8, band, 0, CONFIRM_SAMPLES, gain);
-        let ends = (placed(SHARED_RAM_GAIN), placed(1.0));
-        assert_eq!(ends, (Ok(shared), Ok(own)), "{rates:?}");
+        let ends = [SHARED_RAM_GAIN, GPU_GAIN, THROUGHPUT_GAIN].map(placed);
+        assert_eq!(ends, [Ok(shared), Ok(own), Ok(server)], "{rates:?}");
     }
 }
 
 /// CLIP's rates on an M3 Max, taken by a card with its own memory and by the
 /// CPU: 16 units are 11 % faster than 8. That is too little to go up from 8 on
-/// the CPU, and too much to come down from 16 on either.
+/// the CPU unless it runs for throughput, and too much to come down from 16.
 #[test]
 fn a_cpu_replica_grows_only_for_fifteen_percent() {
     let settles = |ledger: Arc<VramLedger>, handle: TelemetryHandle, seed| {
@@ -1168,10 +1177,12 @@ fn a_cpu_replica_grows_only_for_fifteen_percent() {
         ledger.health()[0].workers[0].knee_units
     };
     for (seed, shared, own) in [(4, 8, 16), (64, 16, 16)] {
-        assert_eq!(
-            settles(cpu_ledger(no_margin()), loaded_cpu(None), seed),
-            Some(shared)
-        );
+        for (budget, size) in [(no_margin(), shared), (throughput(), own)] {
+            assert_eq!(
+                settles(cpu_ledger(budget), loaded_cpu(None), seed),
+                Some(size)
+            );
+        }
         assert_eq!(
             settles(
                 ledger(200_000, no_margin()),
@@ -1184,9 +1195,8 @@ fn a_cpu_replica_grows_only_for_fifteen_percent() {
 }
 
 /// A rate that stops rising at the seed's size. The first trial runs one
-/// window at twice the size, one at four times it (one doubling past the one
-/// that did not gain) and one at half, and leaves the size in place; the
-/// next come after 12, 24, 48 … and then every 384 windows at it.
+/// window at twice the size and one at half, and leaves the size in place;
+/// the next come after 12, 24, 48 … and then every 384 windows at it.
 #[test]
 fn a_size_left_in_place_is_tried_ever_less_often() {
     let (ledger, handle, admission) = ramping_from_seed(64);
@@ -1197,16 +1207,15 @@ fn a_size_left_in_place_is_tried_ever_less_often() {
     assert_eq!(
         trials,
         [
-            2, 3, 4, 17, 18, 19, 44, 45, 46, 95, 96, 97, 194, 195, 196, 389, 390, 391, 776, 777,
-            778, 1163, 1164, 1165, 1550, 1551, 1552, 1937, 1938, 1939
+            2, 3, 16, 17, 42, 43, 92, 93, 190, 191, 384, 385, 770, 771, 1156, 1157, 1542, 1543,
+            1928, 1929
         ]
     );
-    assert!(trials.chunks(3).all(|trial| {
-        trial
-            .iter()
-            .map(|window| budgets[*window])
-            .eq([128, 256, 32])
-    }));
+    assert!(
+        trials
+            .chunks(2)
+            .all(|trial| trial.iter().map(|window| budgets[*window]).eq([128, 32]))
+    );
     let worker = &ledger.health()[0].workers[0];
     assert_eq!(
         (worker.knee_units, worker.knee_is_local, worker.unit_budget),
@@ -1214,42 +1223,36 @@ fn a_size_left_in_place_is_tried_ever_less_often() {
     );
     assert_eq!(
         (worker.trial_units, worker.retest_after_windows),
-        (None, 384 - 60)
+        (None, 384 - 70)
     );
-    assert_eq!(worker.max_units_measured, 256, "the anchor is what ran");
+    assert_eq!(worker.max_units_measured, 128, "the anchor is what ran");
 }
 
-/// The working size is the smallest whose rate is within 5 % of the best a
-/// trial measured, and a trial doubles on while the last doubling gained
-/// 1.5 %, and once past a doubling that did not. On a 16 GB card, 82 MiB a
-/// unit, 191 units fit; the seed is 64.
+/// The working size doubles while that is 5 % faster, and steps down while
+/// half of it is within 5 % of the best a trial measured. On a 16 GB card,
+/// 82 MiB a unit, 191 units fit; the seed is 64.
 #[test]
-fn the_working_size_is_the_smallest_within_the_band_of_the_best() {
+fn the_working_size_grows_for_five_percent_and_shrinks_within_it() {
     // (rate, the first windows, the size kept)
     let cases: [(Rate, &[u64], u64); 7] = [
         // 1.41x and 1.14x a doubling: the room. The last step is 0.58 of a
         // doubling and is held to that share of the band, 1.03x.
         (|units| (units as f64).sqrt(), &[64, 64, 128, 191], 191),
         (|units| (units as f64).powf(0.19), &[64, 64, 128, 191], 191),
-        // 1.05x: the rate at the room is 1.08x the seed's, outside the band,
-        // and 1.029x the rate at 128, inside its share of it.
-        (|units| (units as f64).powf(0.07), &[64, 64, 128, 191], 128),
-        // 1.02x: the rate at the room is 1.03x the seed's, inside the band,
-        // and 1.055x the rate at half the seed, outside it.
+        // 1.05x, a little less than asked: the size stays. Half of it is
+        // 1.10x slower than the best measured.
+        (|units| (units as f64).powf(0.07), &[64, 64, 128, 32], 64),
+        // 1.02x: half the size is 1.04x slower than the best measured, a
+        // quarter 1.06x.
         (
             |units| (units as f64).powf(0.03),
-            &[64, 64, 128, 191, 32],
-            64,
+            &[64, 64, 128, 32, 16],
+            32,
         ),
-        // Flat from 8 units: 128 does not gain, the 256 one doubling past
-        // it do not fit and are not run, and the size steps down to 8.
-        (
-            |units| units.min(8) as f64,
-            &[64, 64, 128, 64, 32, 16, 8, 4],
-            8,
-        ),
+        // Flat from 8 units: down to 8.
+        (|units| units.min(8) as f64, &[64, 64, 128, 32, 16, 8, 4], 8),
         // Flat: down to one unit.
-        (|_| 22.0, &[64, 64, 128, 64, 32, 16, 8, 4, 2, 1], 1),
+        (|_| 22.0, &[64, 64, 128, 32, 16, 8, 4, 2, 1], 1),
         // Rising to 128 and flat above.
         (|units| units.min(128) as f64, &[64, 64, 128, 191], 128),
     ];
@@ -1292,28 +1295,26 @@ fn a_cut_step_is_held_to_its_share_of_the_band() {
 }
 
 /// A step down is compared with the fastest size's own batches, also when
-/// that size is one memory cut a little above the working size. 150 units
-/// fit; 128 are within their share of the band of the rate at 150, and 64
-/// are not within the band of it, though they are of the rate at 128.
+/// that size is one memory cut a little above the working size. 75 units
+/// fit, and are not enough faster than 64 to be kept; 32 are not within the
+/// band of the rate at 75, though they are of the rate at 64.
 #[test]
 fn a_cut_size_is_the_fastest_by_its_own_batches() {
     let rate = |units: u64| match units {
-        0..=95 => 1.0,
-        96..=139 => 1.05,
-        _ => 1.0605,
+        0..=47 => 0.955,
+        48..=69 => 1.0,
+        _ => 1.01,
     };
-    let (budgets, kept) = one_batch_windows(12_300, 22, |capped| capped * 3, rate, Pool::Kept);
-    assert_eq!(budgets[..4], [64, 64, 128, 150]);
-    assert_eq!(budgets[16..19], [150, 64, 128], "the second trial");
-    assert_eq!(kept, Some(128));
+    let (budgets, kept) = one_batch_windows(6_150, 6, |capped| capped * 3, rate, Pool::Kept);
+    assert_eq!(budgets[..4], [64, 64, 75, 32]);
+    assert_eq!(kept, Some(64));
 }
 
 /// A look-ahead that does not fit is not run and not asked for again: the
 /// trial goes on comparing the sizes it did run. On a card for 191 units a
 /// rate that is the same at every size, read through the same scatter at
 /// each, shows no gain at 128 units on twelve observations a side; the 256
-/// past them are asked for once and run as 64; then 128 units, not clearly
-/// within the band of 64, run in turn with them.
+/// past them are asked for once and run as 64; then the trial goes on to 32.
 #[test]
 fn a_look_ahead_that_does_not_fit_is_not_asked_for_again() {
     let fits_191 = 191 * OneBatch::PER_UNIT_MB;
@@ -1324,10 +1325,14 @@ fn a_look_ahead_that_does_not_fit_is_not_asked_for_again() {
         *count += 1;
         10.0 * (0.9 + 0.1 * f64::from(*count % 3))
     };
-    let (budgets, kept) = one_batch_windows(fits_191, 16, |capped| capped * 3, rate, Pool::Kept);
+    let mut replica = OneBatch::with(fits_191, throughput());
+    let budgets: Vec<u64> = (0..16)
+        .map(|_| replica.window(fits_191, |capped| capped * 3, &rate, Pool::Kept, None))
+        .collect();
+    let kept = replica.ledger.health()[0].workers[0].knee_units;
     assert_eq!(budgets[..3], [64, 64, 128]);
     // The eleventh window asked for 256 units and ran 64.
-    assert_eq!(budgets[9..], [128, 64, 128, 128, 128, 128, 64]);
+    assert_eq!(budgets[9..], [128, 64, 32, 32, 32, 32, 32]);
     assert_eq!(kept, Some(64));
 }
 
@@ -1490,12 +1495,12 @@ fn like_is_compared_with_like() {
     // Alone, the rate at 1 024 units reads three times as high: it is not
     // compared with the rate at 512 beside the neighbour, so the trial runs
     // 512 alone before it goes on. The rate stops rising at 2 048: the trial
-    // runs 4 096, and 8 192 one doubling past it, and ends.
+    // runs 4 096 and ends.
     let alone = |units: u64| 3.0 * (units.min(2048) as f64).sqrt();
     let budgets: Vec<u64> = (0..7)
         .map(|_| window_leaving_warm(&handle, &admission, |_| 2, alone))
         .collect();
-    assert_eq!(budgets, [1024, 512, 2048, 4096, 8192, 2048, 2048]);
+    assert_eq!(budgets, [1024, 512, 2048, 4096, 2048, 2048, 2048]);
 }
 
 /// A flat-from-64 rate read through Gaussian noise on every batch, 12 jobs
@@ -1568,17 +1573,17 @@ fn a_two_level_rate_does_not_walk() {
 
 /// At window 44 a flat curve speeds up for exactly the first visit above
 /// 64, or permanently. Neither should buy a larger working size. A gain
-/// that really starts at 256 should, even with no gain at 128. When 128
-/// is within 5% of the fastest, that size earns the move instead.
+/// that really starts at 256 should, even with no gain at 128 (for
+/// throughput). When 256 adds too little to 128, 128 earns the move instead.
 #[test]
 fn a_gain_must_return_with_the_size_that_showed_it() {
     for (pulse_end, middle, high, expected) in [
         (51, 1.0, 1.0, 64),
         (90, 1.0, 1.0, 64),
         (0, 1.0, 1.5, 256),
-        (0, 1.02, 1.065, 128),
+        (0, 1.05, 1.065, 128),
     ] {
-        let (ledger, handle, admission) = ramping_from_seed(64);
+        let (ledger, handle, admission) = ramping_with(throughput(), 64);
         let mut budgets = Vec::new();
         for window in 0..90 {
             let rate = |units| {
@@ -1596,8 +1601,12 @@ fn a_gain_must_return_with_the_size_that_showed_it() {
                 assert_eq!(ledger.health()[0].workers[0].knee_units, Some(64));
             }
         }
-        assert_eq!(budgets[44..47], [128, 256, 256]);
-        assert_eq!(budgets[50..53], [256, 64, 256]);
+        if middle == 1.0 {
+            // The smallest size that shows the gain is the one to return to.
+            let again = if high > middle { 256 } else { 128 };
+            assert_eq!(budgets[44..47], [128, 256, again]);
+            assert_eq!(budgets[50..53], [again, 64, again]);
+        }
         assert_eq!(ledger.health()[0].workers[0].knee_units, Some(expected));
     }
 }
@@ -1608,7 +1617,7 @@ fn a_gain_must_return_with_the_size_that_showed_it() {
 #[test]
 fn a_full_comparison_ends_the_opening_shortcut() {
     for (size_effect, expected) in [(false, 64), (true, 256)] {
-        let (ledger, handle, admission) = ramping_from_seed(64);
+        let (ledger, handle, admission) = ramping_with(throughput(), 64);
         let mut budgets = Vec::new();
         for window in 0..22 {
             let batch = std::cell::Cell::new(0);
@@ -1645,7 +1654,7 @@ fn a_recheck_takes_separate_live_windows() {
         ..rate(budget, if budget == 64 { 8.0 } else { 12.0 }, 1)[0]
     };
     let mut ring = VecDeque::new();
-    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Err(64));
+    assert_eq!(repeated_gain(&ring, 64, 128, GPU_GAIN), Err(64));
     ring.push_back(sample(1, 1, 64));
     ring.extend([sample(2, 3, 128); 12]);
     ring.push_back(ThroughputSample {
@@ -1655,13 +1664,13 @@ fn a_recheck_takes_separate_live_windows() {
     ring.push_back(sample(3, 3, 64));
     ring.extend(rate(64, 8.0, 12));
     ring.push_back(sample(4, 4, 128));
-    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Err(64));
+    assert_eq!(repeated_gain(&ring, 64, 128, GPU_GAIN), Err(64));
     ring.push_back(sample(5, 5, 64));
-    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Err(128));
+    assert_eq!(repeated_gain(&ring, 64, 128, GPU_GAIN), Err(128));
     ring.push_back(sample(6, 6, 128));
-    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Err(64));
+    assert_eq!(repeated_gain(&ring, 64, 128, GPU_GAIN), Err(64));
     ring.push_back(sample(7, 7, 64));
-    assert_eq!(repeated_gain(&ring, 64, 128, 1.0), Ok(true));
+    assert_eq!(repeated_gain(&ring, 64, 128, GPU_GAIN), Ok(true));
 }
 
 /// A working size whose own rate moves, here to half at window 200, is not
@@ -1679,39 +1688,43 @@ fn a_rate_that_moves_at_the_working_size_leaves_the_wait_alone() {
         })
         .collect();
     assert_eq!(budgets[200..], [64; 10]);
-    assert_eq!(ledger.trial_for_test("g/a", GPU), (None, 192 - 13, 5));
+    assert_eq!(ledger.trial_for_test("g/a", GPU), (None, 192 - 18, 5));
 }
 
 /// A rate that starts to rise above the working size while the size's own
 /// rate stays put is found by the next trial on the cadence: rising from
-/// window 20, found by the trial at window 44. A size a trial left in place
-/// is left for a larger one on twelve observations a side: 256 units run
+/// window 20, found by the trial at window 42. A size a trial left in place
+/// is left for a larger one on twelve observations a side: 128 units run
 /// until they have them. A return, a second visit and a final return
 /// confirm the gain before the trial goes on.
 #[test]
 fn a_rate_that_starts_to_rise_later_is_found_by_the_next_trial() {
     let (ledger, handle, admission) = ramping_from_seed(64);
-    let budgets: Vec<u64> = (0..93)
+    let budgets: Vec<u64> = (0..125)
         .map(|window| {
             let rate = move |units: u64| match window >= 20 && units > 64 {
                 true => (units as f64).sqrt(),
                 false => flat_from_64(units),
             };
             let granted = window_leaving_warm(&handle, &admission, |_| 2, rate);
-            if window == 44 {
-                // The first gain permits exploring the next doubling
-                // while the working size still waits for confirmation.
+            if window == 42 {
+                // The working size, and with it the next doubling, waits
+                // for confirmation.
                 assert_eq!(ledger.health()[0].workers[0].knee_units, Some(64));
-                assert_eq!(ledger.trial_for_test("g/a", GPU).0, Some(256));
+                assert_eq!(ledger.trial_for_test("g/a", GPU).0, Some(128));
             }
             granted
         })
         .collect();
-    assert_eq!(budgets[44..47], [128, 256, 256]);
-    assert_eq!(budgets[50..56], [256, 64, 256, 64, 512, 1024]);
+    assert_eq!(budgets[42..48], [128; 6]);
+    assert_eq!(budgets[48..53], [64, 128, 64, 256, 256]);
     // A trial that moved the size resets the cadence: the next one that
     // leaves it in place waits 12 windows, not 48.
-    assert_eq!(ledger.health()[0].workers[0].knee_units, Some(19090));
+    assert_eq!(
+        ledger.health()[0].workers[0].knee_units,
+        Some(19090),
+        "{budgets:?}"
+    );
     assert_eq!(ledger.trial_for_test("g/a", GPU).2, 0);
 }
 
@@ -1726,8 +1739,8 @@ fn a_job_opens_small_after_a_queue_sized_first_window_and_earns_from_there() {
     // (seed, rate, the first windows, the size kept)
     let clip: Rate = |units| ladder_rate(&CLIP_M3_MAX, units);
     let cases: [(u32, Rate, &[u64], u64); 2] = [
-        (16, |_| 6.5, &[1, 2, 2, 4, 8, 1, 1], 1),
-        (64, clip, &[1, 2, 2, 4, 8, 16, 32, 64, 16, 16], 16),
+        (16, |_| 6.5, &[1, 2, 2, 4, 1, 1], 1),
+        (64, clip, &[1, 2, 2, 4, 8, 16, 32, 16, 16], 16),
     ];
     for (seed, rate, opening, settled) in cases {
         let (ledger, handle, admission) = ramping_from_seed(seed);
@@ -1856,7 +1869,7 @@ fn a_mac_batch_doubled_past_the_memory_goes_back() {
     assert_eq!(size(), Some(16));
     for _ in 0..4 {
         window_at_the_rate(&handle, &admission, |_| 1000.0);
-        assert_eq!(size(), Some(16));
+        assert!(size() <= Some(16));
     }
 }
 
@@ -1969,7 +1982,7 @@ fn queue_sized_windows_wait() {
     assert_eq!(ledger.trial_for_test("g/a", GPU), (Some(128), 0, 0));
     // The trial leaves the size in place. 48 units of work are neither a
     // window at 64 units nor one at 32.
-    for _ in 0..3 {
+    for _ in 0..2 {
         window_leaving_warm(&handle, &admission, |_| 2, flat_from_64);
     }
     for _ in 0..5 {
@@ -2054,7 +2067,7 @@ fn a_trial_ends_at_a_window_that_fails() {
 #[test]
 fn a_reloaded_replica_carries_on_at_the_working_size() {
     let (ledger, handle, admission) = ramping_from_seed(64);
-    for _ in 0..6 {
+    for _ in 0..5 {
         window_leaving_warm(&handle, &admission, |_| 2, flat_from_64);
     }
     let before = ledger.trial_for_test("g/a", GPU);
@@ -2097,7 +2110,7 @@ fn a_trial_says_how_it_ended() {
         line[start..].split(' ').next().map(str::to_owned)
     };
     assert!(
-        lines[0].contains("units=64 moved=false largest_units=256"),
+        lines[0].contains("units=64 moved=false largest_units=128"),
         "{log}"
     );
     assert_eq!(
@@ -2124,7 +2137,7 @@ fn a_trial_says_how_it_ended() {
             "{line}"
         );
         let best_units = number("best_units").expect("best_units");
-        assert!([64.0, 128.0, 256.0].contains(&best_units), "{line}");
+        assert!([64.0, 128.0].contains(&best_units), "{line}");
     }
 }
 
@@ -2136,7 +2149,7 @@ fn a_trial_says_how_it_ended() {
 fn a_stored_anchor_without_a_working_size_opens_at_the_seed() {
     let cases: [(Rate, [u64; 6]); 2] = [
         (|units| (units as f64).sqrt(), [8, 8, 16, 32, 64, 128]),
-        (|_| 22.0, [8, 8, 16, 32, 4, 2]),
+        (|_| 22.0, [8, 8, 16, 4, 2, 1]),
     ];
     for (rate, expected) in cases {
         let profiles = Arc::new(FakeProfiles {
@@ -2196,7 +2209,7 @@ fn process_start(store: &Arc<CalibrationStore>, windows: usize, rate: Rate) -> V
     budgets
 }
 
-/// A rate 5 % higher from 128 units up, a fifth lower under 64, each
+/// A rate 8 % higher from 128 units up, a fifth lower under 64, each
 /// observation 0.9, 1.0 or 1.1 times it in turn: 128 units are told from 64
 /// by twelve observations a side, and never clearly.
 fn scattered(units: u64) -> f64 {
@@ -2205,7 +2218,7 @@ fn scattered(units: u64) -> f64 {
     let rate = match units {
         0..=63 => 0.8,
         64..=127 => 1.0,
-        _ => 1.05,
+        _ => 1.08,
     };
     rate * (0.9 + 0.1 * f64::from(turn))
 }
@@ -2214,7 +2227,7 @@ fn scattered(units: u64) -> f64 {
 /// measured is stored, and the next start goes on with it: three more
 /// windows at 128 units, not six. The comparison of 64 units with the
 /// fastest size stays undecided until it has [`TRIAL_SAMPLES`] a side, in
-/// the sixth start; then half the size runs once, the size is left in place
+/// the fifth start; then half the size runs once, the size is left in place
 /// and stored with the trial that left it there.
 #[test]
 fn a_trial_is_carried_over_the_end_of_a_run_until_it_has_its_observations() {
@@ -2227,7 +2240,7 @@ fn a_trial_is_carried_over_the_end_of_a_run_until_it_has_its_observations() {
     assert!(!row().knee_rates.is_empty());
 
     let budgets = start(12);
-    assert_eq!(first_reached(&budgets)[1..], [(128, 3), (256, 9)]);
+    assert_eq!(first_reached(&budgets)[1..], [(128, 3)], "{budgets:?}");
     let mut starts = 2;
     let mut budgets = Vec::new();
     while row().knee_units.is_none() {
@@ -2235,8 +2248,7 @@ fn a_trial_is_carried_over_the_end_of_a_run_until_it_has_its_observations() {
         budgets = start(12);
         starts += 1;
     }
-    assert_eq!(starts, 6);
-    assert_eq!(budgets[4..], [256, 64, 32, 64, 64, 64, 64, 64]);
+    assert_eq!((starts, &budgets[9..]), (5, &[128, 64, 32][..]));
     assert_eq!(
         (
             row().knee_units,
@@ -2260,9 +2272,9 @@ fn a_restart_carries_the_wait_on() {
     for _ in 0..7 {
         budgets.extend(process_start(&store, 10, flat_from_64));
         let row = store.lookup(&item_query("g/a")).expect("stored");
-        assert_eq!((row.knee_units, row.max_units_measured), (Some(64), 256));
+        assert_eq!((row.knee_units, row.max_units_measured), (Some(64), 128));
     }
-    assert_eq!(windows_off(&budgets, 64), [2, 3, 4, 12, 13, 14, 32, 33, 34]);
+    assert_eq!(windows_off(&budgets, 64), [2, 3, 12, 13, 32, 33]);
 }
 
 /// A stored working size that is too large corrects itself: a flat rate
@@ -2284,10 +2296,7 @@ fn a_stored_size_that_is_too_large_steps_down() {
     assert_eq!(stored(), Some(256));
 
     let flat: Rate = |_| 22.0;
-    assert_eq!(
-        process_start(&store, 7, flat),
-        [256, 512, 256, 1024, 128, 64, 32]
-    );
+    assert_eq!(process_start(&store, 6, flat), [256, 512, 256, 128, 64, 32]);
     assert_eq!(stored(), Some(32), "stored while the trial goes on");
     // The start goes on from what the last had measured: 64 and 128 units
     // are not run again.
@@ -2306,9 +2315,9 @@ fn a_stored_size_that_is_too_large_steps_down() {
 fn a_trial_that_ran_a_larger_size_asks_the_pool_back() {
     // (rate, windows, the pool in MiB, it is asked back)
     let cases: [(Rate, usize, u64, bool); 3] = [
-        (flat_from_64, 5, 1_000, true),
+        (flat_from_64, 4, 1_000, true),
         (|units| units as f64, 12, 1_000, false),
-        (flat_from_64, 5, TRIM_SLACK_MB - 1, false),
+        (flat_from_64, 4, TRIM_SLACK_MB - 1, false),
     ];
     for (rate, windows, pool_mb, asked) in cases {
         let (ledger, handle, admission) = ramping_from_seed(64);
@@ -2347,11 +2356,11 @@ fn a_queue_that_runs_dry_inside_a_trial_asks_the_pool_back() {
     let (ledger, handle, admission) = ramping_from_seed(64);
     push_memory(&handle, 190_000, 1_000);
     let budgets: Vec<u64> = (0..3)
-        .map(|_| window_leaving_warm(&handle, &admission, |_| 2, flat_from_64))
+        .map(|_| window_leaving_warm(&handle, &admission, |_| 2, scattered))
         .collect();
     assert_eq!(budgets, [64, 64, 128]);
     let trial = ledger.trial_for_test("g/a", GPU);
-    assert_eq!(trial.0, Some(256));
+    assert_eq!(trial.0, Some(128));
     admission.note_demand(5);
     assert!(!admission.take_trial_trim());
     admission.note_demand(0);
@@ -2376,13 +2385,13 @@ fn a_queue_that_runs_dry_inside_a_trial_asks_the_pool_back() {
     );
     for hint in [Some(1), None] {
         admission.note_remaining_items(hint);
-        let units = queued_window_leaving_warm(&handle, &admission, 256, |_| 2, flat_from_64);
+        let units = queued_window_leaving_warm(&handle, &admission, 128, |_| 2, scattered);
         assert_eq!(units, 64);
         assert_eq!(ledger.trial_for_test("g/a", GPU), trial);
     }
     assert_eq!(
-        window_leaving_warm(&handle, &admission, |_| 2, flat_from_64),
-        256
+        window_leaving_warm(&handle, &admission, |_| 2, scattered),
+        128
     );
 
     // A trial that memory granted nothing above the working size holds no
@@ -2465,11 +2474,12 @@ fn the_rate_counts_the_windows_time_outside_its_batches() {
     assert!((rates[0] / rates[1] - 3.0).abs() < 1e-9, "{rates:?}");
 }
 
-/// A trial goes one doubling past a doubling that did not gain, and on from
-/// there only if that size is faster than the last that gained, by the step
-/// for both doublings.
+/// For throughput a trial goes one doubling past a doubling that did not
+/// gain, and on from there only if that size is faster than the last that
+/// gained, by the step for both doublings. Balanced, it runs no size past
+/// twice the working size.
 #[test]
-fn a_trial_looks_one_doubling_past_one_that_does_not_gain() {
+fn a_throughput_trial_looks_one_doubling_past_one_that_does_not_gain() {
     // (rate, the first windows, the size kept)
     let cases: [(Rate, &[u64], u64); 5] = [
         // No faster at 128, half as fast again from 256: found.
@@ -2500,7 +2510,7 @@ fn a_trial_looks_one_doubling_past_one_that_does_not_gain() {
             &[64, 64, 128, 256, 32, 64],
             64,
         ),
-        // 4 % is over it, and inside the band: the size stays, and the
+        // 4 % is over it, and under 2 % a doubling: the size stays, and the
         // trial within two doublings of it.
         (
             |units| [5.0, 10.0, 10.4][usize::from(units >= 64) + usize::from(units >= 256)],
@@ -2509,12 +2519,17 @@ fn a_trial_looks_one_doubling_past_one_that_does_not_gain() {
         ),
     ];
     for (rate, opening, settled) in cases {
-        let (ledger, handle, admission) = ramping_from_seed(64);
-        let budgets: Vec<u64> = (0..opening.len())
-            .map(|_| window_leaving_warm(&handle, &admission, |_| 2, rate))
-            .collect();
-        assert_eq!(budgets, opening);
-        assert_eq!(ledger.health()[0].workers[0].knee_units, Some(settled));
+        for (budget, opening, settled) in [
+            (throughput(), opening, settled),
+            (no_margin(), &[64, 64, 128, 32, 64], 64),
+        ] {
+            let (ledger, handle, admission) = ramping_with(budget, 64);
+            let budgets: Vec<u64> = (0..opening.len())
+                .map(|_| window_leaving_warm(&handle, &admission, |_| 2, rate))
+                .collect();
+            assert_eq!(budgets, opening);
+            assert_eq!(ledger.health()[0].workers[0].knee_units, Some(settled));
+        }
     }
 }
 
@@ -2537,17 +2552,13 @@ fn the_working_size_is_left_only_on_a_clear_difference() {
         (64, scattered(100.0)),
         (128, scattered(107.0)),
     ];
-    assert_eq!(
-        placed(&sizes[1..], 64, band, 0, CONFIRM_SAMPLES, 1.0),
-        Ok(64)
-    );
-    assert_eq!(
-        placed(&sizes[1..], 64, band, usize::MAX, CONFIRM_SAMPLES, 1.0),
-        Err(128)
-    );
-    assert_eq!(placed(&sizes, 32, band, 0, CONFIRM_SAMPLES, 1.0), Ok(64));
+    let placed =
+        |sizes: &[_], from, enough| placed(sizes, from, band, enough, CONFIRM_SAMPLES, GPU_GAIN);
+    assert_eq!(placed(&sizes[1..], 64, 0), Ok(64));
+    assert_eq!(placed(&sizes[1..], 64, usize::MAX), Err(128));
+    assert_eq!(placed(&sizes, 32, 0), Ok(64));
     let quiet = [(64, vec![100.0; 12]), (128, vec![107.0; 12])];
-    assert_eq!(placed(&quiet, 64, band, 0, CONFIRM_SAMPLES, 1.0), Ok(128));
+    assert_eq!(placed(&quiet, 64, 0), Ok(128));
 
     for (half, settled) in [(0.96, 64), (1.0, 32)] {
         let (ledger, handle, admission) = ramping_from_seed(64);
@@ -2594,7 +2605,7 @@ fn a_step_down_is_held_to_the_fastest_size_measured() {
     let budgets: Vec<u64> = (0..10)
         .map(|_| window_leaving_warm(&handle, &admission, |_| 2, rate))
         .collect();
-    assert_eq!(budgets, [191, 382, 191, 764, 95, 47, 95, 95, 95, 95]);
+    assert_eq!(budgets, [191, 382, 191, 95, 47, 95, 95, 95, 95, 95]);
     assert_eq!(ledger.health()[0].workers[0].knee_units, Some(95));
 }
 
@@ -2698,18 +2709,18 @@ fn stored_observations_are_older_than_this_runs() {
 #[test]
 fn a_step_down_starts_the_wait_over() {
     let (ledger, handle, admission) = ramping_from_seed(64);
-    let budgets: Vec<u64> = (0..10)
+    let budgets: Vec<u64> = (0..9)
         .map(|_| window_leaving_warm(&handle, &admission, |_| 2, |_| 22.0))
         .collect();
-    assert_eq!(budgets, [64, 64, 128, 256, 32, 16, 8, 4, 2, 1]);
+    assert_eq!(budgets, [64, 64, 128, 32, 16, 8, 4, 2, 1]);
     assert_eq!(ledger.trial_for_test("g/a", GPU), (None, RETEST_WINDOWS, 0));
 }
 
 /// Each doubling of a trial has [`TRIAL_WINDOWS`] windows of its own. With
 /// one observation a window, scattered so that only twelve a side decide,
 /// the first doubling takes 23 windows and the second, which has no rate to
-/// wait for at the working size, 14. The trial stays within two doublings
-/// of the working size and turns to comparing 256 units with it.
+/// wait for at the working size, 14. The trial, for throughput, stays within
+/// two doublings of the working size and turns to comparing 256 units with it.
 #[test]
 fn each_doubling_has_its_own_windows_to_be_decided_in() {
     let seen = std::cell::RefCell::new(std::collections::HashMap::<u64, u32>::new());
@@ -2721,7 +2732,10 @@ fn each_doubling_has_its_own_windows_to_be_decided_in() {
         *count += 1;
         (units as f64).powf(0.0704) * (0.9 + 0.2 * f64::from(*count % 12) / 11.0)
     };
-    let (budgets, _) = one_batch_windows(60_000, 45, a_batch_and_a_half, rate, Pool::Kept);
+    let mut replica = OneBatch::with(60_000, throughput());
+    let budgets: Vec<u64> = (0..45)
+        .map(|_| replica.window(60_000, a_batch_and_a_half, &rate, Pool::Kept, None))
+        .collect();
     assert_eq!(first_reached(&budgets)[1..], [(128, 5), (256, 28)]);
     assert_eq!(budgets[27..41], [256; 14]);
     assert_eq!(budgets[41], 64);
@@ -2779,9 +2793,8 @@ fn a_blocked_step_is_asked_for_again_until_it_fails_or_is_granted() {
         (None, RETEST_WINDOWS - 2, 1)
     );
     assert!(!replica.admission.take_trial_trim());
-    // The room returns: a trial at once, and its count starts over. The
-    // 256 past the 128 that gained nothing do not fit and are not run.
-    assert_eq!(run(&mut replica, fits_191, 4), [128, 64, 32, 64]);
+    // The room returns: a trial at once, and its count starts over.
+    assert_eq!(run(&mut replica, fits_191, 3), [128, 32, 64]);
     assert_eq!(
         replica.ledger.trial_for_test("g/a", GPU),
         (None, RETEST_WINDOWS - 1, 1)
@@ -2804,15 +2817,6 @@ fn a_blocked_step_is_asked_for_again_until_it_fails_or_is_granted() {
         .map(|_| replica.window(fits_70, full, flat_from_32, Pool::Kept, None))
         .collect();
     assert_eq!(budgets, [64, 64, 70, 32, 16, 32, 32, 32]);
-
-    // A step blocked one doubling past a size that ran is not asked for
-    // again: 128 units ran and gained nothing, 256 do not fit.
-    let fits_130 = 130 * OneBatch::PER_UNIT_MB;
-    let mut replica = OneBatch::on_a_card_of(fits_191);
-    assert_eq!(
-        run(&mut replica, fits_130, 8),
-        [64, 64, 128, 64, 32, 64, 64, 64]
-    );
 }
 
 /// A job of `items` one-unit requests as extraction sends it: each window

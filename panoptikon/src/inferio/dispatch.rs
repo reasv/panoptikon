@@ -2603,7 +2603,7 @@ mod tests {
             VramBudget {
                 margin: Some(0.0),
                 cap_fraction: None,
-                knee_max_bucket_dispersion: None,
+                ..VramBudget::default()
             },
         );
         let replica = priced_replica(&ledger, TEST_GPU, impl_class, cost, refuses_trim).await;
@@ -2896,7 +2896,7 @@ mod tests {
             VramBudget {
                 margin: Some(0.0),
                 cap_fraction: None,
-                knee_max_bucket_dispersion: None,
+                ..VramBudget::default()
             },
         );
         let cost = item_cost(8);
@@ -3112,7 +3112,7 @@ mod tests {
             VramBudget {
                 margin: Some(0.0),
                 cap_fraction: None,
-                knee_max_bucket_dispersion: None,
+                ..VramBudget::default()
             },
         );
         let replica = priced_replica(&ledger, TEST_GPU, "batchsize_test", cost, false).await;

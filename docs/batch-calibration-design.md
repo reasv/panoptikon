@@ -58,10 +58,40 @@ and unified-memory pools are covered too — the admission key (`device_key`,
 ### Batch size: growing only on a measured gain
 
 The rule (2026-10-02): do not waste memory, but use as much of the hardware
-as makes a batch faster. **The working batch size is the smallest size whose
-rate is within 5 % of the best rate measured**, and it moves only on
-measurements: never because a larger size was merely no slower, and never
-because a timer ran out. The earlier machinery (a ramp that doubled until a
+as makes a batch faster. **The working batch size grows only to a size
+measured to be faster by the gain its mode asks for, and shrinks while half
+of it is as good.** It moves only on measurements: never because a larger
+size was merely no slower, and never because a timer ran out.
+
+`batch_sizing` in `[inference_local.vram]` picks the mode, per device if
+needed (approved 2026-10-03):
+
+| | `balanced` (default) | `throughput` |
+|---|---|---|
+| gain per doubling, a GPU with its own memory | `1 / KNEE_RATIO`, 5 % | `THROUGHPUT_GAIN`, 2 % |
+| gain per doubling, shared RAM (CPU, Mac, APU) | `SHARED_RAM_GAIN`, 15 % | 2 % |
+| a smaller size is as good within | `1 / KNEE_RATIO`, 5 % | 2 % |
+| the largest size a trial runs | `2 W` | `4 W` |
+
+Balanced is for a machine that does other things: a trial uses only memory
+the size it tests could keep. Throughput is for a server that does nothing
+else.
+
+Both modes and the rule before them (5 % over the whole step on a GPU, 15 % per
+doubling in RAM, trials up to `4 W`), simulated on 18 measured speed curves with
+5 % noise, jobs of 60,000 inputs opening at 64 (Florence-2 at 4):
+
+| | before | `balanced` | `throughput` |
+|---|---|---|---|
+| speed, share of the curve's best, 13 on a GPU | 94.8 % | 95.8 % | 95.9 % |
+| speed, 5 in shared RAM | 96.9 % | 96.2 % | 97.2 % |
+| largest batch, GPU / RAM | 532 / 256 | 177 / 128 | 571 / 256 |
+
+Against balanced, throughput was 1 to 9 % faster on eleven curves and 1 to 4 %
+slower on six, the cost of its larger tests. On the last it was 17 % slower:
+its look-ahead crossed a dip to a worse size.
+
+The earlier machinery (a ramp that doubled until a
 gate stopped it, a hold, a knee fitted over the whole curve, and a knee that
 expired, widened and was withdrawn) grew by default whenever evidence was
 missing: a model running 6.5 items/s at every batch size was held at 7 units
@@ -110,28 +140,34 @@ after `wait` full windows at W and enough work for a trial:
   apply the same check before asking past a previously constrained W
   pause a running trial when demand falls below 16 current windows
   reset the fallback request count at a dry queue even during a trial
-  up:    G = W, the last size that gained; T = 2G, never above 4W
-         faster(G, T, TRIAL_STEP per doubling) and memory granted T in full
-                -> G = T, T = 2T
-         shown not faster, for the first time since a gain, T granted in full
+  up:    g = the mode's gain per doubling, D(a, b) = the doublings between a, b
+         balanced:
+           T = 2W; faster(W, T, g ^ D) and memory granted T in full
+                -> place W; if W is now T, T = 2T, else the climb is over
+         throughput:
+           G = W, the last size that gained; T = 2G, never above 4W
+           faster(G, T, TRIAL_STEP ^ D) and memory granted T in full
+                -> place W; G = T, T = 2T
+           shown not faster, for the first time since a gain, T granted in full
                 -> T = 2T: one doubling of look-ahead. It goes on only if
-                   clear(G, T, TRIAL_STEP per doubling, HOLD_ERRORS) at twelve
+                   clear(G, T, TRIAL_STEP ^ D, HOLD_ERRORS) at twelve
                    observations a side. A look-ahead memory cannot grant in
                    full is not run
          otherwise the climb is over; a size memory cut is the size it granted
-         after each gain and at the end, W is placed:
-           best = the fastest size from W to T
-           W stays unless clear(W, best, (1 / KNEE_RATIO) ^ d, CLEAR_ERRORS)
+         W is placed after each gain and at the end:
+           best = the fastest size from W to T, each rate divided by g per
+                doubling
+           W stays unless clear(W, best, g ^ D, CLEAR_ERRORS)
                 on twelve observations a side, or fewer in the opening climb
            after the opening climb also require W, best, W, best, W
                 with each visit to best beating both adjacent visits to W
-                by the same band, within the current trial's window limit
-           else W = the smallest size above it that is not clearly slower
-                than the band: not clear(s, best, (1 / KNEE_RATIO) ^ d, CLEAR_ERRORS)
+                by the same factor, within the current trial's window limit
+           else W = the smallest size above it for which best is not worth
+                it: not clear(s, best, g ^ D, CLEAR_ERRORS)
   down:  (when the up half moved nothing)  D = W / 2
          if one item is larger than D in two windows asking for D,
                 end the trial
-         D is clearly inside the band of best [clear(D, best, (1 / KNEE_RATIO) ^ d,
+         D is clearly as good as best [clear(D, best, min(g, 1 / KNEE_RATIO) ^ d,
          HOLD_ERRORS (1) at twelve a side, CLEAR_ERRORS under) is false]
                 -> W = D, again
   over:  W moved  -> wait = RETEST_WINDOWS (12), failed = 0
@@ -153,30 +189,32 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   stops stepping down where that time is inside the band: at 6.5 ms a window
   and 1 ms a batch, 2 units at 22 items/s, 8 at 100, 16 at 300, and 1 unit
   only for a model as slow as 6.5 items/s.
-- **The band is `KNEE_RATIO`.** Rates within 5 % of the best are a plateau,
-  and `W` is its smallest size. A trial doubles on while the last doubling
-  gained `TRIAL_STEP` (1.5 %), so a curve with a soft bend is followed to
-  where it flattens before `W` is placed. A step memory cuts short is held
-  to its share of both thresholds: 128 → 191 units is 0.58 of a doubling and
-  must be 1.03× faster to be kept. A size less than 1.11× the one below it
+- **A trial uses no more memory than the size it tests could keep.** Balanced,
+  the climb goes past `2 W` only once `2 W` is the working size, so a trial
+  holds at most twice the batch memory of `W`. Until 2026-12-24 it always
+  went on to `4 W`: a tagging job on an RTX 3090 held 15.3 GB for half a
+  minute to settle at 3.4 GB. The cost: a curve that is flat for one doubling
+  and rises beyond it is not followed. Throughput keeps that look-ahead.
+- **Throughput follows a soft bend.** A trial there doubles on while the last
+  doubling gained `TRIAL_STEP` (1.5 %), to where the curve flattens, before
+  `W` is placed.
+- **A step memory cuts short is held to its share of the gain:** 128 → 191
+  units is 0.58 of a doubling and must be 1.03× faster to be kept. A size less than 1.11× the one below it
   is the same size (`SAME_SIZE_RATIO`), and a step the ratchet, not memory,
   trimmed to a full batch of the size asked ran that size.
-- **15 % per doubling where memory is shared.** On the CPU device, a Mac and
-  an APU a batch takes RAM the rest of the machine could use. There `W` is
-  left for a larger size only if that size is faster by `SHARED_RAM_GAIN`
-  (1.15) for each doubling between them. Sizes are judged in pairs: +20 %
-  then +5 % ends at `2 W`, +10 % per doubling stays at `W`. In the rules above
-  the band `(1 / KNEE_RATIO) ^ d` becomes 1.15 per doubling, and `best` is the
-  fastest size after dividing each rate by that. The step down keeps the 5 %
-  band, so a size between the two rules is neither left nor returned to.
-- **One doubling of look-ahead.** Some curves dip or stay flat for one
-  doubling and rise beyond it. A doubling shown to gain nothing is passed
-  once; the size beyond it has to be clearly faster than the last size that
-  gained, by the step for both doublings. Two in a row end the climb, and so
-  does a doubling that could not be measured in its windows.
+- **Balanced asks for more where memory is shared.** On the CPU device, a Mac
+  and an APU a batch takes RAM the rest of the machine could use, so each
+  doubling has to be 15 % faster. +20 % then +5 % ends at `2 W`, +10 % per
+  doubling stays at `W`. The step down keeps the 5 % band, so a size between
+  the two rules is neither left nor returned to.
+- **One doubling of look-ahead (throughput).** Some curves dip or stay flat
+  for one doubling and rise beyond it. A doubling shown to gain nothing is
+  passed once; the size beyond it has to be clearly faster than the last size
+  that gained, by the step for both doublings. Two in a row end the climb, and
+  so does a doubling that could not be measured in its windows.
 - **Down as well as up.** A model that opens larger than it needs (a full
   queue at the seed, a stored size, a shipped one) steps down while half the
-  size is within the band of the fastest size the trial measured; that size
+  size is as good as the fastest size the trial measured; that size
   is kept through the steps, so the size cannot walk down pair by pair.
 - **A verdict needs evidence that survives noise.** Two sizes are compared on
   twelve observations each, or on fewer when their difference is more than
@@ -200,20 +238,17 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   with twelve observations a side. Before moving up, the ledger checks
   the fastest size twice, returning to `W` after each visit. Each visit's
   median must beat the faster of its two neighbouring medians at `W` by
-  the plateau band for that step. This also applies when the new working
-  size would lie between `W` and the fastest size. For example, rates of
-  100, 102 and 106.5 at successive doublings can justify moving to the
-  middle size if the gain at the largest size repeats.
+  the gain asked for that step. This also applies when the new working
+  size would lie between `W` and the fastest size (throughput).
   Consecutive windows at the same size count as one visit. Only comparable
   batches from live windows at the granted budget count. A change of size
   requires a grant issued after the preceding visit settled. A cut to a
   requested recheck ends the trial. The checks use the same 24-window
   limit for that comparison. An unconfirmed gain leaves `W` in place.
-- **A trial stays within two doublings of `W`.** The climb goes further only
-  once `W` has moved. A doubling passes the 1.5 % step by chance often
-  enough that a climb which the working size did not follow reached the room
-  on a model no faster there. The cost: a rate that gains less than the band
-  over two doublings (under 2.6 % a doubling) is not followed.
+- **A throughput trial stays within two doublings of `W`.** The climb goes
+  further only once `W` has moved. A doubling passes the 1.5 % step by chance
+  often enough that a climb which the working size did not follow reached the
+  room on a model no faster there.
 - **No evidence is not a move.** A comparison that is still undecided with
   `TRIAL_SAMPLES` observations a side, or after `TRIAL_WINDOWS` windows,
   counts as not shown, and `W` stays.
@@ -274,17 +309,17 @@ the queue runs dry inside a trial (the run ended, or its caller fell behind):
   be measured before the next can be compared with it), then one window per
   doubling, and one window at half the size twelve windows later. A caller
   that keeps a batch and a half in flight takes three per size. From a size
-  a trial had placed, a rate that starts to rise is followed two doublings
-  at a time, each on twelve observations of the larger size.
+  a trial had placed, a rate that starts to rise is followed one doubling at
+  a time (two for throughput), each on twelve observations of the larger size.
 - `/health`: `knee_units` is `W`; `knee_is_local` says a trial on this machine
   moved to it or left it in place (in this run or the one that stored it);
   `trial_units` is the size a trial runs next; `retest_after_windows` the
   wait.
 
 What the rule cannot see: the dispatcher's time between a settle and the
-next grant is not in the rate; a rate that is flat for two doublings or more
-and rises beyond them is not followed, nor one that gains less than the band
-over two doublings; a rate scattered past the device's band has no value,
+next grant is not in the rate; a rate that is flat for a doubling (two for
+throughput) and rises beyond is not followed, nor one that gains a little
+less than asked at every doubling; a rate scattered past the device's band has no value,
 and the size stays where it is. What it costs under heavy noise: a gain of
 5 to 15 % a doubling cannot be told from scatter of 15–20 % on the
 observations of one trial, so `W` stays and only the trial windows run the
@@ -2675,9 +2710,8 @@ slope_mb_per_unit = 0.79               # marginal cost in MiB per unit, fitted
                                        # allocated_at_load; see Measurement)
 intercept_mb      = 8                  # optional: the fit's fixed part in
                                        # allocated MiB (absent: 0)
-knee_units        = 512                # optional: the working batch size, the
-                                       # smallest whose rate measured within
-                                       # 5 % of the best; a run opens here
+knee_units        = 512                # optional: the working batch size a
+                                       # trial placed; a run opens here
 samples           = 38
 residual_mb       = 96                 # fit scatter → confidence / safety margin
 measured_at       = "2026-07-30T00:00:00Z"

@@ -300,6 +300,18 @@ pub struct PrewarmSettings {
 /// upgrade never stops a server over a value that loaded before.
 pub const MAX_VRAM_MARGIN: f64 = 1.0;
 
+/// What a larger batch size has to gain before it is kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchSizing {
+    /// 5 % per doubling on a GPU, 15 % where models share the RAM with
+    /// everything else. A test runs at most twice the current size.
+    #[default]
+    Balanced,
+    /// 2 % per doubling, on every device.
+    Throughput,
+}
+
 /// `[inference_local.vram]`: how much of each GPU the orchestrator may admit
 /// work into. See panoptikon/README.md "VRAM budgets".
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -315,6 +327,8 @@ pub struct VramConfig {
     /// for the device kind.
     #[serde(default)]
     pub knee_max_bucket_dispersion: Option<f64>,
+    #[serde(default)]
+    pub batch_sizing: BatchSizing,
     /// Per-GPU overrides keyed by GPU UUID; absent keys inherit. A server-wide
     /// `cap_fraction` cannot be turned off for one GPU (TOML has no `null`).
     #[serde(default)]
@@ -330,19 +344,29 @@ pub struct VramOverride {
     pub cap_fraction: Option<f64>,
     #[serde(default)]
     pub knee_max_bucket_dispersion: Option<f64>,
+    #[serde(default)]
+    pub batch_sizing: Option<BatchSizing>,
 }
 
 impl VramConfig {
-    /// The `(margin, cap_fraction, knee_max_bucket_dispersion)` for one GPU.
-    /// UUID matching ignores case but is otherwise exact.
-    pub fn for_gpu(&self, uuid: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
-        let over = self.gpu.get(uuid).or_else(|| {
+    /// One GPU's overrides. UUID matching ignores case but is otherwise exact.
+    fn overrides(&self, uuid: &str) -> Option<&VramOverride> {
+        self.gpu.get(uuid).or_else(|| {
             self.gpu
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case(uuid))
                 .map(|(_, value)| value)
-        });
-        match over {
+        })
+    }
+
+    pub fn batch_sizing_for(&self, uuid: &str) -> BatchSizing {
+        let own = self.overrides(uuid).and_then(|over| over.batch_sizing);
+        own.unwrap_or(self.batch_sizing)
+    }
+
+    /// The `(margin, cap_fraction, knee_max_bucket_dispersion)` for one GPU.
+    pub fn for_gpu(&self, uuid: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
+        match self.overrides(uuid) {
             Some(over) => (
                 over.margin.or(self.margin),
                 over.cap_fraction.or(self.cap_fraction),
@@ -2432,6 +2456,7 @@ base_url = "http://127.0.0.1:6342"
             format!(
                 "{base}\n[inference_local.vram]\nmargin = 0.25\ncap_fraction = 0.90\n\
                  \n[inference_local.vram.gpu.\"GPU-aaaa\"]\nmargin = 0.5\n\
+                 batch_sizing = \"throughput\"\n\
                  \n[inference_local.vram.gpu.\"GPU-bbbb\"]\ncap_fraction = 0.5\n\
                  \n[inference_local.vram.gpu.\"GPU-dddd\"]\n\
                  knee_max_bucket_dispersion = 0.35\n"
@@ -2468,6 +2493,8 @@ base_url = "http://127.0.0.1:6342"
             (Some(0.25), Some(0.90), Some(0.35)),
             "the knee band overrides and inherits on the same rule as the rest"
         );
+        assert_eq!(vram.batch_sizing_for("gpu-AAAA"), BatchSizing::Throughput);
+        assert_eq!(vram.batch_sizing_for("GPU-bbbb"), BatchSizing::Balanced);
 
         // margin = 0 is a legitimate setting (a headless box, or a card the
         // ledger has to itself) and must survive as 0 rather than falling back
@@ -2723,6 +2750,7 @@ base_url = "http://127.0.0.1:6342"
                     let example = rest.starts_with("margin = ")
                         || rest.starts_with("cap_fraction = ")
                         || rest.starts_with("knee_max_bucket_dispersion = ")
+                        || rest.starts_with("batch_sizing = ")
                         || rest.starts_with("[inference_local.vram.gpu.");
                     if in_block && example {
                         rest.to_owned()

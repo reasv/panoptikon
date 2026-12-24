@@ -153,7 +153,8 @@ fn a_fitted_trial_leaves_the_configured_external_reserve() {
     let model = register_item_worker(&ledger, "g/a", 4, &handle).unwrap();
     push_memory(&handle, 20_000, 0);
     for size in [4, 4, 8, 16, 32, 64] {
-        assert_eq!(ramp_window(&handle, &model, &MINILM_M3_MAX), size);
+        let rising = |units| units as f64;
+        assert_eq!(window_at_the_rate(&handle, &model, rising), size);
     }
     assert_eq!(ledger.trial_for_test("g/a", GPU).0, Some(128));
     push_memory(&handle, 2_600, 0);
@@ -886,7 +887,7 @@ fn margin_widening_is_additive_and_never_clamps_the_configured_margin() {
         VramBudget {
             margin: Some(0.9),
             cap_fraction: None,
-            knee_max_bucket_dispersion: None,
+            ..VramBudget::default()
         },
     );
     let handle = loaded(Some(1000), Some(0));
@@ -1081,14 +1082,14 @@ fn budgets_resolve_per_gpu() {
     let budgets = VramBudgets::uniform(VramBudget {
         margin: Some(0.0),
         cap_fraction: None,
-        knee_max_bucket_dispersion: None,
+        ..VramBudget::default()
     })
     .with_gpu(
         B,
         VramBudget {
             margin: Some(0.0),
             cap_fraction: Some(0.5),
-            knee_max_bucket_dispersion: None,
+            ..VramBudget::default()
         },
     );
     let ledger = VramLedger::for_test(
@@ -1128,14 +1129,14 @@ fn per_gpu_margins_reach_the_effective_margin() {
     let budgets = VramBudgets::uniform(VramBudget {
         margin: Some(0.0),
         cap_fraction: None,
-        knee_max_bucket_dispersion: None,
+        ..VramBudget::default()
     })
     .with_gpu(
         B,
         VramBudget {
             margin: Some(0.5),
             cap_fraction: None,
-            knee_max_bucket_dispersion: None,
+            ..VramBudget::default()
         },
     );
     let ledger = VramLedger::for_test(

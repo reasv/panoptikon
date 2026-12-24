@@ -627,6 +627,7 @@ enabled = true
 # [inference_local.vram]  # per-GPU admission budget (see below)
 # margin = 0.10           # headroom over OTHER processes' VRAM usage
 # cap_fraction = 0.90     # admission share of device capacity (off by default)
+# batch_sizing = "balanced"           # or "throughput": what a larger batch must gain
 # knee_max_bucket_dispersion = 0.20   # how noisy a batch size's rate may be and still count
 
 # [inference_local.vram.gpu."GPU-1a2b3c4d-5e6f-7890-abcd-ef1234567890"]
@@ -665,6 +666,15 @@ memory. When both memory settings apply, the smaller admission budget wins.
   the excess before crediting reusable GPU memory toward the next grant.
   Leave room for other services. Use device isolation if they require a
   guaranteed physical partition.
+- **`batch_sizing`** (default `"balanced"`) — how much faster a larger batch
+  must be to be kept. `"balanced"` asks for 5 % per doubling of the batch size
+  on a GPU, and for 15 % where models use the RAM other programs need (the
+  `CPU` device, a Mac's GPU, an AMD APU). Its tests run at most twice the
+  current batch size. `"throughput"` asks for 2 % on every device, and its
+  tests run up to four times the current size. Use it on a machine that does
+  nothing else: some models get a few percent faster, some slower, and the
+  largest batches take two to three times the memory. Both stay within the
+  limits above and shrink when memory runs short.
 - **`knee_max_bucket_dispersion`** (default `0.20`, or `0.35` on the `CPU`
   device) — how far the throughput measurements of one batch size may
   disagree, as a relative median absolute deviation, before that size has no
@@ -869,9 +879,8 @@ established a working size, it checks that a speedup repeats before
 increasing that size. You may see the worker alternate between its usual
 batch size and a larger one. This helps distinguish a real gain from a
 brief change in system load. Other applications can still skew timings,
-so compare performance under similar load. On the CPU, a Mac and an AMD APU a
-batch grows only if that is at least 15 % faster per doubling, because it uses
-RAM that other programs need.
+so compare performance under similar load. `batch_sizing` sets how much a
+larger batch must gain.
 
 When Panoptikon can monitor system RAM, Auto reserves it for each discrete
 GPU worker before loading, even on the first load after a restart. Multiple

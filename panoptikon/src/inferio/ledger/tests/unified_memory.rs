@@ -974,14 +974,14 @@ fn a_configured_ceiling_caps_the_cpu_device() {
         VramBudgets::uniform(VramBudget {
             margin: Some(0.0),
             cap_fraction: None,
-            knee_max_bucket_dispersion: None,
+            ..VramBudget::default()
         })
         .with_gpu(
             "CPU",
             VramBudget {
                 margin: Some(0.0),
                 cap_fraction: Some(0.5),
-                knee_max_bucket_dispersion: None,
+                ..VramBudget::default()
             },
         ),
     );
@@ -994,7 +994,7 @@ fn a_configured_ceiling_caps_the_cpu_device() {
     let section_wide = cpu_ledger(VramBudget {
         margin: Some(0.0),
         cap_fraction: Some(1.0),
-        knee_max_bucket_dispersion: None,
+        ..VramBudget::default()
     });
     assert_eq!(section_wide.health()[0].cap_fraction, Some(1.0));
     assert_eq!(
@@ -1955,8 +1955,8 @@ async fn a_load_on_the_cpu_device_of_a_mac_counts_on_the_mps_device() {
 
 /// With MPS sampled peaks, no batch reads warm off `peak_reserved`. Read off
 /// the **post-batch** pool, the ring's warm batches are told from the ones
-/// that grew it: wd-vit's rate is no better at 128 units than at 64, nor at
-/// 256, and within 5 % of its best down to 4 units, where the job ends.
+/// that grew it: wd-vit's rate is no better at 128 units than at 64, and
+/// within 5 % of its best down to 4 units, where the job ends.
 #[test]
 fn a_long_job_of_sampled_mps_windows_ends_at_the_smallest_size_near_its_best_rate() {
     let (ledger, handle, admission) = ramping_from_seed(64);
@@ -1973,8 +1973,8 @@ fn a_long_job_of_sampled_mps_windows_ends_at_the_smallest_size_near_its_best_rat
     assert_eq!(worker.knee_units, Some(4));
     assert_eq!(
         (budgets[0], budgets[2], budgets.iter().copied().max()),
-        (64, 128, Some(256)),
-        "one size above was tried, one doubling past it, and no more: {:?}",
+        (64, 128, Some(128)),
+        "one size above was tried, and no more: {:?}",
         &budgets[..12]
     );
     assert_eq!(*budgets.last().expect("windows"), 4);
@@ -3418,7 +3418,7 @@ fn at_warning_without_paging_the_batch_size_is_held() {
         after[..RETEST_WINDOWS as usize],
         [64; RETEST_WINDOWS as usize]
     );
-    assert_eq!(after[RETEST_WINDOWS as usize..], [128, 256, 256]);
+    assert_eq!(after[RETEST_WINDOWS as usize..], [128; 3]);
 }
 
 /// Pressure at either end of a window marks it: at the grant only, or at the

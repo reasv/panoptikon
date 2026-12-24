@@ -123,6 +123,12 @@ enabled = true
 # Optional admission limit as a fraction of device capacity. Off by default.
 # Actual usage can exceed this share as batches run and allocator pools grow.
 # cap_fraction = 0.90
+# How much faster a larger batch must be to be kept. "balanced" asks for 5 %
+# per doubling on a GPU and 15 % in RAM (the "CPU" device, a Mac's GPU, an AMD
+# APU), and tests at most twice the current batch size. "throughput" asks for
+# 2 % everywhere and tests up to four times that size: for a machine that does
+# nothing else.
+# batch_sizing = "balanced"
 # Maximum relative median absolute deviation for throughput at one batch
 # size. More variable measurements do not count toward choosing a working
 # size. The default is 0.20 on a GPU and 0.35 on the CPU. A value here

@@ -151,6 +151,14 @@ fn no_margin() -> VramBudget {
     user_margin(0.0)
 }
 
+/// [`no_margin`] on a machine that does nothing else.
+fn throughput() -> VramBudget {
+    VramBudget {
+        batch_sizing: BatchSizing::Throughput,
+        ..no_margin()
+    }
+}
+
 /// A margin the user configured: honoured verbatim and uncapped, unlike
 /// `VramBudget::default()`, whose default-fraction reserve is capped at
 /// [`DEFAULT_RESERVE_CAP_MB`].
@@ -158,7 +166,7 @@ fn user_margin(margin: f64) -> VramBudget {
     VramBudget {
         margin: Some(margin),
         cap_fraction: None,
-        knee_max_bucket_dispersion: None,
+        ..VramBudget::default()
     }
 }
 
@@ -639,7 +647,11 @@ const MINILM_M3_MAX: [(u64, f64); 5] = [
 /// The same card with a wider seed batch. wd-vit ships `seed_units = 64`,
 /// so its ladder starts far above the sizes a job's first windows hold.
 fn ramping_from_seed(seed: u32) -> (Arc<VramLedger>, TelemetryHandle, Admission) {
-    let ledger = ledger(200_000, no_margin());
+    ramping_with(no_margin(), seed)
+}
+
+fn ramping_with(budget: VramBudget, seed: u32) -> (Arc<VramLedger>, TelemetryHandle, Admission) {
+    let ledger = ledger(200_000, budget);
     let handle = loaded(Some(1000), Some(0));
     let admission = register_item_worker(&ledger, "g/a", seed, &handle).expect("registers");
     admission.note_remaining_items(Some(u64::MAX));

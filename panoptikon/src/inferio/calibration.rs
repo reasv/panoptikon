@@ -128,8 +128,7 @@ pub struct CalibrationProfile {
     /// omitted it. A local sample ring supplies a more precise estimate.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub intercept_mb: f64,
-    /// The working batch size, when measured. The smallest batch whose
-    /// rate was within `KNEE_RATIO` of the best measured rate wins.
+    /// The working batch size a trial placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knee_units: Option<u64>,
     #[serde(default)]

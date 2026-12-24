@@ -206,10 +206,16 @@ fn share(base: f64, from: u64, to: u64) -> f64 {
 }
 
 /// How much faster than batch size `from` the larger `to` must be to become
-/// the working size: more than the plateau band, and `gain` per doubling.
+/// the working size: `gain` per doubling.
 fn worth(gain: f64, from: u64, to: u64) -> f64 {
     let doublings = (to.max(1) as f64 / from.max(1) as f64).log2();
-    share(1.0 / KNEE_RATIO, from, to).max(gain.powf(doublings))
+    gain.powf(doublings)
+}
+
+/// How much faster another size may be and still count as equal:
+/// [`KNEE_RATIO`], or `gain` if that is less.
+fn even(gain: f64) -> f64 {
+    gain.min(1.0 / KNEE_RATIO)
 }
 
 /// A sustained change of speed can make many consecutive batches at the
@@ -309,12 +315,11 @@ fn fastest(sizes: &[(u64, Vec<f64>)], band: f64, gain: f64) -> Option<usize> {
 }
 
 /// Where the sizes a trial measured put the working size: the smallest size,
-/// from `working` up to the fastest of `sizes`, that is not clearly slower
-/// than the fastest by the band ([`clearly_faster`]); `working` itself is
-/// left only on `confirm` observations a side. With a `gain` above 1.0 the
-/// fastest is the size that keeps the most after paying that per doubling,
-/// so each size is left only for one that is [`worth`] it. `Err` is the size
-/// to observe next, while a comparison is undecided on fewer than `enough`
+/// from `working` up to the fastest of `sizes`, for which the fastest is not
+/// clearly [`worth`] leaving it ([`clearly_faster`]); `working` itself is
+/// left only on `confirm` observations a side. The fastest is the size that
+/// keeps the most after paying `gain` per doubling. `Err` is the size to
+/// observe next, while a comparison is undecided on fewer than `enough`
 /// observations a side.
 pub(super) fn placed(
     sizes: &[(u64, Vec<f64>)],
@@ -524,9 +529,9 @@ impl VramLedger {
     /// The working size is set by the first window that ran at its budget
     /// with memory to spare, once past a cold start. After `retest_after`
     /// windows at it a trial measures the sizes next to it
-    /// ([`Self::trial_step`]) and moves it to the smallest size whose rate
-    /// is within [`KNEE_RATIO`] of the best measured; up, on a device whose
-    /// memory is host RAM, only for [`SHARED_RAM_GAIN`]. A trial that leaves it
+    /// ([`Self::trial_step`]). It moves up for the gain [`BatchSizing`] asks
+    /// for, and down while the rate stays within [`KNEE_RATIO`] of the best
+    /// measured, or within that gain if it is less. A trial that leaves it
     /// in place doubles the wait; one that moves it resets the wait. Either
     /// way the size is then the stored size. A window that `failed` ends a
     /// trial; one under memory pressure puts it off.
@@ -551,13 +556,19 @@ impl VramLedger {
                 / u128::from(charge.size_asked.max(1));
             entry.can_repay_trial(usize::try_from(requests).unwrap_or(usize::MAX))
         };
-        let band = self.budgets.for_gpu(&entry.gpu).knee_dispersion_in_force();
+        let budget = self.budgets.for_gpu(&entry.gpu);
+        let band = budget.knee_dispersion_in_force();
+        let throughput = budget.batch_sizing == BatchSizing::Throughput;
         let metal = state.metal_allocator && entry.gpu != cpu::DEVICE_KEY;
         let shares_ram = state
             .gpus
             .get(&entry.gpu)
             .is_some_and(|gpu| gpu.unified_ram_mb.is_some());
-        let gain = if shares_ram { SHARED_RAM_GAIN } else { 1.0 };
+        let gain = match throughput {
+            true => THROUGHPUT_GAIN,
+            false if shares_ram => SHARED_RAM_GAIN,
+            false => 1.0 / KNEE_RATIO,
+        };
         let deflated = entry.deflation > 0;
         // Neither a cut by the cold item cap nor a step toward a larger
         // opening target establishes a working size. A shape ceiling or death cap
@@ -707,7 +718,7 @@ impl VramLedger {
                 Trial::start(working, !cal.knee_is_local)
             }
         };
-        if starts && Self::resume(cal, &samples, working, band) {
+        if starts && Self::resume(cal, &samples, working, band, gain) {
             samples = comparable(&cal.throughput);
         }
         trial.largest = trial.largest.max(charge.unit_budget);
@@ -731,7 +742,7 @@ impl VramLedger {
             Step::Over
         } else {
             Self::trial_step(
-                cal, &key, &mut trial, &samples, asked_up, band, short_grow, gain,
+                cal, &key, &mut trial, &samples, asked_up, band, short_grow, gain, throughput,
             )
         };
         cal.trial = Some(trial);
@@ -797,14 +808,20 @@ impl VramLedger {
     /// Only if the working size has a rate again and that has not moved
     /// since, the same inputs; otherwise the stored observations are
     /// dropped. Returns whether the trial goes on from them.
-    fn resume(cal: &mut ModelCalibration, samples: &[(u64, f64)], working: u64, band: f64) -> bool {
+    fn resume(
+        cal: &mut ModelCalibration,
+        samples: &[(u64, f64)],
+        working: u64,
+        band: f64,
+        gain: f64,
+    ) -> bool {
         if cal.unfinished.is_empty() {
             return false;
         }
         let then = rates_at(&cal.unfinished, working, working / 2);
         let now = rates_at(samples, working, working / 2);
         let moved =
-            |from, to| clearly_faster(from, to, 1.0 / KNEE_RATIO, band, CLEAR_ERRORS) == Some(true);
+            |from, to| clearly_faster(from, to, even(gain), band, CLEAR_ERRORS) == Some(true);
         if quiet_rate(&now, band).is_none() || moved(&then, &now) || moved(&now, &then) {
             cal.unfinished.clear();
             return false;
@@ -886,17 +903,20 @@ impl VramLedger {
     /// One step of a trial, from what the ring holds after its last window;
     /// `asked_up` when that window asked for the larger size being measured.
     ///
-    /// Upward, the trial doubles the size while the last doubling was
-    /// [`TRIAL_STEP`] faster and memory granted it in full, and once past a
-    /// doubling that was not: the next has to be clearly faster, by that
-    /// step a doubling, than the last size that gained; memory that cuts
-    /// that one ends the climb. It stays within two doublings of the working
-    /// size. After each gain, and when the climb is over, the working size
+    /// Upward, the trial runs twice the working size, and goes on to the next
+    /// doubling only once that has become the working size: it uses no memory
+    /// the size it is testing could not keep. For `throughput` it doubles the
+    /// size while the last doubling was [`TRIAL_STEP`] faster and memory
+    /// granted it in full, and once past a doubling that was not: the next
+    /// has to be clearly faster, by that step a doubling, than the last size
+    /// that gained; memory that cuts that one ends the climb. It stays within
+    /// two doublings of the working size.
+    /// After each gain, and when the climb is over, the working size
     /// moves to the smallest size, from itself up to the fastest measured,
-    /// that is not clearly slower than the fastest by the band, or by `gain`
-    /// per doubling if that is more ([`placed`]).
+    /// that the fastest does not clearly beat by `gain` per doubling
+    /// ([`placed`]).
     /// If it has not moved, the trial turns to half the working size, and
-    /// moves there while that is clearly within the band of the fastest
+    /// moves there while that is clearly [`even`] with the fastest
     /// ([`HOLD_ERRORS`]).
     ///
     /// With `short_grow`, no size is tried whose batches are too short
@@ -915,6 +935,7 @@ impl VramLedger {
         band: f64,
         short_grow: bool,
         gain: f64,
+        throughput: bool,
     ) -> Step {
         let Some(mut working) = cal.knee_units else {
             return Step::Over;
@@ -947,7 +968,8 @@ impl VramLedger {
             } else {
                 let lower_rates = rates_at(samples, gained, gained / 2);
                 // The step, for each doubling between the two sizes.
-                let step = TRIAL_STEP.powf((*top as f64 / gained as f64).log2());
+                let step = if throughput { TRIAL_STEP } else { gain };
+                let step = worth(step, gained, *top);
                 // Past a doubling without a gain, only a clear gain carries
                 // the climb on.
                 let confirmed = lower_rates.len().min(top_rates.len()) >= CONFIRM_SAMPLES;
@@ -982,13 +1004,14 @@ impl VramLedger {
                 }
                 working = cal.knee_units.unwrap_or(working);
             }
-            // The next doubling: after a gain, and once past a doubling that
-            // was shown to have none; never past two doublings above the
-            // working size.
+            // The next doubling: from a size that was kept. For throughput,
+            // after a gain, and once past a doubling that was shown to have
+            // none; never past two doublings above the working size.
+            let from = if throughput { asked / 2 } else { asked };
             if let Some(gains) = gains
                 && trial.granted >= asked
-                && (gains || !trial.looks_ahead)
-                && asked / 2 <= working
+                && (gains || throughput && !trial.looks_ahead)
+                && from <= working
             {
                 trial.looks_ahead = !gains;
                 trial.up = Some(asked.saturating_mul(2));
@@ -1037,7 +1060,7 @@ impl VramLedger {
             } else {
                 &best
             };
-            let within = share(1.0 / KNEE_RATIO, smaller, trial.best.0);
+            let within = share(even(gain), smaller, trial.best.0);
             // The working size is left only on a clear difference.
             let confirmed = smaller_rates.len().min(best_rates.len()) >= CONFIRM_SAMPLES;
             let errors = if confirmed { HOLD_ERRORS } else { CLEAR_ERRORS };

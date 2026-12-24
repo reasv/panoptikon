@@ -304,6 +304,7 @@ fn vram_budgets(
         margin: config.margin,
         cap_fraction: config.cap_fraction,
         knee_max_bucket_dispersion: config.knee_max_bucket_dispersion,
+        batch_sizing: config.batch_sizing,
     });
     budgets.spilling = spilling.into_iter().collect();
     for uuid in config.gpu.keys() {
@@ -314,6 +315,7 @@ fn vram_budgets(
                 margin,
                 cap_fraction,
                 knee_max_bucket_dispersion,
+                batch_sizing: config.batch_sizing_for(uuid),
             },
         );
     }
