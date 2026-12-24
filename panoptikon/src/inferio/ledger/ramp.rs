@@ -596,9 +596,12 @@ impl VramLedger {
             } else {
                 cal.death_retest_after = cal.death_retest_after.saturating_sub(1);
                 if cal.death_retest_after == 0 {
-                    // Try a size the model asks for, or it never fills the
-                    // batches that lift the cap.
-                    let mut retry = charge.unit_budget.saturating_mul(2);
+                    // Try a size the model asks for and is allowed: only a
+                    // grant of exactly this size lifts the cap.
+                    let mut retry = charge
+                        .unit_budget
+                        .min(cal.max_units_measured)
+                        .saturating_mul(RATCHET_FACTOR);
                     if charge.size_asked > charge.unit_budget {
                         retry = retry.min(charge.size_asked);
                     }

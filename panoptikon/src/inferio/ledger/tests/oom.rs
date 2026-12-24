@@ -121,12 +121,18 @@ fn an_oom_in_a_trial_at_the_death_cap_ends_the_trial_and_keeps_the_cap() {
 
 /// RAM was short and the budget below one image when the kernel killed the
 /// worker. The cap is that image's size, and the working size placed after a
-/// restart is no smaller than the images that run, so batches still grow.
+/// restart is no smaller than the images that run, so batches still grow,
+/// also when all later images are smaller and never fill the cap exactly.
 #[test]
 fn a_kill_on_one_large_input_leaves_a_size_that_can_grow() {
+    const IMAGE: u64 = 1_744_242;
+    grows_after_a_kill_on(IMAGE, &[IMAGE]);
+    grows_after_a_kill_on(IMAGE, &[IMAGE / 8 * 7, IMAGE / 4 * 3]);
+}
+
+fn grows_after_a_kill_on(killed: u64, images: &[u64]) {
     use crate::inferio::worker::BatchAttempt;
 
-    const IMAGE: u64 = 1_744_242;
     let cost = CostDimension {
         unit: CostUnit::Pixel,
         aggregation: Some(CostAggregation::Sum),
@@ -145,14 +151,14 @@ fn a_kill_on_one_large_input_leaves_a_size_that_can_grow() {
     let lost = first.request_grant(u64::MAX, None, 1, 0).unwrap();
     assert_eq!(lost.grant().unit_budget, 1);
     handle.lock().unwrap().failed_batch = Some(BatchAttempt {
-        units: IMAGE,
+        units: killed,
         items: 1,
     });
     lost.finish(WindowOutcome::WorkerDied);
     drop(first);
 
     let (handle, next) = replica(40_000);
-    assert_eq!(death_cap(&ledger), Some(IMAGE));
+    assert_eq!(death_cap(&ledger), Some(killed));
     next.note_remaining_items(Some(u64::MAX));
     // One small image while the queue fills, then batches of whole large
     // ones, each doubling 1.6 times as fast.
@@ -176,9 +182,10 @@ fn a_kill_on_one_large_input_leaves_a_size_that_can_grow() {
         token.finish(WindowOutcome::Responded { oom: None });
         ran
     };
-    window(IMAGE / 6, IMAGE / 6);
-    let ran: Vec<u64> = (0..40).map(|_| window(u64::MAX, IMAGE)).collect();
-    assert!(ran[39] >= 8 * IMAGE, "{ran:?}");
+    window(killed / 6, killed / 6);
+    let later = images.iter().cycle().take(40);
+    let ran: Vec<u64> = later.map(|image| window(u64::MAX, *image)).collect();
+    assert!(ran[39] >= 6 * killed, "{ran:?}");
 }
 
 #[test]
