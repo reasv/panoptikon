@@ -332,9 +332,15 @@ function renderAdvancedSettings(fields) {
     input.dataset.rendered = input.value;
     renderSource(`${input.id}-source`, field ?? { source: { type: 'toml' } });
   }
+  byId('batch-sizing').value = fields.batch_sizing?.value ?? 'balanced';
+  renderSource('batch-sizing-source', fields.batch_sizing ?? { source: { type: 'toml' } });
 }
 function readAdvancedSettings() {
   const values = {};
+  const loaded = serverConfiguration.performance.advanced.batch_sizing?.value;
+  const sizing = byId('batch-sizing').value || loaded;
+  // Balanced is the default: choosing it removes the key.
+  values.batch_sizing = sizing === 'balanced' && sizing !== loaded ? null : sizing;
   for (const [key, [label, minimum, maximum]] of Object.entries(advancedSettings)) {
     const input = advancedInput(key);
     const share = percentSettings.includes(key);

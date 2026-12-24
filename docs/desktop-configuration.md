@@ -102,8 +102,9 @@ Installation-wide controls:
 - GPU memory kept free (`[inference_local.vram] margin`), shown only with
   local inference: Default removes the key, Custom writes it as a fraction;
   per-GPU `margin` tables are left as written;
-- folded under **Advanced**, also only with local inference: the GPU memory
-  limit (`[inference_local.vram] cap_fraction`), `max_concurrent_loads`,
+- folded under **Advanced**, also only with local inference: the batch sizes
+  (`[inference_local.vram] batch_sizing`; Balanced removes the key), the GPU
+  memory limit (`cap_fraction`), `max_concurrent_loads`,
   `load_failure_cooldown_secs`, `load_failure_cooldown_max_secs` and the noise
   allowed in speed measurements (`knee_max_bucket_dispersion`). An empty field
   removes the key.

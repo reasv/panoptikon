@@ -97,6 +97,7 @@ pub struct AdvancedInferenceView {
     pub load_failure_cooldown_max_secs: Option<ConfigField<u32>>,
     pub cap_fraction: Option<ConfigField<f64>>,
     pub knee_max_bucket_dispersion: Option<ConfigField<f64>>,
+    pub batch_sizing: Option<ConfigField<String>>,
 }
 
 /// `[inference_local.vram] margin`: the memory kept free on each GPU on top of
@@ -158,11 +159,13 @@ pub struct AdvancedInferenceUpdate {
     pub load_failure_cooldown_max_secs: Option<u32>,
     pub cap_fraction: Option<f64>,
     pub knee_max_bucket_dispersion: Option<f64>,
+    pub batch_sizing: Option<String>,
 }
 
 const GPU_MARGIN_PATH: [&str; 3] = ["inference_local", "vram", "margin"];
 const GPU_CAP_PATH: [&str; 3] = ["inference_local", "vram", "cap_fraction"];
 const NOISE_PATH: [&str; 3] = ["inference_local", "vram", "knee_max_bucket_dispersion"];
+const SIZING_PATH: [&str; 3] = ["inference_local", "vram", "batch_sizing"];
 const MAX_LOADS_PATH: [&str; 2] = ["inference_local", "max_concurrent_loads"];
 const COOLDOWN_PATH: [&str; 2] = ["inference_local", "load_failure_cooldown_secs"];
 const COOLDOWN_MAX_PATH: [&str; 2] = ["inference_local", "load_failure_cooldown_max_secs"];
@@ -338,6 +341,13 @@ pub fn save(
         &now.knee_max_bucket_dispersion,
         new.knee_max_bucket_dispersion,
         0.01..=1.0,
+        env,
+    )?;
+    set_or_remove(
+        &mut after,
+        &SIZING_PATH,
+        &now.batch_sizing,
+        new.batch_sizing.clone(),
         env,
     )?;
     let (first, last) = (
@@ -574,6 +584,7 @@ fn view_from_value(
             load_failure_cooldown_max_secs: optional_field(value, &COOLDOWN_MAX_PATH, environment)?,
             cap_fraction: optional_field(value, &GPU_CAP_PATH, environment)?,
             knee_max_bucket_dispersion: optional_field(value, &NOISE_PATH, environment)?,
+            batch_sizing: optional_field(value, &SIZING_PATH, environment)?,
         },
     };
     let search_cache = SearchCacheConfigurationView {
@@ -1199,8 +1210,8 @@ fn set_env_aware(
     insert_path(root, path, literal)
 }
 
-/// Writes a key that is absent by default, or removes it when `new` is `None`.
-/// A value the user did not change is left as written, even out of range.
+/// [`set_or_remove`] for a number. One the user did not change is left as
+/// written, even out of range.
 fn set_optional<T>(
     root: &mut toml::Value,
     path: &[&str],
@@ -1212,17 +1223,36 @@ fn set_optional<T>(
 where
     T: Copy + PartialOrd + std::fmt::Display + Into<toml::Value>,
 {
+    if let Some(value) = new
+        && now.as_ref().map(|field| field.value) != new
+        && !allowed.contains(&value)
+    {
+        bail!(
+            "{} must be between {} and {}",
+            path.last().copied().unwrap_or_default(),
+            allowed.start(),
+            allowed.end()
+        );
+    }
+    set_or_remove(root, path, now, new, env_updates)
+}
+
+/// Writes a key that is absent by default, or removes it when `new` is `None`.
+fn set_or_remove<T>(
+    root: &mut toml::Value,
+    path: &[&str],
+    now: &Option<ConfigField<T>>,
+    new: Option<T>,
+    env_updates: &mut BTreeMap<String, String>,
+) -> Result<()>
+where
+    T: PartialEq + std::fmt::Display + Into<toml::Value>,
+{
     let (key, parents) = path.split_last().context("empty configuration path")?;
     match (now, new) {
-        (now, Some(value)) if now.as_ref().map(|field| field.value) != Some(value) => {
-            if !allowed.contains(&value) {
-                bail!(
-                    "{key} must be between {} and {}",
-                    allowed.start(),
-                    allowed.end()
-                );
-            }
-            set_env_aware(root, path, value.into(), value.to_string(), env_updates)?;
+        (now, Some(value)) if now.as_ref().is_none_or(|field| field.value != value) => {
+            let text = value.to_string();
+            set_env_aware(root, path, value.into(), text, env_updates)?;
         }
         (Some(field), None) => {
             if let ConfigFieldSource::Environment { variable } = &field.source {
@@ -1288,8 +1318,13 @@ where
     T::Err: std::fmt::Display,
 {
     if let Some(template) = raw.as_str() {
-        let binding = whole_value_env_binding(template)
-            .with_context(|| format!("'{template}' is not a whole-value environment template"))?;
+        let Some(binding) = whole_value_env_binding(template) else {
+            // Text only where text is wanted; a number has to be one.
+            let value = raw.clone().try_into().with_context(|| {
+                format!("'{template}' is not a whole-value environment template")
+            })?;
+            return Ok((value, None));
+        };
         let configured = environment.get(binding.variable).map(String::as_str);
         let text = match configured {
             Some(value) if !(binding.fallback_on_empty && value.is_empty()) => value,
@@ -1465,14 +1500,15 @@ mod tests {
                     knee_max_bucket_dispersion: value(
                         &current.performance.advanced.knee_max_bucket_dispersion,
                     ),
+                    batch_sizing: value(&current.performance.advanced.batch_sizing),
                 },
             },
             search_cache_enabled: current.search_cache.policy_enabled,
         }
     }
 
-    fn value<T: Copy>(field: &Option<ConfigField<T>>) -> Option<T> {
-        field.as_ref().map(|field| field.value)
+    fn value<T: Clone>(field: &Option<ConfigField<T>>) -> Option<T> {
+        field.as_ref().map(|field| field.value.clone())
     }
 
     #[test]
@@ -1560,6 +1596,7 @@ mod tests {
             load_failure_cooldown_max_secs: Some(60),
             cap_fraction: Some(0.8),
             knee_max_bucket_dispersion: Some(0.3),
+            batch_sizing: Some("throughput".into()),
         };
         let saved = save(root.path(), &config, Some(6342), &update).unwrap();
         let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
@@ -1569,6 +1606,7 @@ mod tests {
             (&COOLDOWN_MAX_PATH, toml::Value::Integer(60)),
             (&GPU_CAP_PATH, toml::Value::Float(0.8)),
             (&NOISE_PATH, toml::Value::Float(0.3)),
+            (&SIZING_PATH, toml::Value::String("throughput".into())),
         ] {
             assert_eq!(lookup(&parsed, path), Some(&value), "{path:?}");
         }
@@ -1588,6 +1626,7 @@ mod tests {
             &COOLDOWN_MAX_PATH,
             &GPU_CAP_PATH,
             &NOISE_PATH,
+            &SIZING_PATH,
         ] {
             assert!(lookup(&parsed, path).is_none(), "{path:?}");
         }
