@@ -286,6 +286,8 @@ sizing:
   database, including its SQLite `-wal` and `-shm` files. If startup fails,
   stop the server, check permissions on the named path and its directory,
   and retry. Earlier databases may already have migrated. Keep the backup.
+  Only an extra user database or a linked index folder is skipped with a
+  warning instead.
 - An older version can refuse a writable startup after this upgrade.
   Read-only access or an already running server can bypass that check.
   Always restore the backup before rolling back.

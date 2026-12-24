@@ -171,6 +171,9 @@ async fn recover_at(path: &Path, readonly: bool) -> anyhow::Result<u64> {
         return Ok(0);
     };
     let file = super::connection::index_storage_paths_unchecked(&index).index_db_file;
+    if super::migrations::is_skipped(&file) {
+        return Ok(0);
+    }
     use sqlx::Connection as _;
     let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
     let mut conn = sqlx::SqliteConnection::connect_with(&options).await?;

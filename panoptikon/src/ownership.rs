@@ -5,7 +5,7 @@
 use crate::db::migrations::FailedDatabase;
 use std::path::{Path, PathBuf};
 
-/// Fails when another user owns one of [`database_paths`] and the current
+/// Fails when another user owns one of the [`database_paths`] and the current
 /// user cannot write it. Whether such a server starts depends on what SQLite
 /// left behind; it cannot write either way. Also fails, naming each, on the
 /// current user's own files there it cannot write (a `chmod 0444`): opening
@@ -15,11 +15,19 @@ use std::path::{Path, PathBuf};
 /// first migration too, including discovery and creation of WAL files.
 pub(crate) fn check_databases(data_folder: &Path, index_db: &str) -> anyhow::Result<()> {
     let data_folder = absolute(data_folder);
-    let paths = database_paths(&data_folder, index_db);
-    match refusal(&data_folder, &paths, |path| {
-        reason(&data_folder, std::slice::from_ref(path), false)
+    check(&data_folder, &database_paths(&data_folder, index_db))
+}
+
+/// [`check_databases`] for one database the server can start without.
+pub(crate) fn check_database(data_folder: &Path, db: &Path) -> anyhow::Result<()> {
+    check(&absolute(data_folder), &paths_with_folder(db))
+}
+
+fn check(data_folder: &Path, paths: &[PathBuf]) -> anyhow::Result<()> {
+    match refusal(data_folder, paths, |path| {
+        reason(data_folder, std::slice::from_ref(path), false)
     })
-    .or_else(|| startup_permissions(&data_folder, &paths))
+    .or_else(|| startup_permissions(data_folder, paths))
     {
         Some(refusal) => Err(anyhow::anyhow!(refusal)),
         None => Ok(()),
@@ -95,12 +103,17 @@ pub(crate) fn explain_migration(err: anyhow::Error, data_folder: &Path) -> anyho
     explain(err, &absolute(data_folder), &paths)
 }
 
-/// The database a migration error names, with what [`push_database`] lists
-/// and the folder it is kept in; empty when the error names none.
+/// [`paths_with_folder`] of the database a migration error names; empty when
+/// the error names none.
 fn migration_paths(err: &anyhow::Error) -> Vec<PathBuf> {
-    let Some(FailedDatabase(db)) = err.downcast_ref() else {
-        return Vec::new();
-    };
+    match err.downcast_ref() {
+        Some(FailedDatabase(db)) => paths_with_folder(db),
+        None => Vec::new(),
+    }
+}
+
+/// A database with what [`push_database`] lists and the folder it is kept in.
+fn paths_with_folder(db: &Path) -> Vec<PathBuf> {
     let db = absolute(db);
     let mut paths: Vec<_> = db.parent().map(Path::to_path_buf).into_iter().collect();
     push_database(&mut paths, db);
@@ -208,12 +221,13 @@ fn database_problem_paths<'a>(
     Some((tree, paths))
 }
 
-/// Everything the server writes in place for the databases in `data_folder`:
-/// each database with its `-wal` and `-shm`, and the folders it creates files
-/// in. Files it replaces by rename (`config.toml`) and anything else kept
-/// there are not listed. A symlink whose target the current user cannot
-/// look up counts as a database (or a folder holding one). Check the names
-/// inside a real index folder only if search access prevents a file lookup.
+/// Everything the server writes in place for the databases it cannot start
+/// without: the configured two and each index folder that is not a symlink.
+/// Lists each database with its `-wal` and `-shm`, and the folders it creates
+/// files in, not files it replaces by rename (`config.toml`) or anything else
+/// kept there. A symlink whose target the current user cannot look up counts
+/// as a database. Check the names inside another index folder only if search
+/// access prevents a file lookup.
 fn database_paths(data_folder: &Path, index_db: &str) -> Vec<PathBuf> {
     let index = data_folder.join("index");
     let user_data = data_folder.join("user_data");
@@ -236,9 +250,10 @@ fn database_paths(data_folder: &Path, index_db: &str) -> Vec<PathBuf> {
         // Only count a real directory if it lists a database name.
         // An unrelated inaccessible lost+found must not block startup.
         databases.iter().any(|db| is_hidden(db))
-            && (folder.is_symlink() || entries(folder).any(|file| databases.contains(&file)))
+            && entries(folder).any(|file| databases.contains(&file))
     };
-    let others = entries(&index).filter(|folder| *folder != default && holds_database(folder));
+    let others = entries(&index)
+        .filter(|folder| *folder != default && !folder.is_symlink() && holds_database(folder));
     for folder in std::iter::once(default.clone()).chain(others) {
         let databases = databases(&folder);
         paths.push(folder);
@@ -247,12 +262,9 @@ fn database_paths(data_folder: &Path, index_db: &str) -> Vec<PathBuf> {
             .for_each(|db| push_database(&mut paths, db));
     }
     paths.push(user_data.clone());
-    for file in entries(&user_data) {
-        let extension = file.extension().and_then(|extension| extension.to_str());
-        let database = file.is_file() || file.is_symlink() && is_hidden(&file);
-        if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("db")) && database {
-            push_database(&mut paths, file);
-        }
+    let configured = user_data.join(format!("{}.db", crate::config::runtime().user_data_db));
+    if configured.is_file() || configured.is_symlink() && is_hidden(&configured) {
+        push_database(&mut paths, configured);
     }
     paths
 }
@@ -668,9 +680,6 @@ pub(crate) mod tests {
             "user_data/default.db",
             "user_data/default.db-shm",
             "user_data/default.db-wal",
-            "user_data/other.DB",
-            "user_data/other.DB-shm",
-            "user_data/other.DB-wal",
         ];
         assert_eq!(listed, expected.map(PathBuf::from));
     }
@@ -724,8 +733,7 @@ pub(crate) mod tests {
             ("index/second/index.db", None),
             ("user_data", None),
             ("user_data/default.db", with_wal),
-            ("user_data/other.DB", with_wal),
-            ("user_data/other.DB-wal", None),
+            ("user_data/default.db-wal", None),
         ] {
             let owned = data.path().join(owned);
             let plain = owned_by(&owned, 0, 1000, data.path());
@@ -775,8 +783,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The startup check offers moving out a user-data database linked to a
-    /// file another user owns.
+    /// The check of a second user-data database, linked to a file another user
+    /// owns, offers moving it out. It does not stop the start.
     #[test]
     fn the_startup_check_offers_moving_out_a_linked_database() {
         let Some((folder, owner)) = foreign_folder(false) else {
@@ -789,10 +797,10 @@ pub(crate) mod tests {
             return;
         }
         let data = data_folder();
-        assert!(check_databases(data.path(), "default").is_ok());
         let link = data.path().join("user_data/linked.db");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let error = check_databases(data.path(), "default").unwrap_err();
+        assert!(check_databases(data.path(), "default").is_ok());
+        let error = check_database(data.path(), &link).unwrap_err();
         let plain = owned_by_another_user(&link, owner, &target);
         let expected = refusal_text(plain, Some("move the link"), &link);
         assert_eq!(error.to_string(), expected);
@@ -838,11 +846,14 @@ pub(crate) mod tests {
         let data = data.path();
         let hidden = data.join("hidden");
         std::fs::create_dir(&hidden).unwrap();
-        let (user, index) = (data.join("user_data/linked.db"), data.join("index/linked"));
+        let (user, index) = (
+            data.join("user_data/default.db"),
+            data.join("index/default"),
+        );
+        std::fs::remove_file(&user).unwrap();
+        std::fs::remove_dir_all(&index).unwrap();
         std::os::unix::fs::symlink(hidden.join("x/linked.db"), &user).unwrap();
         std::os::unix::fs::symlink(hidden.join("x/linked"), &index).unwrap();
-        let dangling = data.join("user_data/dangling.db");
-        std::os::unix::fs::symlink(data.join("missing/dangling.db"), &dangling).unwrap();
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
         let searchable = user.metadata().is_ok();
         let listed = database_paths(data, "default");
@@ -860,13 +871,15 @@ pub(crate) mod tests {
         };
         let refusals = [refused(&user), refused(&index)];
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(&user).unwrap();
+        std::os::unix::fs::symlink(data.join("missing/default.db"), &user).unwrap();
+        assert!(!database_paths(data, "default").contains(&user));
         if searchable {
             return;
         }
         for path in [&user, &index, &index.join("index.db")] {
             assert!(listed.contains(path), "{}: {listed:?}", path.display());
         }
-        assert!(!listed.contains(&dangling), "{listed:?}");
         for (link, refused) in [&user, &index].into_iter().zip(refusals) {
             let plain = format!(
                 "'{}' leads into '{}', which is owned by uid 0 and cannot be searched by the \
@@ -887,38 +900,39 @@ pub(crate) mod tests {
     /// database's `-wal` and `-shm` are beside its target, outside the tree.
     #[test]
     fn a_symlinked_database_folder_is_listed_and_its_target_named() {
-        // <root>/alias -> real; data/index -> x; x/linked -> y;
-        // data/user_data/user.db -> ../../../z/user.db.
+        // <root>/alias -> real; data/index -> x; x/default -> y;
+        // data/user_data/default.db -> ../../../z/user.db.
         let root = tempfile::tempdir().unwrap();
         let [real, x, y, z] = ["real", "x", "y", "z"].map(|name| root.path().join(name));
         std::fs::create_dir_all(real.join("data/user_data")).unwrap();
-        std::fs::create_dir_all(x.join("default")).unwrap();
+        std::fs::create_dir_all(x.join("second")).unwrap();
         std::fs::create_dir(&y).unwrap();
         std::fs::create_dir(&z).unwrap();
         std::fs::write(y.join("index.db"), b"").unwrap();
-        std::fs::write(x.join("default/index.db"), b"").unwrap();
+        std::fs::write(x.join("second/index.db"), b"").unwrap();
         std::fs::write(z.join("user.db"), b"").unwrap();
         std::os::unix::fs::symlink(&real, root.path().join("alias")).unwrap();
         let data = root.path().join("alias/data");
         std::os::unix::fs::symlink(&x, data.join("index")).unwrap();
-        std::os::unix::fs::symlink(&y, x.join("linked")).unwrap();
-        std::os::unix::fs::symlink("../../../z/user.db", data.join("user_data/user.db")).unwrap();
+        std::os::unix::fs::symlink(&y, x.join("default")).unwrap();
+        let user_db = data.join("user_data/default.db");
+        std::os::unix::fs::symlink("../../../z/user.db", user_db).unwrap();
         let listed = database_paths(&data, "default");
-        for path in ["index/linked", "index/linked/index.db"] {
+        for path in ["index/default", "index/default/index.db"] {
             assert!(listed.contains(&data.join(path)), "{listed:?}");
         }
         let [x, y, z] = [x, y, z].map(|folder| folder.canonicalize().unwrap());
         let link = Some("move the link");
         for (owned, target, what) in [
-            ("index/linked", &y, link),
-            ("index/linked/index.db-wal", &y, None),
+            ("index/default", &y, link),
+            ("index/default/index.db-wal", &y, None),
             (
-                "index/default",
+                "index/second",
                 &x,
                 Some("ask an administrator to move the folder"),
             ),
             ("user_data", &data, None),
-            ("user_data/user.db", &z.join("user.db"), link),
+            ("user_data/default.db", &z.join("user.db"), link),
         ] {
             let owned = data.join(owned);
             let expected = refusal_text(owned_by(&owned, 0, 1000, target), what, &owned);
@@ -928,7 +942,7 @@ pub(crate) mod tests {
             let expected = not_writable(&owned, 0, 1000);
             assert_eq!(refusal_for(&data, &[&owned]), Some(expected));
         }
-        let (index, linked) = (data.join("index"), data.join("index/linked"));
+        let (index, linked) = (data.join("index"), data.join("index/default"));
         let plain = owned_by(&linked, 0, 1000, &y);
         let expected = refusal_text(
             plain,
@@ -1056,8 +1070,9 @@ pub(crate) mod tests {
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().canonicalize().unwrap();
         std::fs::write(target.join("store.db"), b"").unwrap();
-        std::os::unix::fs::symlink(target.join("store.db"), data.join("user_data/link.db"))
-            .unwrap();
+        let user_db = data.join("user_data/default.db");
+        std::fs::remove_file(&user_db).unwrap();
+        std::os::unix::fs::symlink(target.join("store.db"), user_db).unwrap();
         let paths = database_paths(data, "default");
         let denied = |folder: &Path, bit| {
             unix::folder_problem(data, &paths, 1000, |path, mode| {
@@ -1137,8 +1152,8 @@ pub(crate) mod tests {
 
     /// The current user's own database files it cannot write refuse the
     /// start, named together, before anything opens them: no file appears
-    /// and no mode changes. Files the server replaces by rename or never
-    /// writes refuse nothing.
+    /// and no mode changes. Files the server replaces by rename, never writes
+    /// or can do without refuse nothing.
     #[test]
     fn the_users_own_read_only_database_files_refuse_the_start() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1166,6 +1181,7 @@ pub(crate) mod tests {
             "index/default/index.db.bak",
             "user_data/notes.txt",
             "user_data/archive.db",
+            "user_data/other.DB",
         ] {
             set_mode(Path::new(path), 0o555);
         }
@@ -1173,7 +1189,7 @@ pub(crate) mod tests {
         let files = [
             "index/default/index.db-wal",
             "index/second/storage.db",
-            "user_data/other.DB",
+            "user_data/default.db",
         ]
         .map(PathBuf::from);
         files.iter().for_each(|file| set_mode(file, 0o444));
@@ -1314,8 +1330,8 @@ pub(crate) mod tests {
             .then_some((folder, owner))
     }
 
-    /// The startup check refuses a user-data database linked into a folder
-    /// another user owns and the current user cannot search, naming both.
+    /// The check refuses a user-data database linked into a folder another
+    /// user owns and the current user cannot search, naming both.
     #[test]
     fn the_startup_check_names_a_folder_a_linked_database_cannot_be_reached_through() {
         let Some((hidden, owner)) = unsearchable_folder_of_another_user() else {
@@ -1324,7 +1340,7 @@ pub(crate) mod tests {
         let data = data_folder();
         let link = data.path().join("user_data/linked.db");
         std::os::unix::fs::symlink(hidden.join("panoptikon/linked.db"), &link).unwrap();
-        let error = check_databases(data.path(), "default").unwrap_err();
+        let error = check_database(data.path(), &link).unwrap_err();
         // SAFETY: geteuid has no preconditions and cannot fail.
         let uid = unsafe { libc::geteuid() };
         let plain = format!(
@@ -1455,7 +1471,8 @@ pub(crate) mod tests {
         let hidden = data.join("elsewhere");
         std::fs::create_dir(&hidden).unwrap();
         std::fs::write(hidden.join("linked.db"), b"").unwrap();
-        let link = data.join("user_data/linked.db");
+        let link = data.join("user_data/default.db");
+        std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(hidden.join("linked.db"), &link).unwrap();
         let paths = database_paths(data, "default");
         assert!(paths.contains(&link), "{paths:?}");

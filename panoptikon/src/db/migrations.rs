@@ -6,9 +6,10 @@ use sqlx::{
 };
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, Mutex},
 };
 
 // sqlx checksums migration files byte-for-byte, but git autocrlf renders the
@@ -121,33 +122,35 @@ enum DbKind {
     Other,
 }
 
+/// Databases the server started without, because their migration failed.
+static SKIPPED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Whether `file` may have an old schema, so that nothing may open it.
+pub(crate) fn is_skipped(file: &Path) -> bool {
+    let skipped = SKIPPED.lock().unwrap_or_else(|err| err.into_inner());
+    skipped.contains(file)
+}
+
+/// Migrates every database in the data folder. The server starts without a
+/// user database other than the configured one, or another index linked from
+/// elsewhere, that cannot be migrated; any other failure stops the start.
 pub(crate) async fn migrate_all_databases_on_disk() -> Result<()> {
-    let data_dir = crate::config::runtime().data_folder.clone();
+    migrate_data_folder(&crate::config::runtime().data_folder).await
+}
+
+async fn migrate_data_folder(data_dir: &Path) -> Result<()> {
+    let (default_index, default_user) = db_default_names();
     let index_db_dir = data_dir.join("index");
     let user_data_db_dir = data_dir.join("user_data");
+    let mut found = Vec::new();
 
     if index_db_dir.is_dir() {
         for db_dir in index_folders(&index_db_dir)? {
-            let index_db_file = db_dir.join("index.db");
-            if index_db_file.is_file() {
-                migrate_path(
-                    &index_db_file,
-                    &INDEX_MIGRATOR,
-                    INDEX_ALEMBIC_HEAD,
-                    DbKind::Index,
-                )
-                .await?;
-            }
-            let storage_db_file = db_dir.join("storage.db");
-            if storage_db_file.is_file() {
-                migrate_path(
-                    &storage_db_file,
-                    &STORAGE_MIGRATOR,
-                    STORAGE_ALEMBIC_HEAD,
-                    DbKind::Other,
-                )
-                .await?;
-            }
+            let spare = db_dir.is_symlink() && db_dir != index_db_dir.join(&default_index);
+            let (file, head) = (db_dir.join("index.db"), INDEX_ALEMBIC_HEAD);
+            found.push((file, &INDEX_MIGRATOR, head, DbKind::Index, spare));
+            let (file, head) = (db_dir.join("storage.db"), STORAGE_ALEMBIC_HEAD);
+            found.push((file, &STORAGE_MIGRATOR, head, DbKind::Other, spare));
         }
     }
 
@@ -160,31 +163,64 @@ pub(crate) async fn migrate_all_databases_on_disk() -> Result<()> {
         })? {
             let entry = entry.context("failed to read user data db dir entry")?;
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
             let is_db = path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
-            if !is_db {
-                continue;
+            if is_db {
+                let spare = path != user_data_db_dir.join(format!("{default_user}.db"));
+                let head = USER_DATA_ALEMBIC_HEAD;
+                found.push((path, &USER_DATA_MIGRATOR, head, DbKind::Other, spare));
             }
-            migrate_path(
-                &path,
-                &USER_DATA_MIGRATOR,
-                USER_DATA_ALEMBIC_HEAD,
-                DbKind::Other,
-            )
-            .await?;
+        }
+    }
+
+    for (path, migrator, alembic_head, kind, spare) in found {
+        if !path.is_file() {
+            continue;
+        }
+        // Checked first: opening a read-only file leaves a read-only `-wal`
+        // and `-shm` behind.
+        let writable = match spare {
+            true => crate::ownership::check_database(data_dir, &path),
+            false => Ok(()),
+        };
+        let migrated = match writable {
+            Ok(()) => migrate_path(&path, migrator, alembic_head, kind).await,
+            Err(_) if is_current(&path, migrator).await => continue,
+            refused => refused,
+        };
+        match migrated {
+            Err(err) if spare => {
+                let reason = crate::ownership::explain_migration(err, data_dir);
+                tracing::warn!(
+                    db = %path.display(),
+                    reason = format!("{reason:#}"),
+                    "starting without a database; to use it, fix this and restart the server"
+                );
+                let mut skipped = SKIPPED.lock().unwrap_or_else(|err| err.into_inner());
+                skipped.insert(path);
+            }
+            result => result?,
         }
     }
 
     Ok(())
 }
 
-/// The folders in `index/`, a symlink to a folder included: the startup
-/// ownership check lists a linked index folder, so it is migrated too.
+/// Whether a file the server cannot write needs no migration, so that it can
+/// be read. `immutable` keeps SQLite from creating a `-wal` and a `-shm`.
+async fn is_current(path: &Path, migrator: &Migrator) -> bool {
+    let options = SqliteConnectOptions::new().filename(path).immutable(true);
+    match SqliteConnection::connect_with(&options.read_only(true)).await {
+        Ok(mut conn) => pending_migrations(&mut conn, migrator)
+            .await
+            .is_ok_and(|pending| pending.is_empty()),
+        Err(_) => false,
+    }
+}
+
+/// The folders in `index/`, a symlink to a folder included.
 fn index_folders(index_db_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut folders = Vec::new();
     for entry in fs::read_dir(index_db_dir)
@@ -731,6 +767,65 @@ mod tests {
         let mut folders = index_folders(&index).unwrap();
         folders.sort();
         assert_eq!(folders, [index.join("linked"), index.join("real")]);
+    }
+
+    /// A linked index and a second user database that cannot be migrated are
+    /// skipped. An index folder that is not a link still stops the start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_startup_sweep_skips_databases_the_server_can_do_without() {
+        let (data, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let linked = data.path().join("index/linked");
+        let spare_user = data.path().join("user_data/spare.db");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        fs::create_dir_all(spare_user.parent().unwrap()).unwrap();
+        fs::write(elsewhere.path().join("index.db"), "not a database").unwrap();
+        fs::write(&spare_user, "not a database").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &linked).unwrap();
+        let backup = data.path().join("user_data/backup.db");
+        let head = USER_DATA_ALEMBIC_HEAD;
+        migrate_path(&backup, &USER_DATA_MIGRATOR, head, DbKind::Other)
+            .await
+            .unwrap();
+        let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o444);
+        fs::set_permissions(&backup, read_only).unwrap();
+
+        migrate_data_folder(data.path()).await.unwrap();
+        assert!(is_skipped(&linked.join("index.db")) && is_skipped(&spare_user));
+        assert!(
+            !is_skipped(&backup),
+            "nothing to migrate, so it is readable"
+        );
+
+        fs::remove_file(&linked).unwrap();
+        fs::rename(&elsewhere, &linked).unwrap();
+        let refused = migrate_data_folder(data.path()).await.unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("index/linked/index.db"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_skipped_database_cannot_be_opened() {
+        let env = crate::test_utils::test_data_dir();
+        migrate_databases_on_disk(None, None).await.unwrap();
+        for file in ["index/skipped/index.db", "user_data/skipped.db"] {
+            SKIPPED.lock().unwrap().insert(env.path().join(file));
+        }
+        let (default_index, _) = db_default_names();
+        for (opened, name) in [
+            (
+                crate::db::open_index_db_write_no_user_data("skipped").await,
+                "index/skipped/index.db",
+            ),
+            (
+                crate::db::open_index_db_read(&default_index, "skipped").await,
+                "skipped.db",
+            ),
+        ] {
+            let error = opened.expect_err(name);
+            assert!(error.detail().contains(name), "{}", error.detail());
+            assert!(error.detail().contains("could not be upgraded"));
+        }
     }
 
     async fn sqlx_migration_count(path: &Path) -> i64 {

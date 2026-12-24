@@ -1298,14 +1298,20 @@ in-memory databases for tests.
 
 When `upstreams.api.local = true` (and `readonly` is not enabled), the gateway
 runs migrations across every on-disk DB in `data_folder` at startup, like the
-Python server does. Existing Python-created DBs are baselined: the init
-snapshot is recorded as applied without executing any SQL — the only write is
-the `_sqlx_migrations` bookkeeping table. Baselining requires the DB to be at
-the exact alembic head the snapshot was taken from; anything older (or a
-non-empty DB with no `alembic_version` at all) makes startup fail with an
-explicit error instead of silently assuming the wrong schema. Freshly created
-DBs get the alembic head revision stamped into `alembic_version` so they
-remain manageable by the Python server during the transition.
+Python server does. A database that cannot be migrated stops the start, with
+two exceptions: a user database other than the configured one, and another
+index whose folder is a link. The server logs a warning, starts without it and
+refuses to open it until a later start has migrated it. If it is read-only but
+needs no migration, it can be read as before.
+
+Existing Python-created DBs are baselined: the init snapshot is recorded as
+applied without executing any SQL — the only write is the `_sqlx_migrations`
+bookkeeping table. Baselining requires the DB to be at the exact alembic head
+the snapshot was taken from; anything older (or a non-empty DB with no
+`alembic_version` at all) fails to migrate with an explicit error instead of
+silently assuming the wrong schema. Freshly created DBs get the alembic head
+revision stamped into `alembic_version` so they remain manageable by the
+Python server during the transition.
 
 Before a writable migration on Linux or macOS, Panoptikon checks access
 to the database files, their `-wal` and `-shm` files, and the directories

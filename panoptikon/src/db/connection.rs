@@ -331,6 +331,7 @@ async fn acquire_read_conn(
 }
 
 async fn build_read_pool(paths: &DbPaths, attach_user_data: bool) -> Result<SqlitePool, ApiError> {
+    refuse_skipped(paths, attach_user_data)?;
     ensure_sqlite_extensions()?;
     let options = SqliteConnectOptions::new()
         .filename(&paths.index_db_file)
@@ -660,12 +661,28 @@ async fn connect_db(
     let user_data_wl = user_data_wl && attach_user_data && !readonly_mode;
     // An index write that does not write user data does not attach it.
     let attach_user_data = attach_user_data && (!write_lock || user_data_wl);
+    refuse_skipped(paths, attach_user_data)?;
     let conn = open_db(paths, write_lock, user_data_wl, attach_user_data).await;
     match conn {
         Ok(_) => log_open_success(paths, attach_user_data, write_lock, user_data_wl),
         Err(_) => log_open_problem(paths, attach_user_data, write_lock, user_data_wl),
     }
     conn
+}
+
+/// Fails for a database the server started without.
+fn refuse_skipped(paths: &DbPaths, attach_user_data: bool) -> Result<(), ApiError> {
+    for (file, _) in opened_files(paths, attach_user_data, false, false) {
+        if crate::db::migrations::is_skipped(file) {
+            let name = file.strip_prefix(&crate::config::runtime().data_folder);
+            return Err(ApiError::internal(format!(
+                "The database '{}' could not be upgraded when the server started. The server \
+                 log says why; fix that and restart the server to use it",
+                name.unwrap_or(file).display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The database files whose open problem was logged, each with whether it
