@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt as _;
@@ -217,7 +218,7 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
     let _setup_lock = SetupLock::acquire().await?;
 
     let previous = read_sentinel(&venv)?;
-    let previous = previous.as_deref();
+    let mut previous = previous.as_deref();
     let configured = settings.inference_local.python_env.accelerator;
     let installed = previous
         .and_then(sentinel_extra)
@@ -269,11 +270,6 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
     let lock_hash = current_lock_hash(&managed.uv_lock)?;
     let had_interpreter = venv.join(python_relpath()).is_file();
     let reinstall = needs_reinstall(had_interpreter, options.force, previous, &lock_hash);
-    if had_interpreter {
-        // Record the request before even locating/downloading uv. Every
-        // actual sync can modify the venv, including a same-extra retry.
-        mark_sync_pending(&venv, previous, extra)?;
-    }
     if reinstall {
         // Refuse links before uv can follow one while repairing packages.
         recovery_metadata(&venv)?;
@@ -291,6 +287,8 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
 
     if options.force && venv.exists() {
         guard_managed_venv(&venv)?;
+        // A deletion that stops halfway leaves an environment to repair.
+        mark_sync_pending(&venv, previous, extra)?;
         tracing::info!(venv = %venv.display(), "--force: deleting the managed venv");
         tokio::fs::remove_dir_all(&venv)
             .await
@@ -308,7 +306,7 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
         )
         .await?;
         // A newly created venv has no earlier installation to repair.
-        mark_sync_pending(&venv, None, extra)?;
+        previous = None;
     }
 
     tracing::info!(
@@ -319,7 +317,12 @@ pub async fn run(settings: &Settings, options: SetupOptions) -> Result<()> {
          several GB of packages and can take a while"
     );
     let sync_args = uv_sync_args(wheels, reinstall);
-    run_uv_logged(&uv.path, &sync_args, &python_dir, &venv, "uv sync").await?;
+    let packages = packages_changed_at(&venv);
+    mark_sync_pending(&venv, previous, extra)?;
+    if let Err(err) = run_uv_logged(&uv.path, &sync_args, &python_dir, &venv, "uv sync").await {
+        keep_untouched_environment(&venv, previous.filter(|_| !reinstall), extra, packages);
+        return Err(err);
+    }
 
     let interpreter = venv.join(python_relpath());
     if !interpreter.is_file() {
@@ -414,14 +417,34 @@ fn read_sentinel(venv: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Atomically replace both forms. A crash before publishing pending
-/// leaves the previous environment untouched. Once uv can modify it, a
-/// failed or interrupted sync must retain the request until completion.
+/// Atomically replace both forms, right before uv can modify the venv. An
+/// interrupted sync, or a failed one that changed packages, keeps the request.
 fn mark_sync_pending(venv: &Path, current: Option<&str>, extra: &str) -> Result<()> {
     guard_managed_venv(venv)?;
     let path = venv.join(SETUP_SENTINEL);
     panoptikon_config::atomic_write(&path, pending_sentinel(current, extra).as_bytes())
         .with_context(|| format!("failed to write '{}'", path.display()))
+}
+
+/// When a package was last added to or removed from the venv.
+fn packages_changed_at(venv: &Path) -> Option<SystemTime> {
+    let site = std::fs::metadata(venv.join(site_packages_relpath())).ok()?;
+    site.modified().ok()
+}
+
+/// After a failed sync: uv that changed no package, without a network for
+/// example, leaves an update of the same build as complete as it was.
+fn keep_untouched_environment(
+    venv: &Path,
+    complete: Option<&str>,
+    extra: &str,
+    packages: Option<SystemTime>,
+) {
+    let untouched = packages.is_some() && packages == packages_changed_at(venv);
+    if let Some(complete) = complete.filter(|old| untouched && sentinel_extra(old) == Some(extra)) {
+        // If this fails, the next run repairs the environment.
+        let _ = panoptikon_config::atomic_write(&venv.join(SETUP_SENTINEL), complete.as_bytes());
+    }
 }
 
 /// Retain the last completed build for reporting. Only the pending
@@ -594,18 +617,22 @@ fn guard_venv_directory(venv: &Path) -> Result<()> {
     }
 }
 
+/// The managed interpreter's package directory, relative to the venv root.
+fn site_packages_relpath() -> PathBuf {
+    if cfg!(windows) {
+        "Lib/site-packages".into()
+    } else {
+        format!("lib/python{PYTHON_VERSION}/site-packages").into()
+    }
+}
+
 /// Inspect only the managed interpreter's package directory. The venv
 /// itself, its layout directories and each .dist-info directory must be
 /// real directories. Files inside them can be uv's links into its cache.
 fn recovery_site_packages(venv: &Path) -> Result<PathBuf> {
     guard_venv_directory(venv)?;
-    let relative = if cfg!(windows) {
-        "Lib/site-packages".to_owned()
-    } else {
-        format!("lib/python{PYTHON_VERSION}/site-packages")
-    };
     let mut site = venv.to_path_buf();
-    for component in Path::new(&relative) {
+    for component in &site_packages_relpath() {
         site.push(component);
         guard_venv_directory(&site)?;
     }
@@ -1912,6 +1939,39 @@ mod tests {
         recovery_site_packages(&runtime.join("venv")).unwrap();
         std::os::unix::fs::symlink("venv", runtime.join("linked")).unwrap();
         assert!(recovery_site_packages(&runtime.join("linked")).is_err());
+    }
+
+    /// Only a sync that touched the packages makes the next start reinstall
+    /// all of them.
+    #[test]
+    fn a_failed_sync_that_changed_no_package_needs_no_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let (venv, marker) = (root.path(), root.path().join(SETUP_SENTINEL));
+        let site = venv.join(site_packages_relpath());
+        std::fs::create_dir_all(&site).unwrap();
+        let old = "extra=cpu\nuv_lock_sha256=OLD\n";
+        let failed_sync = |extra: &str, complete, touch: bool| {
+            let packages = packages_changed_at(venv);
+            std::fs::write(&marker, pending_sentinel(complete, extra)).unwrap();
+            if touch {
+                // Longer than a tick of the file system's clock.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::fs::create_dir(site.join("new")).unwrap();
+            }
+            keep_untouched_environment(venv, complete, extra, packages);
+            let left = read_sentinel(venv).unwrap();
+            needs_reinstall(true, false, left.as_deref(), "NEW")
+        };
+        assert!(!failed_sync("cpu", Some(old), false));
+        assert_eq!(read_sentinel(venv).unwrap().as_deref(), Some(old));
+        assert!(failed_sync("cpu", Some(old), true), "packages changed");
+        assert!(
+            failed_sync("cu128", Some(old), false),
+            "a switch is retried"
+        );
+        assert!(failed_sync("cpu", None, false), "nothing was complete");
+        std::fs::remove_dir_all(&site).unwrap();
+        assert!(failed_sync("cpu", Some(old), false), "unreadable");
     }
 
     /// `uv --version` output parsing and the PATH-uv minimum floor.

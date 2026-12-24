@@ -1166,10 +1166,12 @@ is already installed. An ordinary restart keeps the existing setup policy.
 
 If setup fails, Desktop shows **Degraded** ("The local AI environment
 could not be prepared"). Press **Save and run setup** again with the same
-values to retry. If a sync fails or is interrupted by a restart, Quit or a
-crash, the next start retries the selected build and reinstalls its locked
-packages. This can take as long as the initial install. Saving other Server
-changes restarts the Server, so wait for installation to finish first.
+values to retry. If a sync is interrupted by a restart, Quit or a crash, or
+fails after changing packages, the next start retries the selected build and
+reinstalls its locked packages. This can take as long as the initial install.
+An update that fails before that, without a network for example, is only
+tried again. Saving other Server changes restarts the Server, so wait for
+installation to finish first.
 
 This control requires enabled local inference, automatic setup, and no
 custom Python interpreter. Desktop preserves TOML environment bindings
@@ -1246,7 +1248,8 @@ metadata directory that hides the new version from Python. Setup removes
 only empty, obsolete torch, torchvision or torchaudio metadata directories
 listed in the lock, after checking the requested replacement. If recovery
 reports ambiguous duplicates or a linked directory, inspect the reported
-path before retrying. Failed syncs stay pending. The server waits for
+path before retrying. A failed sync stays pending, unless it was updating the
+installed build and changed no package. The server waits for
 automatic setup and can continue with local inference unavailable if it fails.
 
 Concurrent runs (e.g. a gateway and an `inferio` process starting together)

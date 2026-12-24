@@ -18,7 +18,8 @@ Architecture (current)
   Under the setup lock, atomically mark every sync pending before uv can
   mutate the managed venv. Preserve the last completed `extra=` and resume
   `pending_extra=` under implicit `auto`. Only publish the completion hash
-  after a successful sync against an unchanged lock. Existing interpreters
+  after a successful sync against an unchanged lock. Put the old sentinel
+  back when a same-build sync fails before changing a package. Existing interpreters
   with a missing or pending sentinel need a locked `--reinstall` of the full
   selection because uv can leave valid metadata beside partial packages.
   Keep recovery in the managed venv. Reject linked package directories.
