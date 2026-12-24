@@ -182,15 +182,16 @@ impl Registry {
                 // A later file can still change group input metadata. Supply
                 // the default only on this id, since siblings can use another
                 // impl or checkpoint.
+                let model = format!("{group_name}/{inference_id}");
                 if let Some(rate) = clap_decoder_default(
+                    &model,
                     &group.group_metadata,
                     &entry.metadata,
                     &entry.config,
                     true,
                 )
-                .with_context(|| {
-                    format!("invalid audio config for '{group_name}/{inference_id}'")
-                })? {
+                .with_context(|| format!("invalid audio config for '{model}'"))?
+                {
                     let spec = entry
                         .metadata
                         .entry("input_spec")
@@ -309,9 +310,15 @@ impl Registry {
         let mut kwargs = kwargs.as_object().cloned().unwrap_or_default();
         // A template can select CLAP or change the declared rate at spawn.
         // It is too late to change the metadata an extractor already read.
-        if clap_decoder_default(&group.group_metadata, &entry.metadata, &kwargs, false)
-            .with_context(|| format!("invalid audio config for '{full_inference_id}'"))?
-            .is_some()
+        if clap_decoder_default(
+            full_inference_id,
+            &group.group_metadata,
+            &entry.metadata,
+            &kwargs,
+            false,
+        )
+        .with_context(|| format!("invalid audio config for '{full_inference_id}'"))?
+        .is_some()
         {
             bail!(
                 "inference id '{full_inference_id}' resolved to clap at spawn. Set \
@@ -388,8 +395,9 @@ impl Registry {
 
 /// Bare .npy tracks carry no rate. ClapModel declares config.sample_rate
 /// (default 48 kHz) to the processor, so audio_tracks must decode at that
-/// rate. Return the missing decoder default, or validate an explicit rate.
+/// rate. Return the rate to set where none or, at load, another one is set.
 fn clap_decoder_default(
+    model: &str,
     group: &JsonMap<String, JsonValue>,
     id: &JsonMap<String, JsonValue>,
     config: &JsonMap<String, JsonValue>,
@@ -439,13 +447,21 @@ fn clap_decoder_default(
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| *n > 0)
         .context("clap metadata.input_spec.opts.sample_rate must be a positive integer in Hz")?;
-    if expected.is_some_and(|n| n != rate) {
+    let Some(expected) = expected.filter(|n| *n != rate) else {
+        return Ok(None);
+    };
+    if !at_load {
         bail!(
             "clap metadata.input_spec.opts.sample_rate ({rate}) must match config.sample_rate \
              (default 48000). Set both to the checkpoint's rate in Hz"
         );
     }
-    Ok(None)
+    tracing::warn!(
+        model,
+        "clap metadata.input_spec.opts.sample_rate ({rate}) differs from config.sample_rate; \
+         decoding audio at the model's {expected} Hz. Set both to the checkpoint's rate in Hz"
+    );
+    Ok(Some(expected))
 }
 
 /// Resolve the WorkerSet shape from a merged id config (design §8; see the
@@ -1045,15 +1061,40 @@ metadata.input_spec.opts.sample_rate = 32000
         );
     }
 
+    /// One such entry in a user's own file must not disable every model.
     #[test]
-    fn clap_audio_tracks_reject_inconsistent_or_invalid_rates() {
+    fn a_clap_rate_that_is_not_the_models_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "a.toml",
+            r#"
+[group.g]
+config.impl_class = "clap"
+metadata.input_spec.handler = "audio_tracks"
+metadata.input_spec.opts.sample_rate = 16000
+[group.g.inference_ids.default]
+[group.g.inference_ids.own]
+config.sample_rate = 32000
+metadata.input_spec.opts.sample_rate = 48000
+"#,
+        );
+        let registry = registry_for(&[dir.path()]).unwrap();
+        let metadata = registry.metadata_json();
+        for (id, rate) in [("g/default", 48000), ("g/own", 32000)] {
+            let model = crate::jobs::extraction::resolve_model_metadata(&metadata, id).unwrap();
+            assert_eq!(model.input_handler_opts["sample_rate"], rate, "{id}");
+            registry.spawn_spec(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn clap_audio_tracks_reject_invalid_rates() {
         for invalid in [
-            "metadata.input_spec.opts.sample_rate = 16000",
             "metadata.input_spec.opts.sample_rate = '48000'",
             "metadata.input_spec.opts.sample_rate = 0",
             "metadata.input_spec.opts.sample_rate = 4294967296",
             "metadata.input_spec.opts = false",
-            "config.sample_rate = 32000",
             "config.sample_rate = -1",
         ] {
             let dir = tempfile::tempdir().unwrap();

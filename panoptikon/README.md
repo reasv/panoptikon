@@ -443,7 +443,8 @@ Check the database and model ID before submitting it.
 For a custom CLAP group using the bundled checkpoints, set
 `metadata.input_spec.opts.sample_rate = 48000`. The current registry fills
 in a missing decoder rate from the model's `config.sample_rate` (48,000 Hz
-by default) for CLAP audio tracks. Conflicting rates fail validation.
+by default) for CLAP audio tracks. If the two rates differ, it uses the
+model's and logs a warning.
 Older inference servers may omit the rate, causing 16 kHz decoding.
 Upgrade all endpoints together and refresh the gateway's cached metadata
 before rebuilding. A raw array of audio samples carries no rate, so direct
